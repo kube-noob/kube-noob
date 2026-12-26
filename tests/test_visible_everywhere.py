@@ -366,6 +366,10 @@ ALLOWED_PRIVATE: dict[tuple[str, str], str] = {
     ("src/kube_noob/build/containerfile.py", 'text.removeprefix("\\ufeff")'): (
         "drops a byte-order mark at the start of a Containerfile before it is parsed; one character, not a list"
     ),
+    ("src/kube_noob/kyverno_jmespath.py", "'[\"\\\\x00-\\\\x1f]'"): (
+        "what a JSON text cannot hold as it is, written into the policy's own expression: such a name is an error to "
+        "Kyverno and is refused, never shown"
+    ),
     ("src/kube_noob/cli.py", '_read(f).removeprefix("\\ufeff")'): (
         "drops a byte-order mark at the start of each manifest before the files are joined; one character, not a list"
     ),
@@ -788,6 +792,14 @@ def _hostile_inputs(tmp_path: Path) -> dict[str, str]:
                "mutate": {"patchStrategicMerge": {"metadata": {"annotations": {"note": HOSTILE}}}}}  # fmt: skip
     mutating_from = tmp_path / "legacy-mutate.json"
     mutating_from.write_text(json.dumps({**policy, "spec": {"rules": [changes]}}))
+    signer = {"keys": {"publicKeys": f"-----BEGIN PUBLIC KEY-----\n{HOSTILE}\n-----END PUBLIC KEY-----"}}
+    images_rule = {"name": HOSTILE, "match": held_to["match"],
+                   "verifyImages": [{"imageReferences": ["*"], "mutateDigest": False,
+                                     "attestors": [{"entries": [signer]}]}]}  # fmt: skip
+    verified_from = tmp_path / "verify-images.json"
+    verified_from.write_text(
+        json.dumps({**policy, "spec": {"validationFailureAction": "Enforce", "rules": [images_rule]}})
+    )
     tested = tmp_path / "kyverno-tests"
     tested.mkdir()
     (tested / "policy.yaml").write_text(json.dumps(legacy))
@@ -814,6 +826,7 @@ def _hostile_inputs(tmp_path: Path) -> dict[str, str]:
         "OUTD": str(tmp_path / "generated"),
         "KP": str(compiled_from),
         "KM": str(mutating_from),
+        "KV": str(verified_from),
         "KT": str(tested),
         "AW": str(down),
         "AL": str(touched),
@@ -861,7 +874,17 @@ DRIVEN: dict[str, list[list[str]]] = {
         ["-p", "KM", "-f", "M", "--diff"],
         ["-p", "KM", "-f", "M", "-o", "OUTY"],
     ],
+    "policy verify-images": [
+        ["-p", "KV", "-f", "M"],
+        ["--format", "json", "-p", "KV", "-f", "M"],
+        ["-p", "KV", "-f", "M", "-o", "OUTY"],
+    ],
     "policy test": [["-f", "KT"], ["--format", "json", "-f", "KT"]],
+    "policy scan": [
+        ["-p", "KP", "-f", "M"],
+        ["--format", "json", "-p", "KP", "-f", "M", "--complete"],
+        ["-p", "KP", "-f", "M", "--report", "OUTY"],
+    ],
     "policy materialize": [
         ["-p", "KG", "-f", "ON"],
         ["--format", "json", "-p", "KG", "-f", "ON"],

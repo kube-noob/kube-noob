@@ -1,0 +1,234 @@
+# The small policies behind docs/kyverno.md, which scripts/kyverno_doc.py gives to the commands. `what` is what the page
+# calls each, `rule` is the rule beside its name and its match (a Pod, or a Namespace for the generate rules).
+there:
+  - {apiVersion: v1, kind: Namespace, metadata: {name: shop, labels: {env: prod}}}
+  - {apiVersion: v1, kind: ConfigMap, metadata: {name: teams, namespace: shop}, data: {allowed: "a,b"}}
+  - apiVersion: v1
+    kind: Pod
+    metadata: {name: web, namespace: shop, labels: {app: web, team: a}, annotations: {built: "2026-01-01T00:00:00Z"}}
+    spec:
+      volumes: [{name: v, emptyDir: {}}]
+      containers:
+        - {name: c, image: "ghcr.io/org/app:1.2", ports: [{containerPort: 80}], resources: {limits: {memory: 1Gi}}}
+  - {apiVersion: v1, kind: Service, metadata: {name: web, namespace: shop}, spec: {type: ClusterIP, selector: {app: web}}}
+
+validate:
+  - what: "`pattern` with wildcards, ranges, quantities and `|`"
+    rule:
+      validate:
+        pattern: {spec: {containers: [{image: "ghcr.io/* | quay.io/*", resources: {limits: {memory: "<=4Gi"}}}]}}
+  - what: "`anyPattern`"
+    rule: {validate: {anyPattern: [{metadata: {labels: {team: "?*"}}}, {metadata: {labels: {app: "?*"}}}]}}
+  - what: "the anchors `()`, `=()`, `X()`, `^()`, `<()`"
+    rule:
+      validate:
+        pattern: {spec: {"=(volumes)": [{"X(hostPath)": "null"}], "^(containers)": [{"(name)": c, image: "*:?*"}]}}
+  - what: "`deny` with conditions"
+    rule:
+      validate:
+        deny:
+          conditions:
+            any: [{key: "{{ request.object.metadata.labels.team || 'none' }}", operator: AnyNotIn, value: [a, b]}]
+  - what: "`preconditions`"
+    rule:
+      preconditions: {all: [{key: "{{ request.operation }}", operator: Equals, value: CREATE}]}
+      validate: {pattern: {metadata: {labels: {team: "?*"}}}}
+  - what: "a variable inside a pattern"
+    rule: {validate: {pattern: {metadata: {labels: {app: "{{ request.object.metadata.name }}"}}}}}
+  - what: "`foreach`"
+    rule:
+      validate:
+        foreach:
+          - list: request.object.spec.containers
+            deny: {conditions: {any: [{key: "{{ element.image }}", operator: Equals, value: "*:latest"}]}}
+  - what: "a `foreach` in a `foreach`"
+    rule:
+      validate:
+        foreach:
+          - list: request.object.spec.containers
+            foreach:
+              - list: element.ports || `[]`
+                deny: {conditions: {any: [{key: "{{ element.hostPort || `0` }}", operator: GreaterThan, value: 0}]}}
+  - what: "`podSecurity`, with `exclude`"
+    rule:
+      validate:
+        podSecurity:
+          {level: baseline, version: latest, exclude: [{controlName: Capabilities, images: ["ghcr.io/*"]}]}
+  - what: "`cel` with `variables`"
+    rule:
+      validate:
+        cel:
+          variables: [{name: n, expression: size(object.spec.containers)}]
+          expressions: [{expression: variables.n < 9, message: too many}]
+  - what: "the `images` variable"
+    rule:
+      validate:
+        deny:
+          conditions: {any: [{key: "{{ images.containers.*.registry }}", operator: AnyNotIn, value: [ghcr.io]}]}
+  - what: "how long ago something was: `time_since()`"
+    rule:
+      validate:
+        deny:
+          conditions:
+            any:
+              - key: "{{ time_since('', '{{ request.object.metadata.annotations.built }}', '') }}"
+                operator: GreaterThan
+                value: 168h
+  - what: "`context`: a `variable`"
+    rule:
+      context: [{name: t, variable: {jmesPath: request.object.metadata.labels.team, default: none}}]
+      validate: {deny: {conditions: {any: [{key: "{{ t }}", operator: Equals, value: none}]}}}
+  - what: "`context`: a `configMap`"
+    rule:
+      context: [{name: m, configMap: {name: teams, namespace: shop}}]
+      validate:
+        deny:
+          conditions:
+            any:
+              - key: "{{ request.object.metadata.labels.team }}"
+                operator: AnyNotIn
+                value: "{{ split(m.data.allowed, ',') }}"
+  - what: "`context`: an `apiCall` to the API server"
+    rule:
+      context:
+        - name: s
+          apiCall:
+            urlPath: /api/v1/namespaces/{{ request.namespace }}/services
+            jmesPath: items[?spec.type=='LoadBalancer'] | length(@)
+      validate: {deny: {conditions: {any: [{key: "{{ s }}", operator: GreaterThan, value: 0}]}}}
+  - what: "`context`: an `apiCall` to a service of your own"
+    rule:
+      context: [{name: s, apiCall: {service: {url: "https://x.example"}}}]
+      validate: {deny: {conditions: {any: [{key: "{{ s }}", operator: Equals, value: 1}]}}}
+  - what: "`context`: an `imageRegistry` lookup"
+    rule:
+      context: [{name: i, imageRegistry: {reference: "ghcr.io/org/app:1.2"}}]
+      validate:
+        deny: {conditions: {any: [{key: "{{ i.configData.config.User }}", operator: Equals, value: root}]}}
+  - what: "`context`: a `globalReference`"
+    rule:
+      context: [{name: g, globalReference: {name: x}}]
+      validate: {deny: {conditions: {any: [{key: "{{ g }}", operator: Equals, value: 1}]}}}
+  - what: "who asks: `request.userInfo`"
+    rule:
+      background: false
+      validate:
+        deny: {conditions: {any: [{key: "{{ request.userInfo.username }}", operator: Equals, value: eve}]}}
+  - what: "`match` on `clusterRoles`"
+    rule:
+      background: false
+      match: {any: [{resources: {kinds: [Pod]}, clusterRoles: [cluster-admin]}]}
+      validate: {pattern: {metadata: {labels: {team: "?*"}}}}
+  - what: "`match` on a `namespaceSelector`"
+    rule:
+      match: {any: [{resources: {kinds: [Pod], namespaceSelector: {matchLabels: {env: prod}}}}]}
+      validate: {pattern: {metadata: {labels: {team: "?*"}}}}
+  - what: "`manifests` (signed YAML)"
+    rule: {validate: {manifests: {attestors: [{entries: [{keys: {publicKeys: x}}]}]}}}
+  - what: "`assert`"
+    rule: {validate: {assert: {any: [{check: {metadata: {name: web}}}]}}}
+
+mutate:
+  - what: "`patchStrategicMerge`, with `+()`"
+    rule: {mutate: {patchStrategicMerge: {metadata: {labels: {+(team): none}}}}}
+  - what: "a merge into a list, with `(name)`"
+    rule: {mutate: {patchStrategicMerge: {spec: {containers: [{(name): "*", imagePullPolicy: Always}]}}}}
+  - what: "`patchesJson6902`"
+    rule: {mutate: {patchesJson6902: '[{"op": "add", "path": "/metadata/labels/x", "value": "y"}]'}}
+  - what: "`foreach`"
+    rule:
+      mutate:
+        foreach:
+          - list: request.object.spec.containers
+            patchStrategicMerge:
+              {spec: {containers: [{(name): "{{ element.name }}", imagePullPolicy: IfNotPresent}]}}
+  - what: "a `context` and variables"
+    rule:
+      context: [{name: t, variable: {jmesPath: request.object.metadata.name}}]
+      mutate: {patchStrategicMerge: {metadata: {annotations: {from: "{{ t }}"}}}}
+  - what: "a lookup by `apiCall`"
+    rule:
+      context: [{name: s, apiCall: {urlPath: /api/v1/namespaces, jmesPath: items | length(@)}}]
+      mutate: {patchStrategicMerge: {metadata: {annotations: {n: "{{ to_string(s) }}"}}}}
+  - what: "`targets`: other objects that are there"
+    rule:
+      mutate:
+        targets: [{apiVersion: v1, kind: ConfigMap, name: teams, namespace: shop}]
+        patchStrategicMerge: {metadata: {labels: {seen: "yes"}}}
+
+generate:
+  - what: "`data`"
+    rule:
+      generate:
+        synchronize: true
+        apiVersion: networking.k8s.io/v1
+        kind: NetworkPolicy
+        name: default-deny
+        namespace: "{{ request.object.metadata.name }}"
+        data: {spec: {podSelector: {}, policyTypes: [Ingress]}}
+  - what: "`clone`"
+    rule:
+      generate:
+        apiVersion: v1
+        kind: ConfigMap
+        name: teams
+        namespace: "{{ request.object.metadata.name }}-x"
+        clone: {name: teams, namespace: shop}
+  - what: "`cloneList`"
+    rule: {generate: {namespace: "{{ request.object.metadata.name }}-x", cloneList: {namespace: shop, kinds: [v1/ConfigMap]}}}
+  - what: "`foreach`"
+    rule:
+      generate:
+        foreach:
+          - list: '`["a", "b"]`'
+            apiVersion: v1
+            kind: ConfigMap
+            name: "m-{{ element }}"
+            namespace: shop
+            data: {data: {k: v}}
+  - what: "a lookup by `apiCall` or `configMap`"
+    rule:
+      context: [{name: m, configMap: {name: teams, namespace: shop}}]
+      generate:
+        {apiVersion: v1, kind: ConfigMap, name: copy, namespace: shop, data: {data: {a: "{{ m.data.allowed }}"}}}
+  - what: "a rule that runs on DELETE only"
+    rule:
+      match: {any: [{resources: {kinds: [Namespace], operations: [DELETE]}}]}
+      generate: {apiVersion: v1, kind: ConfigMap, name: gone, namespace: shop, data: {data: {k: v}}}
+  - what: "`random()`"
+    rule:
+      generate:
+        {apiVersion: v1, kind: ConfigMap, name: "x-{{ random('[a-z]{4}') }}", namespace: shop, data: {data: {k: v}}}
+
+cleanup:
+  - what: "conditions on the object"
+    spec: {conditions: {any: [{key: "{{ target.metadata.labels.app }}", operator: Equals, value: web}]}}
+  - what: "conditions on its age, with `time_since()`"
+    spec:
+      conditions:
+        any: [{key: "{{ time_since('', '{{ target.metadata.creationTimestamp }}', '') }}", operator: GreaterThan, value: 24h}]
+  - what: "a lookup by `context`"
+    spec:
+      context: [{name: s, apiCall: {urlPath: /api/v1/namespaces, jmesPath: items | length(@)}}]
+      conditions: {any: [{key: "{{ s }}", operator: GreaterThan, value: 0}]}
+
+images:
+  - what: "cosign: a public key"
+    entry: {attestors: [{entries: [{keys: {publicKeys: &key "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE8nXRh950IZbRj8Ra/N9sbqOPZrfM\n5/KAQN0/KjHcorm/J5yctVd7iEcnessRQjU917hmKO6JWVGHpDguIyakZA==\n-----END PUBLIC KEY-----\n"}}]}]}
+  - what: "cosign: a certificate for an identity (keyless)"
+    entry:
+      attestors:
+        - entries:
+            - keyless: {subject: "https://github.com/org/*", issuer: "https://token.actions.githubusercontent.com"}
+  - what: "attestations with conditions"
+    entry:
+      attestations:
+        - type: https://slsa.dev/provenance/v0.2
+          attestors: [{entries: [{keys: {publicKeys: *key}}]}]
+          conditions: [{all: [{key: "{{ builder.id }}", operator: Equals, value: x}]}]
+  - what: "sigstore bundles"
+    entry: {type: SigstoreBundle, attestors: [{entries: [{keyless: {subject: x, issuer: "https://y.example"}}]}]}
+  - what: "a key in a Secret or a KMS"
+    entry: {attestors: [{entries: [{keys: {secret: {name: k, namespace: n}}}]}]}
+  - what: "Notary"
+    entry: {type: Notary, attestors: [{entries: [{certificates: {cert: x}}]}]}

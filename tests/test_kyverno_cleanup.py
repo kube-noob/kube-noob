@@ -104,7 +104,10 @@ def test_a_namespaced_cleanup_policy_looks_at_its_own_namespace_only() -> None:
 @pytest.mark.parametrize(
     ("spec", "word"),
     [
-        ({"context": [{"name": "c", "apiCall": {"urlPath": "/api"}}]}, "context"),
+        ({"context": [{"name": "c", "globalReference": {"name": "x"}}]}, "globalReference"),
+        ({"context": [{"name": "c", "variable": {"jmesPath": "target.metadata.name"}}]}, "for the first object"),
+        ({"context": [{"name": "c", "apiCall": {"urlPath": "/api/v1/namespaces/{{ request.namespace }}"}}]}, "request"),
+        ({"context": [{"name": "c", "variable": {"value": 1}}, {"name": "c", "variable": {"value": 1}}]}, "two"),
         ({"match": {"any": [{"resources": {"kinds": ["Pod"], "operations": ["DELETE"]}}]}}, "operations"),
         ({"match": {"any": [{"resources": {"kinds": ["Pod"]}, "subjects": [{"kind": "User", "name": "x"}]}]}}, "who"),
         ({"exclude": {"resources": {"namespaces": ["kube-system"]}}}, "exclude"),
@@ -114,6 +117,49 @@ def test_what_is_not_followed_in_a_cleanup_policy_is_not_determined(spec: Obj, w
     report = kcl.dry_run([{**BARE_PODS, "spec": {**BARE_PODS["spec"], **spec}}], kg.FileSource([pod("bare")]), NOW)
     assert word in report["policies"][0]["refused"]
     assert not [r for r in report["rows"] if r.outcome != "refused"]
+
+
+def test_a_condition_on_the_age_of_an_object_is_measured_up_to_the_time_of_the_run() -> None:
+    old = {"key": "{{ time_since('', '{{ target.metadata.creationTimestamp }}', '') }}"}
+    objects = [
+        pod(n, creationTimestamp=made)
+        for n, made in (
+            ("old", "2025-12-30T00:00:00Z"),
+            ("new", "2026-01-01T11:00:00Z"),
+            ("edge", "2025-12-31T12:00:00Z"),
+        )
+    ]
+    objects.append(pod("undated"))
+
+    def said(operator: str) -> Obj:
+        spec = {**BARE_PODS["spec"], "conditions": {"any": [{**old, "operator": operator, "value": "24h"}]}}
+        return {k.rpartition("/")[2]: v[0] for k, v in answers([{**BARE_PODS, "spec": spec}], objects).items()}
+
+    # Kyverno's clock runs on inside the second: at its beginning the object on the edge is not older than a day yet.
+    assert said("GreaterThan") == {"old": "delete", "new": "keep", "edge": "refused", "undated": "refused"}
+    assert said("GreaterThanOrEquals")["edge"] == "delete" and said("LessThan")["edge"] == "keep"
+
+
+def test_the_context_of_a_cleanup_policy_is_answered_by_what_is_there() -> None:
+    kept = {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "keep", "namespace": "a"},
+            "data": {"names": "api,db"}}  # fmt: skip
+    spec = {
+        **BARE_PODS["spec"],
+        "context": [{"name": "k", "configMap": {"name": "keep", "namespace": "a"}},
+                    {"name": "names", "variable": {"jmesPath": "split(k.data.names, ',')"}}],
+        "conditions": {"all": [{"key": "{{ target.metadata.name }}", "operator": "AnyNotIn", "value": "{{ names }}"}]},
+    }  # fmt: skip
+    policy = {**BARE_PODS, "spec": spec}
+    pods = [pod("api"), pod("tmp")]
+    assert {k: v[0] for k, v in answers([policy], [*pods, kept]).items()} == {
+        "Pod/a/api": "keep",
+        "Pod/a/tmp": "delete",
+    }
+    # A ConfigMap that is not among the files may be in the cluster; said to be all there is, Kyverno has an error.
+    rows = kcl.dry_run([policy], kg.FileSource(pods), NOW)["rows"]
+    assert {r.outcome for r in rows} == {"refused"}
+    rows = kcl.dry_run([policy], kg.FileSource(pods), NOW, complete=True)["rows"]
+    assert {r.outcome for r in rows} == {"error"} and "not found" in rows[0].reason
 
 
 def test_the_ttl_label_is_a_duration_from_when_the_object_was_made_or_a_date() -> None:
@@ -187,11 +233,13 @@ def test_materialize_check_exits_1_on_what_is_missing_and_0_once_it_is_there(
 def test_materialize_exits_5_where_a_rule_is_not_followed_and_2_without_a_rule(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    rule = {**GENERATE["spec"]["rules"][0], "context": [{"name": "c", "apiCall": {"urlPath": "/api"}}]}
+    # An entry that no expression names is never fetched, by Kyverno neither, so this one is named.
+    rule = {**GENERATE["spec"]["rules"][0], "context": [{"name": "c", "apiCall": {"urlPath": "/api"}}],
+            "preconditions": {"all": [{"key": "{{ c }}", "operator": "Equals", "value": "x"}]}}  # fmt: skip
     space = {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "team-a"}}
     p, f = _files(tmp_path, [{**GENERATE, "spec": {"rules": [rule]}}], [space])
     assert main(["policy", "materialize", "-p", p, "-f", f]) == 5
-    assert "apiCall" in capsys.readouterr().err
+    assert "a call of /api" in capsys.readouterr().err
     p, f = _files(tmp_path, [BARE_PODS], [space])
     assert main(["policy", "materialize", "-p", p, "-f", f]) == 2
     assert main(["policy", "materialize", "-p", p]) == 2  # neither files nor a cluster
@@ -360,3 +408,27 @@ def test_a_file_with_one_key_twice_and_a_file_nested_too_deep_are_refused_by_nam
     code = main(["policy", "materialize", "-p", p, "-f", str(deep)])
     said = capsys.readouterr().err
     assert code != 0 and "too deep" in said and "a bug in kube-noob" not in said
+
+
+def test_materialize_follows_an_exception_that_is_given_and_refuses_a_policy_of_no_shape(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    space = {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "team-a"}}
+    p, f = _files(tmp_path, [GENERATE], [space])
+    name, rule = GENERATE["metadata"]["name"], GENERATE["spec"]["rules"][0]["name"]
+    exception = tmp_path / "e.yaml"
+    exception.write_text(
+        json.dumps({
+            "apiVersion": "kyverno.io/v2", "kind": "PolicyException", "metadata": {"name": "e", "namespace": "k"},
+            "spec": {"match": {"any": [{"resources": {"kinds": ["Namespace"]}}]},
+                     "exceptions": [{"policyName": name, "ruleNames": [rule, "gone"]}]},
+        }), encoding="utf-8")  # fmt: skip
+    assert main(["policy", "materialize", "-p", p, "-f", f, "--exception", str(exception)]) == 0
+    out, err = capsys.readouterr()
+    assert not out.strip() and "the PolicyException k/e takes the trigger out" in err
+    assert "is for the rule gone" in err
+    cleanup = {"apiVersion": "kyverno.io/v2", "kind": "ClusterCleanupPolicy", "metadata": {"name": "c"},
+               "spec": {"schedule": "* * * * *", "match": {"any": {"resources": {"kinds": ["Pod"]}}}}}  # fmt: skip
+    p, f = _files(tmp_path, [cleanup], [space])
+    assert main(["policy", "cleanup", "-p", p, "-f", f]) == 2
+    assert "is none that Kyverno takes" in capsys.readouterr().err

@@ -36,7 +36,7 @@ import re
 import struct
 from collections.abc import Callable, Mapping
 from decimal import Decimal
-from typing import Any
+from typing import Any, TypeVar
 
 from kube_noob import cel, re2, sanitize
 from kube_noob.kyverno_jmespath import JmesSyntaxError, Node, parse
@@ -44,9 +44,11 @@ from kube_noob.kyverno_jmespath import JmesSyntaxError, Node, parse
 __all__ = [
     "Int64",
     "KyvernoError",
+    "Moment",
     "NotFollowed",
     "Partial",
     "PartialList",
+    "at_both_ends",
     "elements",
     "evaluate",
     "holds",
@@ -452,6 +454,7 @@ _MONTH_DAYS = (31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
 
 #: A moment: seconds since 1970 in UTC, nanoseconds, and the offset of its zone in seconds.
 _Time = tuple[int, int, int]
+_T = TypeVar("_T")
 
 
 def _time(text: str) -> _Time:
@@ -478,6 +481,30 @@ def _time(text: str) -> _Time:
         offset = (hours * 3600 + minutes * 60) * (-1 if m.group(9) == "-" else 1)
     seconds = _days_from_civil(year, month, day) * 86400 + hour * 3600 + minute * 60 + second - offset
     return seconds, nanos, offset
+
+
+class Moment(str):
+    """A time of the run that ``time_since()`` may measure up to: one end of the second that was named. Kyverno's own
+    clock runs to the nanosecond, so an answer holds when it is the same at both ends (`at_both_ends`)."""
+
+    asked = False
+
+    @classmethod
+    def of(cls, now: str, last: bool = False) -> Moment:
+        seconds = _time_text((_time(now)[0], 0, 0), utc=True)
+        return cls(f"{seconds[:-1]}.999999999Z" if last else seconds)
+
+
+def at_both_ends(now: str | None, answer: Callable[[str | None], _T], same: Callable[[_T], Any] = lambda a: a) -> _T:
+    """``answer(now)``, asked at the beginning and at the end of the second where it hangs on ``time_since()`` up to
+    now. `NotFollowed` where the two differ in what ``same`` takes of them."""
+    if now is None:
+        return answer(None)
+    first = Moment.of(now)
+    got = answer(first)
+    if first.asked and same(answer(Moment.of(now, True))) != same(got):
+        raise NotFollowed("a time since a moment that is another before the second of the run is over")
+    return got
 
 
 def _time_text(t: _Time, utc: bool = False) -> str:
@@ -726,6 +753,13 @@ class _Run:
         except _NotFound:
             return None
 
+    def part(self, node: Node, value: Any) -> Any:
+        """As `quiet`, for a value that is only looked into or counted next: it may be one that is partly known."""
+        try:
+            return self.step(node, value)
+        except _NotFound:
+            return None
+
     def spend(self, n: int) -> None:
         self.work += n
         if self.work > MAX_WORK:
@@ -782,14 +816,24 @@ class _Run:
                 return None
             a, b = float(left), float(right)
             return {"gt": a > b, "gte": a >= b, "lt": a < b, "lte": a <= b}[node.value]
+        if kind == "function" and node.value in {"length", "type"} and len(node.children) == 1:
+            counted = self.part(node.children[0], value)
+            if type(counted) is Partial and node.value == "length":
+                raise _whole_use(counted)
+            if _partial(counted):
+                listed = type(counted) is PartialList
+                return float(len(counted)) if node.value == "length" else "array" if listed else "object"
+            return self.call(str(node.value), [counted])
         if kind == "function":
             return self.call(str(node.value), [self.quiet(arg, value) for arg in node.children])
         if kind == "expref":
             self.odd = True
             return _ExpRef(node.children[0])
         if kind == "or":
-            matched = self.quiet(node.children[0], value)
-            return self.quiet(node.children[1], value) if _is_false(matched) else matched
+            matched = self.part(node.children[0], value)
+            if type(matched) is Partial and not matched:
+                raise _whole_use(matched)  # nothing of it is known, not even whether there is anything
+            return self.part(node.children[1], value) if _is_false(matched) else matched
         if kind == "and":
             matched = self.quiet(node.children[0], value)
             return matched if _is_false(matched) else self.walk(node.children[1], value)
@@ -797,7 +841,7 @@ class _Run:
             return _is_false(self.quiet(node.children[0], value))
         if kind == "pipe":
             for child in node.children:
-                value = self.quiet(child, value)
+                value = self.part(child, value)
             return value
         if kind == "multilist":
             if value is None:
@@ -869,11 +913,14 @@ class _Run:
         raise NotFollowed(f"the JMESPath node {kind}")
 
     def each(self, items: list[Any], right: Node) -> list[Any]:
-        made = [v for v in (self.quiet(right, e) for e in items) if v is not None]
+        made = [v for v in (self.part(right, e) for e in items) if v is not None]
         self.spend(len(items))
+        known = next((v for v in made if _partial(v)), None)
         if type(items) is _Unordered and len(made) > 1:
+            if known is not None:
+                raise _whole_use(known)
             return _Unordered(made)
-        return made
+        return made if known is None else PartialList(made)
 
     @staticmethod
     def slice(items: list[Any], parts: tuple[int | None, int | None, int | None]) -> list[Any]:
@@ -1204,6 +1251,25 @@ def _truncate(args: list[Any]) -> Any:
     return text if len(text) <= count else text[:count]
 
 
+def _texts_in(text: str) -> list[str] | None:
+    """A text read into a list of texts (``json.Valid`` and ``json.Unmarshal`` into ``[]string``): None where it is JSON
+    and no such list. `ValueError` where it is no JSON."""
+
+    def constant(word: str) -> Any:
+        raise ValueError(word)
+
+    try:
+        # A number is no text, however large: Go looks at the grammar first and never at what the number is.
+        made = sanitize.loads_bounded(text, parse_constant=constant, parse_number=lambda _: 0.0)
+    except sanitize.JsonTooDeep as exc:
+        raise NotFollowed("a set given as a text nested very deeply") from exc
+    if made is None:
+        return []  # Go reads null into no texts
+    if type(made) is list and all(v is None or isinstance(v, str) for v in made):
+        return [v or "" for v in made]
+    return None
+
+
 def _parse_json(args: list[Any]) -> Any:
     text = _text(args, 0)
 
@@ -1287,8 +1353,10 @@ def _time_since(run: _Run, args: list[Any]) -> Any:
         raise NotFollowed("time_since() with a layout of its own")
     start = _time(first)
     if second == "":
-        raise NotFollowed("time_since() up to now, which Kyverno measures to the nanosecond")
-    del run
+        if not isinstance(run.now, Moment):
+            raise NotFollowed("time_since() up to now, which Kyverno measures to the nanosecond")
+        run.now.asked = True
+        return _duration_text(_sub(_time(run.now), start))
     return _duration_text(_sub(_time(second), start))
 
 
@@ -1442,15 +1510,16 @@ def _ceil_floor(args: list[Any], how: Callable[[float], int]) -> float:
 # -- the two functions -------------------------------------------------------------------------------------------------
 
 
-def evaluate(tree: Node, context: Any, now: str | None = None) -> Any:
+def evaluate(tree: Node, context: Any, now: str | None = None, partly: bool = False) -> Any:
     """What Kyverno's ``Search`` answers for the parsed expression over the context.
 
     The context is JSON as `read` gives it. ``now`` is the time of the run for ``time_now_utc()``, as RFC 3339;
     without it that function is `NotFollowed`. A field missing at the top of the expression is `KyvernoError`.
-    ``sort_by`` sorts the list it is given inside the context, as Kyverno does."""
+    ``sort_by`` sorts the list it is given inside the context, as Kyverno does. ``partly``: the answer may be one of
+    which Kyverno holds more than is known here, a `Partial` or a `PartialList`, for a caller that keeps it as such."""
     run = _Run(now)
     try:
-        value = run.walk(tree, context)
+        value = run.step(tree, context) if partly else run.walk(tree, context)
     except RecursionError as exc:
         raise NotFollowed("an expression or a value nested too deeply to follow") from exc
     if run.odd:
@@ -1458,9 +1527,23 @@ def evaluate(tree: Node, context: Any, now: str | None = None) -> Any:
     return value
 
 
+class Deferred:
+    """A context of which a part is worked out when an expression first names it (``deferredLoaders``)."""
+
+    def ready(self, text: str) -> Any:
+        """The context as it is once everything the text names is there; an error of a name is one of the query."""
+        raise NotImplementedError
+
+    def element(self, element: Any, index: int, nesting: int, context: Any) -> Any:
+        """The context inside a foreach: with the element, its index, and the entries of the foreach itself."""
+        raise NotImplementedError
+
+
 def elements(text: str, context: Any, now: str | None = None) -> list[Any]:
     """Kyverno's ``EvaluateList`` for a foreach: what the expression finds, as a list (one value is a list of one).
     A list of which Kyverno holds more than is known here is gone through all the same, element by element."""
+    if isinstance(context, Deferred):
+        context = context.ready(text)
     text = text.strip(_GO_SPACE)
     if text == "":
         raise KyvernoError("invalid query (nil)")
@@ -1513,8 +1596,10 @@ def with_element(context: Any, element: Any, index: int) -> Any:
     return Partial({**context, **entry}, hidden, "the context")
 
 
-def search(text: str, context: Any, now: str | None = None) -> Any:
+def search(text: str, context: Any, now: str | None = None, partly: bool = False) -> Any:
     """`evaluate` of a text: Kyverno's ``context.Query``. A text that is no JMESPath is an error of Kyverno's."""
+    if isinstance(context, Deferred):
+        context = context.ready(text)
     text = text.strip(_GO_SPACE)
     if text == "":
         raise KyvernoError("invalid query (nil)")
@@ -1524,7 +1609,7 @@ def search(text: str, context: Any, now: str | None = None) -> Any:
         raise KyvernoError(f"incorrect query {text[:80]}: {exc}") from exc
     except RecursionError as exc:
         raise NotFollowed("an expression nested too deeply to follow") from exc
-    return evaluate(tree, context, now)
+    return evaluate(tree, context, now, partly)
 
 
 #: What Go's ``strings.TrimSpace`` takes off (``unicode.IsSpace``), which is not what Python's ``strip`` takes off.
@@ -1681,8 +1766,14 @@ _ORDER: dict[str, Callable[[float, float], bool]] = {
     "lessthanorequals": operator.le,
 }
 _SETS = ("in", "anyin", "allin", "notin", "anynotin", "allnotin")
-_OLD_DURATIONS = ("durationgreaterthan", "durationgreaterthanorequals", "durationlessthan",
-                  "durationlessthanorequals")  # fmt: skip
+_OLD_DURATIONS: dict[str, Callable[[float, float], bool]] = {
+    "DurationGreaterThan": operator.gt,
+    "DurationGreaterThanOrEquals": operator.ge,
+    "DurationLessThan": operator.lt,
+    "DurationLessThanOrEquals": operator.le,
+}
+#: ``InRangeRegex``: a text such as ``1-10``, which the set operators take for a range.
+_RANGE = re.compile(r"([-|+]?[0-9]+(?:\.[0-9]+)?[A-Za-z]*)-([-|+]?[0-9]+(?:\.[0-9]+)?[A-Za-z]*)", re.ASCII)
 
 
 def _is_whole(v: Any) -> bool:
@@ -1847,6 +1938,126 @@ def _ordered(word: str, key: Any, value: Any) -> bool:
     return False
 
 
+def _old_duration(said: str, key: Any, value: Any) -> bool:
+    """``DurationOperatorHandler``: both sides as durations, a number as so many whole seconds."""
+
+    def length(side: Any) -> int | None:
+        if isinstance(side, str):
+            return _duration(side)
+        if _is_whole(side):
+            return _wrap(int(side) * 1_000_000_000)
+        return (
+            _wrap(_go_int(side, "a number compared with a duration") * 1_000_000_000) if type(side) is float else None
+        )
+
+    mine = length(key)
+    theirs = length(value) if mine is not None else None
+    return mine is not None and theirs is not None and bool(_OLD_DURATIONS[said](mine, theirs))
+
+
+def _sprint(value: Any) -> str | None:
+    """``toElement``: a text, a number or a truth value as Go prints it (``%v``); None for what no text stands for."""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if _is_whole(value):
+        return str(int(value))
+    if type(value) is float:
+        if value == 0:
+            return "-0" if math.copysign(1.0, value) < 0 else "0"
+        if math.isnan(value) or math.isinf(value):
+            return "NaN" if math.isnan(value) else "+Inf" if value > 0 else "-Inf"
+        # ``%v`` is ``%g`` with the fewest digits that say the number, and turns to an exponent at 1e6 and below 1e-4.
+        sign, figures, last = Decimal(repr(value)).as_tuple()
+        digits = "".join(map(str, figures)).rstrip("0")
+        power = len(figures) + int(last) - 1
+        if -5 < power < 6:
+            return format(Decimal(repr(value)).normalize(), "f")
+        more = f".{digits[1:]}" if len(digits) > 1 else ""
+        return f"{'-' if sign else ''}{digits[0]}{more}e{'-' if power < 0 else '+'}{abs(power):02d}"
+    return None
+
+
+def _either_way(a: str | None, b: str | None) -> bool:
+    """``wildcardElements``: each may be the pattern of the other, and what no text stands for meets ``*`` alone."""
+    if a is None or b is None:
+        known = b if a is None else a
+        return known is not None and known != "" and not known.strip("*")
+    return _wildcard(a, b) or _wildcard(b, a)
+
+
+def _within(text: str, span: re.Match[str]) -> bool:
+    """A text held to a range such as ``1-10``. Followed where all three are plain quantities."""
+    if text == span.group(0):
+        return True  # ``pattern.Validate`` takes two equal texts for a match before it reads a range
+    sides = [text, span.group(1), span.group(2)]
+    if any(s != "0" and _duration(s) is not None for s in sides):
+        raise NotFollowed("a range of durations in a set")
+    amount, low, high = (_quantity(s) for s in sides)
+    if low is None or high is None:
+        raise NotFollowed("a range in a set whose ends are no quantities")
+    if amount is None:
+        return False
+    return bool(low.amount <= amount.amount <= high.amount)
+
+
+def _in_set(word: str, key: Any, value: Any) -> bool:
+    """The operators In, AnyIn, AllIn and their negations (``pkg/engine/variables/operator``). They agree on a key
+    that is one value. On a list they ask after each element or after any, and In and NotIn know no wildcard there."""
+    negated = "not" in word
+    exact = word in {"in", "notin"}
+    _no_order(key, value)
+    single = _sprint(key)
+    if single is None and not _is_list(key):
+        return False
+    keys = [single] if single is not None else [_sprint(k) for k in key]
+    choices: list[str | None] | None = None  # None: what is no set, where each operator and its negation say no
+    if _is_list(value):
+        choices = [_sprint(v) for v in value]
+        if single is not None:
+            return any(_either_way(v, single) for v in choices) != negated
+    elif not isinstance(value, str):
+        one = _sprint(value)
+        if one is None:
+            return False
+        if single is not None:
+            return _wildcard(one, single) != negated
+        choices = [one]
+    else:
+        if single is not None and _wildcard(value, single):
+            return not negated
+        if single is None and len(keys) == 1 and keys[0] == value:
+            return not negated
+        span = None if exact else _RANGE.fullmatch(value)
+        if span is not None:
+            if single is not None:
+                return _within(single, span) != negated
+            if negated and word == "anynotin":
+                raise NotFollowed("a list held to a range with AnyNotIn")
+            hits = [_within(str(k) if k is not None else "", span) for k in keys]
+            return any(hits) if word == "anyin" else all(hits) if word == "allin" else not any(hits)
+        try:
+            given = _texts_in(value)
+        except ValueError:
+            if exact and single is not None:
+                return False  # a text that is no JSON is no set to In and NotIn
+            choices = [value]
+        else:
+            if given is None:
+                return False
+            choices = list(given)
+        if single is not None:
+            return (single in choices) != negated
+    alike = (lambda a, b: a is not None and a == b) if exact else _either_way
+    found = [any(alike(k, v) for v in choices) for k in keys]
+    if word in {"in", "allin"}:
+        return all(found)
+    if word == "anyin":
+        return any(found)
+    return not any(found) if word == "allnotin" else not all(found)
+
+
 def _one_condition(condition: Any, sub: Callable[[Any], Any]) -> bool:
     if not isinstance(condition, dict):
         raise NotFollowed("a condition that is no map of key, operator and value")
@@ -1860,8 +2071,10 @@ def _one_condition(condition: Any, sub: Callable[[Any], Any]) -> bool:
         return _equal(key, value)[1]
     if word in _ORDER:
         return _ordered(word, key, value)
-    if word in _SETS or word in _OLD_DURATIONS:
-        raise NotFollowed(f"the operator {condition.get('operator')}")
+    if word in _SETS:
+        return _in_set(word, key, value)
+    if condition.get("operator") in _OLD_DURATIONS:
+        return _old_duration(str(condition["operator"]), key, value)
     raise KyvernoError(f"failed to create handler for condition operator {str(condition.get('operator'))[:40]!r}")
 
 
@@ -1871,7 +2084,6 @@ def holds(conditions: Any, context: Any, operation: str = "", now: str | None = 
     The block is a list of conditions, or a map of ``any`` and ``all``; none at all holds. Key and value are
     substituted as `substitute` does, and compared by Kyverno's operator in Kyverno's order, so an ``any`` that has
     held does not ask the condition after it. An error in a variable is `KyvernoError`: the rule ends in one.
-    Equals, NotEquals and the four orders are followed; the set operators (In, AnyIn, ...) are `NotFollowed`.
     ``all_first`` is the order of a cleanup policy, which asks ``all`` before ``any`` and takes an empty ``any``
     for none."""
 

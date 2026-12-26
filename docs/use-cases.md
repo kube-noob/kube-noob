@@ -2634,9 +2634,10 @@ Gatekeeper rests on Gatekeeper's documentation.
 
 ### Move off legacy Kyverno policies before 1.20
 
-Kyverno 1.19 deprecated ClusterPolicy, Policy, the cleanup
-policies and the legacy PolicyException, and 1.20 removes them. `kube-noob policy migrate-check -f policies/` reads
-your policies and says, rule by rule, what moves to the CEL types and how. A rule is `direct` when a
+What becomes of each part of them without Kyverno is on [a page of its own](kyverno.md).
+
+Kyverno 1.19 deprecated ClusterPolicy, Policy, the cleanup policies and the legacy PolicyException, and 1.20 removes
+them. `kube-noob policy migrate-check -f policies/` reads your policies and says, rule by rule, what moves to the CEL types and how. A rule is `direct` when a
 `validationFailureAction: Enforce` becomes `validationActions: [Deny]` or a label pattern becomes a CEL check. It is
 `inverted` when a `deny` must be rewritten as the allowed case. It is `manual` for JMESPath, API lookups, anchors or
 strategic merge patches, and `blocked` when Kyverno documents no CEL equivalent, such as `sum()` or manifest
@@ -2776,6 +2777,65 @@ that has no expected result in it, is `not determined`. As in Kyverno, the mutat
 validate rules see what they leave. In one thing the answer is another on purpose: where no rule looks at the object a
 result names, `kyverno test` passes whatever is expected, and kube-noob takes that for `skip`.
 
+### What do your Kyverno policies say of everything that is there?
+
+An admission policy decides about what comes in. What was there before, and the lookups an admission policy cannot
+make, are the other half of what Kyverno did:
+
+```bash
+kube-noob policy scan -p policies/ -f k8s/ --complete --report reports.yaml
+kube-noob --cluster-enabled policy scan -p policies/
+```
+
+Each validate rule is asked about each object it is for, as Kyverno's reports controller asks: as if the object were
+made now, by nobody. The answer is Kyverno's word for it: pass, fail, warn (a policy with
+`policies.kyverno.io/scored: "false"`), error or skip. Such a question holds the object, its namespace and the
+operation `CREATE`, and nothing else of a request: `request.name` or `request.oldObject` is unknown there, as it is to
+Kyverno's own scan. An object whose file names no namespace is taken as one of `default`.
+
+A rule with an `apiCall` in its `context` is answered by the objects given, so "no two Ingresses with one host" is
+decided in CI:
+
+- An object that is looked up by name is read where it is among the files. One that is not may be in the cluster, and
+  the rule is then not determined.
+- A list is every object of its kind that there is. Files say that only with `--complete`: with it, what is not among
+  them does not exist. A cluster says it by itself.
+- A policy with `background: false` is asked only when an object is made, and then the object is in no list yet.
+  Kyverno's own reports leave such a policy out; here it is asked in that way.
+- What the API server fills in is not in a file. A rule that reads the whole of an object it looked up, or a field the
+  server sets, is not determined. A file written by `kubectl get -o yaml` holds those fields (it has a `uid` and a
+  `resourceVersion`) and is read as what the cluster has, except for a Secret and for `metadata.managedFields`.
+- A call the API server would refuse is an error of the rule and no empty list: a version it does not serve, or a
+  label selector with a value no label can have. `tier>1` holds a label to a whole number, as the API server does.
+- Two objects of one kind and name in the files make a list that is not determined.
+
+Every rule has a row with how many objects it looked at, and one that looked at none is named: a rule for a kind that
+nobody has reads like a clean report. What was not read is named too, and is never a clean run: a document that is no
+Kubernetes object, a policy of a newer kind among the legacy ones, a `verifyImages` rule, and a policy Kyverno itself
+does not take, such as one with two rules of one name. `--report` writes one PolicyReport for each object, in the form
+Kyverno writes and Policy Reporter reads; `--report-api openreports.io/v1alpha1` writes the newer one. What was not
+determined stands there as an `error` with the property `kube-noob.com/result: undetermined`, and what was not read in
+a ClusterPolicyReport of its own, `kube-noob-not-read`.
+Without `--at` a report has no time in it, so the same input makes the same file, and a rule that asks how long ago
+something was (`time_since()`) is not determined.
+
+Exit code 1 means that a rule fails or ends in an error, 5 that none does and something is not determined or was not
+read, or that no rule looked at any object.
+
+Measured against Kyverno 1.19.2's command line, asked the way the command asks, none different:
+
+- the library's validate rules on their own test objects: 11,414 pairs, 18 more not determined;
+- made-up rules with conditions, loops, contexts and exceptions: 15,643 pairs, 2,237 more not determined;
+- made-up rules that read ConfigMaps: 2,537 pairs;
+- made-up rules that call the API server, on a Kubernetes 1.35 one, some with addresses and selectors it refuses:
+  1,710 pairs, 153 more not determined.
+
+The same rules worked out by the expressions alone, also where an admission policy decided, differ nowhere either.
+
+Not followed, and then not determined: a lookup in an image registry, Kyverno's own cache (`globalReference`), a call
+that posts, the roles of whoever asks, and an address that names no kind of Kubernetes' own and of none of the
+CustomResourceDefinitions given.
+
 ### Keep what Kyverno generated, without Kyverno
 
 A generate rule has Kyverno create a resource whenever a trigger appears: a default-deny NetworkPolicy and a quota for
@@ -2827,7 +2887,10 @@ take the policy at all, so the file does not say one thing.
 A rule is followed exactly or it is refused for that trigger, with the reason, and a refusal is never taken for
 nothing to do. Refused is:
 
-- a context entry that asks the API server or reads a ConfigMap, and for now a plain `variable` entry too;
+- a context entry that asks an image registry or reads Kyverno's own cache. A `variable` is worked out, and a
+  ConfigMap or a call of the API server is answered by the objects given: one that is not among the files may be in
+  the cluster, and a list is all there is only with `--complete`, which says that the files hold every object of the
+  kinds the rules look up;
 - `request.userInfo` and the rest of what a request holds beside the object: a file of what exists does not say who
   made it;
 - a rule that runs on DELETE or UPDATE only, which is something that happened;
@@ -2840,8 +2903,7 @@ nothing to do. Refused is:
 - an expression that tells a whole number held as an integer from one held as a float, such as
   `request.object.spec.replicas > `2``: Kyverno's controller and its command line differ there;
 - `random()`, `time_now()`, `parse_yaml()`, `semver_compare()`, `x509_decode()`, `sha1()` and `md5()` (kube-noob has
-  no hash that a system in FIPS mode refuses), the set operators (`In`, `AnyIn`,
-  `AllIn` and their negations), a `$( )` reference, and a rule of a namespaced `Policy`;
+  no hash that a system in FIPS mode refuses), a `$( )` reference, and a rule of a namespaced `Policy`;
 - a document among the manifests that is no object: a list, one without a kind or without a name. It is named, and
   the answer is exit 5;
 - an object of a custom kind that names no namespace, where the namespace makes a difference: give its
@@ -2849,7 +2911,7 @@ nothing to do. Refused is:
 - two triggers that generate the same resource differently, where what Kyverno leaves is a matter of timing, and a
   `foreach` that makes one resource twice differently under `synchronize`;
 - a `PolicyException` among the policy files that names the rule: whether Kyverno heeds exceptions is its
-  configuration;
+  configuration. Give its file with `--exception` and it is followed;
 - under `generateExisting`, `request.operation` and a trigger that is itself generated here: Kyverno then goes
   through every trigger there is, whoever made it, and asks with no operation;
 - `--kyverno-labels` for a trigger whose file holds no `metadata.uid`, which Kyverno's label carries.
@@ -2877,9 +2939,11 @@ kube-noob policy cleanup -p policies/ -f k8s/ --at 2026-01-01T00:00:00Z
 ```
 
 For each `CleanupPolicy` and `ClusterCleanupPolicy` it says which objects a run at that time would delete, with match,
-exclude and the conditions worked out (`target`, `time_now_utc()`), and which objects with the label
+exclude and the conditions worked out (`target`, `time_now_utc()`, `time_since()`), and which objects with the label
 `cleanup.kyverno.io/ttl` are past their time. It deletes nothing. From files, an age needs the object's
-`creationTimestamp` in the file; without `--at` the time is now. A `CleanupPolicy` whose file names no namespace
+`creationTimestamp` in the file; without `--at` the time is now. The entries of a `context` are answered by the
+objects given, with `--complete` as above. An entry that reads the object itself is not followed: Kyverno loads it for
+the first object of a run and keeps it for the rest. A `CleanupPolicy` whose file names no namespace
 needs `-n`, since it deletes only in the namespace it is applied to. With `--cluster-enabled` the label is read on
 the objects the policies name; no list of every kind is made, so the answer says the rest was not read and is exit
 5. `--no-ttl` leaves the label out.
@@ -2888,19 +2952,20 @@ What was measured, against Kyverno 1.19.2 itself:
 
 - Kyverno's JMESPath, its functions, its `{{ }}` substitution and its condition operators are worked out by
   `kube_noob.kyverno_vars`. On 130,000 made-up expressions, documents, conditions and elements of a `foreach` (four
-  seeds), against a Go build of Kyverno's own packages, 122,517 are answered the same and 7,483 are not followed and
+  seeds), against a Go build of Kyverno's own packages, 124,552 are answered the same and 5,448 are not followed and
   said so. None differs. 16,252 of them are one element of a `foreach`, put into the context by Kyverno's own code as
   its controller does it: a map or a list keeps the whole numbers of the trigger as integers, a number alone does not.
 - 1,500 expressions against the released `kyverno jp query`: 1,473 the same, 26 not followed, one with an answer
   that binary could not print.
-- Of the 20 generate rules in Kyverno's policy library, 10 give the same objects as `kyverno apply` on 51 pairs of a
-  policy and a trigger, with Kyverno's labels on. One copies a Secret. Nine are refused: four read the cluster
-  through a context entry, two have a context entry that is a plain variable (not followed yet), one runs on DELETE
-  only, one matches on cluster roles, one uses `random()`.
-- 1,200 made-up rules over seven seeds, each on six made-up triggers, both sides reading the same YAML files: 379
-  pairs give the same objects, 3,966 give nothing in both, 1,261 are not determined, none differs. 136 pairs are not
-  compared because Kyverno's command line runs a `foreach` whatever the rule's preconditions say, and 37 because it
-  creates what an API server would refuse.
+- Of the 20 generate rules in Kyverno's policy library, 10 give the same objects as `kyverno apply` on 53 pairs of a
+  policy and a trigger, with Kyverno's labels on. One copies a Secret. Nine are not worked out: two use `random()`,
+  two are about Rancher's Secrets (`parse_yaml()`, two context entries of one name), two ask for the namespace of a
+  Namespace, one runs on DELETE only, one on an exec only, one matches on cluster roles.
+- 1,200 made-up rules, contexts among them, each on six made-up triggers, both sides reading the same YAML files: 401
+  pairs give the same objects, 3,942 give nothing in both, 1,061 are not determined, none differs. With one or two
+  PolicyExceptions beside the rule: 119, 1,732 and 296, none differs. 61 pairs are not compared because Kyverno's
+  command line runs a `foreach` whose preconditions it could not work out, and 56 because it creates what an API
+  server would refuse.
 - A clone: `kyverno test` passes the file kube-noob writes and fails it with one value changed.
 - Both cleanup policies of the library: their conditions give the answer of Kyverno's evaluator on 400 made-up
   objects.
@@ -2990,6 +3055,96 @@ defaults the API server fills in before it asks a policy.
 
 `policy test` runs the mutate results of a `kyverno-test.yaml` too: the rule has to change the object, and the policy
 has to leave the object the test names under `patchedResources`.
+
+### Verify image signatures without a webhook that calls a registry
+
+A Kyverno `verifyImages` rule has Kyverno's webhook fetch signatures from a registry and ask a transparency log
+while the pod waits, and Kyverno 1.20 no longer runs the rule. The same rule can be decided in two steps that need
+nothing running in the cluster. Your pipeline saves the evidence when it builds or promotes an image:
+
+```bash
+cosign save --dir evidence/ghcr.io/org/app/v1.4.2 ghcr.io/org/app@sha256:<digest>
+```
+
+`cosign save` writes an OCI image layout with the image's manifest, its `.sig` and `.att` manifests and the
+sigstore bundles attached to it. The directory stands in for the registry: each image is saved under
+`<registry>/<repository>/<any name>/`, and a rule's `repository:` (signatures kept elsewhere) is looked up the same
+way. Docker Hub is `index.docker.io`, with `library/` for a one-word image, as cosign names it. Then, with no
+network:
+
+```bash
+kube-noob policy verify-images -p policies/ -f k8s/ --evidence evidence/ --trusted-root trusted_root.json
+```
+
+Every image a rule covers is listed with one of four answers. The exit code is 0 when at least one is verified and
+the others are verified or skipped, 1 when one is not verified or a rule is not followed, and 5 when something is not
+determined or no image was verified at all:
+
+- `verified`: the checks of Kyverno 1.19.2 that this knows were made here and held. They were compared with Kyverno's
+  own command line on made-up policies and signatures; `CHANGELOG.md` has the numbers.
+- `not verified`, with the reason: no signature, wrong key, wrong identity, wrong issuer, digest differs,
+  attestation missing, condition false, not enough attestors, certificate expired, log entry.
+- `not determined`: a check could not be made from the files, or the evidence for the image was not saved or could not
+  be read. It is never counted as a pass.
+- `skipped`: the rule's `skipImageReferences` names it, as it is written and by its digest, or the rule has no attestor
+  and says `required: false`. Nothing was verified.
+
+Three things are not determined on purpose. An image named by a tag: which digest the tag points to is known only
+to the registry. Give it with `--digests`, a file of lines `IMAGE DIGEST` that your pipeline writes
+(`echo "ghcr.io/org/app:v1 $(crane digest ghcr.io/org/app:v1)" >> digests.txt`); the report then says that the tag
+was resolved from that file and that a tag can move. A signature with no transparency log entry stored beside it,
+where the rule asks for one: Kyverno would ask Rekor. A rule checks the log unless its attestor says
+`rekor: {ignoreTlog: true}`, also for a plain public key. And a keyless attestor without roots of its own when no
+`--trusted-root` is given: Fulcio's certificates and the keys of the Rekor and CT logs come from that file, a
+sigstore `trusted_root.json` (`cosign trusted-root create --fulcio ... --rekor ... --ctfe ... --out
+trusted_root.json` writes one for your own services; the public instance publishes its own).
+
+cosign 2 writes signatures as `.sig` manifests, which a rule of `type: Cosign` (the default) reads; cosign 3 writes
+sigstore bundles, which a rule of `type: SigstoreBundle` reads. A rule reads one kind and never the other, as in
+Kyverno. Images no rule covers are listed as `not covered by any rule`, and a policy of another kind among the policy
+files as `policy not read`; neither changes the exit code while another image is verified. A pattern with a typo that
+covers nothing is exit 5.
+
+With `-o` the result becomes a policy the API server enforces by itself:
+
+```bash
+kube-noob policy verify-images -p policies/ -f k8s/ --evidence evidence/ -o admission.yaml
+```
+
+It writes a ValidatingAdmissionPolicy and binding for each entry of each rule, and of each rule Kyverno writes for
+Deployments, other pod controllers and CronJobs. For the images the entry covers, with the name read as Kyverno reads
+it (`nginx`, `docker.io/nginx`, `nginx:1.25@sha256:...`), the policy admits the digests just verified for that entry,
+and the images it skips by `skipImageReferences`, which nothing was verified of. Two rules that would write an object
+of one name write none, and the exit code is 1. What it cannot do as Kyverno does is in the rule's notes:
+
+- It refuses a covered image that has no digest, and a skipped one too where the rule has Kyverno write or ask for a
+  digest. Kyverno resolves the tag at the registry, and writes the digest in when the rule says `mutateDigest`. An API
+  server cannot ask a registry. The report prints the digest of each resolved tag
+  (`digest: IMAGE -> IMAGE@sha256:...`) so that the manifests can name it.
+- The list is what was verified at one moment (`--now`, by default the time of the run). An image signed since is
+  refused until the policy is written again. A signature that would no longer verify stays admitted until then.
+- The digests are in the policy's own expression. Past 60,000 characters (`--digest-list` chooses) they go into a
+  ConfigMap that the policy reads as its parameter. Whoever may change that ConfigMap decides which images are
+  admitted, and without it the policy refuses every object its rule looks at. On the Kubernetes 1.35 API server
+  this was tried on, a ConfigMap that was deleted went on being used for more than half a minute: after changing
+  it, send one pod that must be refused and one that must be admitted.
+
+What is not followed is listed with its reason and is exit 1: a `context` lookup, a key in a Secret or a KMS,
+Notary signatures, a variable `{{ }}` in the rule, preconditions, a timestamp authority, an attestation without
+attestors, a kind with a wildcard when writing a policy, a field Kyverno's policies do not have. A rule with
+`mutateDigest` and the action Audit is one Kyverno refuses to store; `--action enforce` reads it as enforced, and
+`--action audit` changes only what the written policy does. Conditions on an attestation are held to the predicate as
+Kyverno holds them. One that asks for the time since a moment (`time_since` up to now), or reads a name that Kyverno
+has beside the predicate (`request`, `images`, `image`, the attestation's own name) is not determined. `--exception`
+takes PolicyExceptions as `policy compile` does. Image extractors are followed when
+verifying and are not written into an admission policy. RFC 3161 timestamps, entries of Rekor's second version, name
+and policy constraints on a certificate and keys on other curves than P-256 and P-384 are not determined. An object
+without a namespace is taken to be in `default`, as `kubectl apply` would put it there.
+
+What this was held to: Kyverno's command line for signatures, attestations, conditions and matching; cosign 3.0.6 and
+3.1.7 and the source of sigstore-go 1.3.0 for sigstore bundles, since Kyverno's command line takes its trusted root
+for those from the network. The written policies were tried on a Kubernetes 1.35 API server in their first form and
+not again since their expressions changed.
 
 ### Would the API server take this? Admission policies in CI
 

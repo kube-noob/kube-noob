@@ -361,6 +361,21 @@ def _run_materialize(b: RecordingBackend, _: Path) -> Any:
     return [kyverno_generate.check(report, source), kyverno_cleanup.dry_run([sweep], source, "2026-01-01T00:00:00Z")]
 
 
+def _run_policy_scan(b: RecordingBackend, _: Path) -> Any:
+    """`policy scan` (G662): the kinds the rules name, and those a rule looks up by a call of the API server."""
+    from kube_noob import impact, kyverno_generate, kyverno_scan
+
+    looks_up = {"name": "found", "apiCall": {
+        "urlPath": "/apis/networking.k8s.io/v1/ingresses", "jmesPath": "items[].metadata.name"}}  # fmt: skip
+    named = {"key": "{{ request.object.metadata.name }}", "operator": "AnyIn", "value": "{{ found }}"}
+    rule = {"name": "r", "match": {"any": [{"resources": {"kinds": ["Pod"]}}]}, "context": [looks_up],
+            "validate": {"message": "no", "deny": {"conditions": {"any": [named]}}}}  # fmt: skip
+    policy = {"apiVersion": "kyverno.io/v1", "kind": "ClusterPolicy",
+              "metadata": {"name": "p", "annotations": {"pod-policies.kyverno.io/autogen-controllers": "none"}},
+              "spec": {"rules": [rule]}}  # fmt: skip
+    return kyverno_scan.scan([policy], kyverno_generate.LiveSource(impact.LiveWorld(b)))
+
+
 def _run_prove(b: RecordingBackend, _: Path) -> Any:
     from kube_noob import impact, proof
 
@@ -464,6 +479,13 @@ RUNNERS: list[tuple[str, str, Any]] = [
         "is never read, and a ConfigMap's data is masked as everywhere (recorded here for rules that name a "
         "Namespace, a NetworkPolicy, a ConfigMap and a Pod)",
         _run_materialize,
+    ),
+    (
+        "`policy scan`",
+        "the kinds the rules of the Kyverno policies given name, the labels of the namespaces those are in, and the "
+        "kinds a rule looks up itself. Only kinds on the allowlist, and never a Secret (recorded here for a rule for "
+        "Pods that looks up Ingresses)",
+        _run_policy_scan,
     ),
     (
         "`plan --promise`, `prove`",

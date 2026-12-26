@@ -359,7 +359,8 @@ def test_the_namespace_of_a_request_is_read_without_a_call() -> None:
     ],
 )
 def test_what_a_policy_of_kubernetes_cannot_look_up_is_refused_by_name(entry: Obj, why: str) -> None:
-    c = _made(_deny("{{ v }}", "Equals", "x", context=[{"name": "v", **entry}]))
+    asks = "{{ v.data.x }}" if "configMap" in entry else "{{ v }}"  # Kyverno takes no other question about one
+    c = _made(_deny(asks, "Equals", "x", context=[{"name": "v", **entry}]))
     assert not c.objects and why in c.refused, c.refused
     # Kyverno loads an entry only where something asks for it, and so an entry nobody reads refuses nothing.
     unread = _made(_deny("{{ request.object.a }}", "Equals", "x", context=[{"name": "v", **entry}]))
@@ -371,7 +372,7 @@ def test_what_a_policy_of_kubernetes_cannot_look_up_is_refused_by_name(entry: Ob
     [
         ([_var("v", value="a", default="b")], "without a jmesPath"),
         ([_var("v", jmesPath="a..b")], "Kyverno does not take"),
-        ([_var("v", value="{{ `5` }}")], "Kyverno does not take"),
+        ([_var("v", value="{{ `5` }}")], "does not take the policy"),
         ([_var("request", value="a")], "of the name"),
     ],
 )

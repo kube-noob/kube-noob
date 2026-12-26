@@ -3844,6 +3844,77 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
     _exception_option(pmu)
     pmu.add_argument("--diff", action="store_true", help="print a unified diff of each object that changes")
     pmu.add_argument("-o", "--output", help="write the objects as they leave here as YAML (default: stdout)")
+    pvi = psub.add_parser(
+        "verify-images",
+        help="Kyverno's verifyImages rules without Kyverno: verify cosign signatures from saved evidence, offline",
+        description="Holds each verifyImages rule of a Kyverno ClusterPolicy or Policy to the images of the manifests, "
+        "as Kyverno 1.19 does, and verifies cosign signatures and attestations from a directory that `cosign save` "
+        "wrote beforehand (--evidence DIR, with each image saved under DIR/<registry>/<repository>/<any name>/). No "
+        "registry and no transparency log is asked. Each covered image is verified, not verified (no signature, wrong "
+        "key, wrong identity, wrong issuer, digest differs, attestation missing, condition false, not enough "
+        "attestors) or not determined (a tag whose digest only the registry knows, no log entry stored with the "
+        "signature, no trusted root given). With -o it writes a ValidatingAdmissionPolicy and binding per rule that "
+        "admit, for the images the rule covers and does not skip, only the digests just verified. Nothing is applied. "
+        "Exit codes: 0 at least one image is verified and none is anything worse than skipped, 1 one is not verified "
+        "or a rule is not compiled or not written, 5 something is not determined, evidence could not be read, or no "
+        "image was checked at all, 2 a usage error, 4 refused input. Example: "
+        "kube-noob policy verify-images -p policies/ -f k8s/ --evidence evidence/ --trusted-root trusted_root.json",
+    )
+    pvi.add_argument("-p", "--policy", action="append", required=True, help="Kyverno policies: YAML or a directory")
+    pvi.add_argument("-f", "--file", action="append", required=True, help="the manifests: YAML, a directory or -")
+    _exception_option(pvi)
+    pvi.add_argument(
+        "--evidence",
+        metavar="DIR",
+        help="what `cosign save --dir DIR/<registry>/<repository>/<name> IMAGE` wrote for each image; without it "
+        "nothing is verified and every covered image is not determined",
+    )
+    pvi.add_argument(
+        "--trusted-root",
+        metavar="FILE",
+        help="a sigstore trusted_root.json: Fulcio's certificates and the keys of the Rekor and CT logs, for an "
+        "attestor that does not carry its own",
+    )
+    pvi.add_argument(
+        "--digests",
+        metavar="FILE",
+        help="lines of IMAGE DIGEST (ghcr.io/org/app:v1 sha256:...): what each tag pointed to when the evidence "
+        "was saved, as `crane digest IMAGE` prints it",
+    )
+    pvi.add_argument("-o", "--output", help="write the admission policies and bindings here as YAML")
+    pvi.add_argument(
+        "--action",
+        choices=["as-written", "enforce", "audit"],
+        default="as-written",
+        help="what the written policies do, whatever each policy says: refuse (enforce) or only record (audit). "
+        "enforce also reads each rule as it is once its policy enforces (default as-written)",
+    )
+    pvi.add_argument(
+        "--digest-list",
+        choices=["auto", "inline", "configmap"],
+        default="auto",
+        help="where -o puts the verified digests: in the policy's own expression, or in a ConfigMap the policy "
+        "reads as its parameter (default auto: a ConfigMap once the list passes 60,000 characters)",
+    )
+    pvi.add_argument(
+        "--param-namespace",
+        default="kube-noob",
+        metavar="NS",
+        help="the namespace of that ConfigMap (default kube-noob)",
+    )
+    pvi.add_argument(
+        "--now",
+        metavar="TIME",
+        help="the moment the check is made for, as 2026-01-02T15:04:05Z (default: now): a certificate without a "
+        "log entry must be valid then, and a condition that reads the clock reads this",
+    )
+    pvi.add_argument(
+        "--plural",
+        action="append",
+        default=[],
+        metavar="KIND=PLURAL",
+        help="the resource name of a kind that is not Kubernetes' own; repeat",
+    )
     pte = psub.add_parser(
         "test",
         help="Run kyverno-test.yaml files for legacy policies without Kyverno: each expected result, held to the rule",
@@ -3879,6 +3950,52 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
     pad.add_argument("-f", "--file", action="append", required=True, help="the manifests: YAML, a directory or -")
     _exception_option(pad)
     pad.add_argument("--no-pods", action="store_true", help="do not ask about the pod of each controller")
+    psc = psub.add_parser(
+        "scan",
+        help="What do Kyverno policies say of everything that is there? Each rule on each object, and PolicyReports",
+        description="Asks each validate rule of legacy Kyverno policies about each object among the manifests, or in "
+        "the cluster with --cluster-enabled (read-only), as Kyverno's reports controller does, and needs no Kyverno. "
+        "A rule is decided by the admission policy it compiles to. One that no admission policy can hold, such as one "
+        "that looks up other objects, is worked out from the objects given: an apiCall in its context is answered by "
+        "them. A list it asks for is every object of that kind there is, so from files it is answered only with "
+        "--complete, which says that the files hold them all. Every rule has a row with how many objects it looked "
+        "at, also one that looked at none, and what could not be determined is counted and named. --report writes one "
+        "PolicyReport for each object to a file. Exit codes: 0 every rule passes, warns or is skipped on every object, "
+        "1 a rule fails or ends in an error, 5 neither and something is not determined, 2 a usage error. "
+        "Example: kube-noob policy scan -p policies/ -f k8s/ --report reports.yaml",
+    )
+    psc.add_argument("-p", "--policy", action="append", required=True, help="the Kyverno policies: YAML or a directory")
+    psc.add_argument("-f", "--file", action="append", default=[], help="the manifests: YAML, a directory or -")
+    psc.add_argument(
+        "--complete",
+        action="store_true",
+        help="with -f: the files hold every object of the kinds the rules look up, so what is not there does not exist",
+    )
+    _exception_option(psc)
+    psc.add_argument("--report", default=None, metavar="FILE", help="write a PolicyReport for each object here as YAML")
+    psc.add_argument(
+        "--report-api",
+        choices=["wgpolicyk8s.io/v1alpha2", "openreports.io/v1alpha1"],
+        default="wgpolicyk8s.io/v1alpha2",
+        help="the API the reports are written for (default wgpolicyk8s.io/v1alpha2, which Policy Reporter reads)",
+    )
+    psc.add_argument(
+        "--at", default=None, metavar="TIME",
+        help="the time of the run as RFC 3339, for time_now_utc() and for the reports, which else have none",
+    )  # fmt: skip
+    psc.add_argument(
+        "-n", "--namespace", default="default",
+        help="with -f: the namespace of objects that name none, as kubectl apply -n (default: default)",
+    )  # fmt: skip
+    psc.add_argument(
+        "--exclude-namespace",
+        dest="exclude_namespaces",
+        action="append",
+        default=[],
+        metavar="NS",
+        help="a namespace to leave alone (repeat); kyverno-defaults for the four Kyverno's own configuration names",
+    )
+    psc.add_argument("--context", default=None, help="the kubeconfig context to read (default: the current one)")
     prd = psub.add_parser(
         "ready",
         help="Which policies may go from warning to refusing, and what would stop when they do",
@@ -4013,7 +4130,14 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         help="put Kyverno's labels on what is generated (app.kubernetes.io/managed-by: kyverno and "
         "generate.kyverno.io/*); a Kyverno that still runs then takes the resource for its own",
     )
-    pma.add_argument("--at", default=None, metavar="TIME", help="the time of the run for time_now_utc(), as RFC 3339")
+    pma.add_argument(
+        "--complete",
+        action="store_true",
+        help="with -f: the files hold every object of the kinds the rules look up, so what is not there does not exist",
+    )
+    pma.add_argument("--at", default=None, metavar="TIME", help="the time of the run for time_now_utc() and "
+                     "time_since(), as RFC 3339")  # fmt: skip
+    _exception_option(pma)
     pma.add_argument(
         "-n", "--namespace", default="", help="with -f: the namespace of objects that name none, as kubectl apply -n"
     )
@@ -4043,6 +4167,11 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
     pcl.add_argument("-p", "--policy", action="append", required=True, help="the cleanup policies: YAML or a directory")
     pcl.add_argument("-f", "--file", action="append", default=[], help="the manifests: YAML, a directory or -")
     pcl.add_argument("--at", default=None, metavar="TIME", help="the time of the run, as RFC 3339 (default: now)")
+    pcl.add_argument(
+        "--complete",
+        action="store_true",
+        help="with -f: the files hold every object of the kinds a context looks up; what is not there does not exist",
+    )
     pcl.add_argument(
         "--exclude-namespace",
         dest="exclude_namespaces",
@@ -7121,10 +7250,14 @@ def _policy(a: argparse.Namespace, s: Settings, kit: Any, fmt: str) -> int:
         return _policy_compile(a, fmt)
     if a.policy_cmd == "mutate":
         return _policy_mutate(a, fmt)
+    if a.policy_cmd == "verify-images":
+        return _policy_verify_images(a, fmt)
     if a.policy_cmd == "test":
         return _policy_test(a, fmt)
     if a.policy_cmd == "admit":
         return _policy_admit(a, fmt)
+    if a.policy_cmd == "scan":
+        return _policy_scan(a, s, fmt)
     if a.policy_cmd == "ready":
         return _policy_ready(a, fmt)
     if a.policy_cmd == "default-deny":
@@ -7481,6 +7614,124 @@ def _policy_compile(a: argparse.Namespace, fmt: str) -> int:
     return 1 if summary["notCompiled"] else 0
 
 
+def _policy_verify_images(a: argparse.Namespace, fmt: str) -> int:
+    import calendar
+
+    from kube_noob import cosign_verify as cv
+    from kube_noob import kyverno_images as ki
+    from kube_noob.yamlio import dump_yaml
+
+    plurals = {}
+    for said in a.plural:
+        kind, _, plural = said.partition("=")
+        if not kind or not plural:
+            raise ConfigError(f"--plural takes KIND=PLURAL, such as TaskRun=taskruns, not {said!r}")
+        plurals[kind] = plural
+    now = int(time.time())
+    if a.now:
+        try:
+            now = calendar.timegm(time.strptime(a.now, "%Y-%m-%dT%H:%M:%SZ"))
+        except ValueError as exc:
+            raise ConfigError(f"--now takes a time such as 2026-01-02T15:04:05Z, not {a.now!r}") from exc
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
+    evidence = trust = None
+    digests: dict[str, str] = {}
+    try:
+        if a.evidence:
+            if not Path(a.evidence).is_dir():
+                raise ConfigError(f"--evidence {a.evidence} is not a directory")
+            evidence = cv.Evidence(Path(a.evidence))
+        if a.trusted_root:
+            trust = cv.load_trusted_root(Path(a.trusted_root).read_bytes())
+        if a.digests:
+            for number, line in enumerate(Path(a.digests).read_text(encoding="utf-8").splitlines(), 1):
+                words = line.split()
+                if not words or words[0].startswith("#"):
+                    continue
+                if len(words) != 2 or not re.fullmatch(r"sha256:[a-f0-9]{64}", words[1]):
+                    raise ConfigError(f"--digests line {number} is not IMAGE sha256:<64 hex digits>")
+                name = str(ki.parse_image(words[0]))
+                if "@" in name or digests.setdefault(name, words[1]) != words[1]:
+                    raise ConfigError(f"--digests line {number}: an image that has a digest already, or one tag "
+                                      "given two digests")  # fmt: skip
+    except cv.Unreadable as exc:
+        raise KubeNoobError(str(exc)) from exc
+    except ki.BadImage as exc:
+        raise ConfigError(f"--digests names an image that is not an image reference: {exc}") from exc
+    except OSError as exc:
+        raise ConfigError(f"a file could not be read: {type(exc).__name__}") from exc
+    ctx = ki.Context(evidence, trust, now, digests)
+    action = None if a.action == "as-written" else a.action
+    where = {"auto": "auto", "inline": "never", "configmap": "always"}[a.digest_list]
+    policies = _objects_of(_yaml_files(a.policy))
+    excepting, about = _policy_exceptions(a.exceptions, policies, shapes=False)
+    rep = ki.report(
+        policies, _objects_of(_yaml_files(a.file)), ctx, action, bool(a.output), where, a.param_namespace, plurals,
+        stamp, excepting,
+    )  # fmt: skip
+    if about:
+        rep["notes"] = about
+    summary = rep["summary"]
+    if not summary["rules"]:
+        raise ConfigError("no verifyImages rule of a kyverno.io ClusterPolicy or Policy among the policy files")
+    objects = rep.pop("objects")
+    if a.output:
+        text = "".join("---\n" + dump_yaml(o) for o in objects)
+        Path(a.output).write_bytes(text.encode("utf-8"))
+        rep["output"] = a.output
+    rep["checkedAt"] = stamp
+    if a.format != "text":
+        _emit(rep, fmt)
+        return ki.exit_code(rep)
+    noted: set[str] = set()
+    for row in rep["rules"]:
+        name = f"{row['policy']} / {row['rule']}"
+        if "notCompiled" in row:
+            _tprint(sanitize.one_line(f"not compiled: {name}: {row['notCompiled']}"))
+        elif "notWritten" in row:
+            _tprint(sanitize.one_line(f"not written: {name}: {row['notWritten']}"))
+        for note in row.get("notes", []):
+            # The rule Kyverno writes for a controller has the notes of the rule it is written from: once is enough.
+            line = f"note ({row['policy']} / {row.get('for', row['rule'])}): {note}"
+            if line not in noted:
+                noted.add(line)
+                _tprint(sanitize.one_line(line))
+        if row.get("exceptions"):
+            _tprint(sanitize.one_line(f"note ({name}): is not asked where a PolicyException applies: "
+                                      f"{', '.join(row['exceptions'])}"))  # fmt: skip
+    for line in rep.get("notes", []):
+        _tprint(sanitize.one_line(f"note: {line}"))
+    for r in rep["images"]:
+        what = f"{r['kind']}/{r['name']}" + (f" in {r['namespace']}" if r["namespace"] else "")
+        line = f"{r['status']}: {r['image']} of {what} ({r['policy']} / {r['rule']})"
+        if r["status"] != ki.VERIFIED:
+            line += f": {r.get('reason', '')}: {r.get('detail', '')}"
+        elif r.get("resolved"):
+            line += f": {r['resolved']}"
+        _tprint(sanitize.one_line(line))
+    for r in rep["notCovered"]:
+        what = f"{r['kind']}/{r['name']}" + (f" in {r['namespace']}" if r["namespace"] else "")
+        _tprint(sanitize.one_line(f"not covered by any rule: {r['image']} of {what}"))
+    for r in rep["unread"]:
+        _tprint(sanitize.one_line(f"not determined: {r['kind']}/{r['name']}: {r['why']}"))
+    for why in rep["evidenceProblems"]:
+        _tprint(sanitize.one_line(f"evidence not read: {why}"))
+    for r in rep["policiesNotRead"]:
+        _tprint(sanitize.one_line(f"policy not read: {r['kind'] or 'a document'}/{r['name']}: {r['why']}"))
+    for d in rep["digests"]:
+        _tprint(sanitize.one_line(f"digest: {d['image']} -> {d['pinned']}"))
+    _tprint(
+        f"{summary['verified']} verified, {summary['notVerified']} not verified, {summary['notDetermined']} not "
+        f"determined, {summary['skipped']} skipped, {summary['notCovered']} not covered by any rule; "
+        f"{summary['rules'] - summary['notCompiled']} of {summary['rules']} rules followed; checked for {stamp}"
+    )
+    if ki.exit_code(rep) == 5 and not summary["verified"] and not summary["notDetermined"]:
+        _tprint("no signature was checked: no image of these manifests is one that a rule asks a signature of")
+    if a.output:
+        _tprint(sanitize.one_line(f"wrote {len(objects)} objects to {a.output}; nothing is applied"))
+    return ki.exit_code(rep)
+
+
 class _OutsideRoot(Exception):
     """A test names a file outside the directory it may read in."""
 
@@ -7559,25 +7810,26 @@ def _policy_test(a: argparse.Namespace, fmt: str) -> int:
 def _policy_shapes(documents: list[Any]) -> None:
     """Refuse a policy or an exception whose shape Kyverno's own schema does not take: a list of letters is no list of
     names, whatever a program makes of it."""
+    from kube_noob import kyverno_cleanup as kcl
     from kube_noob import kyverno_compile as kc
     from kube_noob import kyverno_exceptions as kexc
     from kube_noob import kyverno_shape as shape
 
     for d in documents:
-        if kc.is_legacy(d) or kexc.is_exception(d):
+        if kc.is_legacy(d) or kexc.is_exception(d) or kcl.is_cleanup(d):
             said = shape.wrong(d, strict=kexc.is_exception(d))
             if said:
                 name = kexc.called(d)
                 raise ConfigError(f"{d['kind']} {name} is none that Kyverno takes: {said}")
 
 
-def _policy_exceptions(paths: list[str], policies: list[Any]) -> tuple[list[Any], list[str]]:
+def _policy_exceptions(paths: list[str], policies: list[Any], shapes: bool = True) -> tuple[list[Any], list[str]]:
     """The PolicyExceptions of ``--exception``, and what a reader of the answer has to know of them. One that lies
     among the policies is not used: it takes a rule away, and Kyverno heeds only those its configuration lets it."""
     from kube_noob import kyverno_exceptions as kexc
 
     given = _objects_of(_yaml_files(paths)) if paths else []
-    _policy_shapes([*policies, *given])
+    _policy_shapes([*(policies if shapes else []), *given])
     used = [d for d in given if kexc.is_exception(d)]
     for d in given:
         if isinstance(d, dict) and d.get("kind") == "PolicyException" and d not in used:
@@ -7901,7 +8153,9 @@ def _kyverno_inputs(a: argparse.Namespace, s: Settings) -> tuple[list[Any], Any,
     if a.file and (a.cluster_enabled or a.context):
         raise ConfigError("pass -f files, or --cluster-enabled with or without --context, not both")
     if a.file:
-        source: Any = kg.FileSource(read(a.file), getattr(a, "namespace", ""))
+        # `policy scan` asks as `kyverno apply` does, to which an object without a namespace is one of `default`.
+        fallback = "default" if a.policy_cmd == "scan" else ""
+        source: Any = kg.FileSource(read(a.file), getattr(a, "namespace", "") or fallback)
         if not source.objects:
             raise ConfigError("no object among the manifests")
     else:
@@ -7916,6 +8170,70 @@ def _kyverno_inputs(a: argparse.Namespace, s: Settings) -> tuple[list[Any], Any,
     return policies, source, skipped, a.at
 
 
+def _policy_scan(a: argparse.Namespace, s: Settings, fmt: str) -> int:
+    """`kube-noob policy scan` (G662)."""
+    from kube_noob import kyverno_compile as kc
+    from kube_noob import kyverno_scan as ks
+    from kube_noob import kyverno_vars as kv
+    from kube_noob import vap
+    from kube_noob.yamlio import dump_yaml
+
+    policies, source, skipped, now = _kyverno_inputs(a, s)
+    if a.complete and not a.file:
+        raise ConfigError("--complete is about files (-f): a cluster holds all it has")
+    excepting, notes = _policy_exceptions(a.exceptions, policies)
+    options = ks.Options(a.complete, now, skipped, tuple(excepting))
+    try:
+        report = ks.scan(policies, source, options)
+    except kc.Refused as exc:
+        raise ConfigError(str(exc)) from exc
+    if not report["rules"]:
+        raise ConfigError("no validate rule of a kyverno.io ClusterPolicy or Policy among the policy files")
+    if a.report:
+        seconds = kv._instant(kv._time(now)) // 1_000_000_000 if now else None
+        made = ks.policy_reports(report, a.report_api, seconds)
+        Path(a.report).write_bytes("".join("---\n" + dump_yaml(r) for r in made).encode("utf-8"))
+    summary = report["summary"]
+    notes = [*notes, *report["missed"]]
+    limits = ["asked as Kyverno's background scan asks: each object as one that is made now, by nobody"]
+    if not source.live:
+        limits.append("decided on each object as written: the API server fills in defaults before anybody asks")
+    rows = []
+    for x in report["results"]:
+        meta = vap.meta(x.object)
+        called = str(meta.get("name") or f"{meta.get('generateName')}*")
+        row = {"policy": x.policy, "rule": x.rule, "result": x.word, "kind": str(x.object.get("kind")),
+               "name": called, "namespace": str(meta.get("namespace") or "")}  # fmt: skip
+        if x.message:
+            row["message"] = x.message
+        rows.append(row)
+    if a.format != "text":
+        body: dict[str, Any] = {"summary": summary, "results": rows, "rules": report["rules"],
+                                "notes": notes, "limits": limits}  # fmt: skip
+        if report["unread"]:
+            body["notRead"] = report["unread"]
+        _emit({**body, "report": a.report} if a.report else body, fmt)
+        return ks.exit_code(report)
+    for r in rows:
+        if r["result"] in {"fail", "warn", "error", "undetermined"}:
+            where = f"{r['kind']}/{r['name']}" + (f" in {r['namespace']}" if r["namespace"] else "")
+            word = "not determined" if r["result"] == "undetermined" else r["result"]
+            _tprint(sanitize.one_line(f"{word}: {where}: {r['policy']} / {r['rule']}: {r.get('message', '')}"))
+    for line in report["unread"]:
+        _tprint(sanitize.one_line(f"not read: {line}"))
+    idle = [f"{r['policy']} / {r['rule']}" for r in report["rules"] if not r["objects"] and "notRead" not in r]
+    if idle:
+        shown = ", ".join(idle[:8]) + (f" and {len(idle) - 8} more" if len(idle) > 8 else "")
+        _tprint(sanitize.one_line(f"looked at no object: {shown}"))
+    said = ", ".join(f"{summary[w]} {'not determined' if w == 'undetermined' else w}" for w in ks.WORDS if summary[w])
+    _tprint(f"{summary['rules']} rules of {summary['policies']} policies on {summary['source']}: {said or 'no result'}")
+    if a.report:
+        _tprint(f"wrote {a.report}; nothing is applied")
+    for line in [*notes, *limits]:
+        _tprint(sanitize.one_line(f"note: {line}"))
+    return ks.exit_code(report)
+
+
 def _policy_materialize(a: argparse.Namespace, s: Settings, fmt: str) -> int:
     """`kube-noob policy materialize` (G658)."""
     import dataclasses
@@ -7924,7 +8242,11 @@ def _policy_materialize(a: argparse.Namespace, s: Settings, fmt: str) -> int:
     from kube_noob.yamlio import dump_yaml
 
     policies, source, skipped, now = _kyverno_inputs(a, s)
-    options = kg.Options(kyverno_labels=a.kyverno_labels, now=now, skip_namespaces=skipped)
+    if a.complete and not a.file:
+        raise ConfigError("--complete is about files (-f): a cluster holds all it has")
+    excepting, about = _policy_exceptions(a.exceptions, policies)
+    options = kg.Options(kyverno_labels=a.kyverno_labels, now=now, skip_namespaces=skipped, complete=a.complete,
+                         exceptions=tuple(excepting))  # fmt: skip
     report = kg.materialize(policies, source, options)
     if not report["summary"]["rules"]:
         raise ConfigError("no generate rule of a kyverno.io ClusterPolicy or Policy among the policy files")
@@ -7943,6 +8265,8 @@ def _policy_materialize(a: argparse.Namespace, s: Settings, fmt: str) -> int:
         body: dict[str, Any] = {"summary": summary, "rules": report["rules"], "triggers": rows}
         if report["unread"]:
             body["notRead"] = report["unread"]
+        if about:
+            body["notes"] = about
         if checked is not None:
             body["resources"] = checked["resources"]
         if written is not None:
@@ -7977,6 +8301,8 @@ def _policy_materialize(a: argparse.Namespace, s: Settings, fmt: str) -> int:
             say(sanitize.one_line(f"rule not followed: {rule['policy']} / {rule['rule']}: {rule['refused']}"))
         for note in rule["notes"]:
             say(sanitize.one_line(f"note: {rule['policy']} / {rule['rule']}: {note}"))
+    for line in about:
+        say(sanitize.one_line(f"note: {line}"))
     say(
         f"{summary['rules']} generate rules on {summary['triggers']} triggers from {summary['source']}: "
         f"{summary['objects']} resources generated, {summary['nothing']} triggers with nothing to generate, "
@@ -8008,7 +8334,10 @@ def _policy_cleanup(a: argparse.Namespace, s: Settings, fmt: str) -> int:
     if a.at is None:
         a.at = dt.datetime.now(dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     policies, source, skipped, now = _kyverno_inputs(a, s)
-    report = kcl.dry_run(policies, source, now, skipped, not a.no_ttl, a.namespace)
+    _policy_shapes([p for p in policies if kcl.is_cleanup(p)])
+    if a.complete and not a.file:
+        raise ConfigError("--complete is about files (-f): a cluster holds all it has")
+    report = kcl.dry_run(policies, source, now, skipped, not a.no_ttl, a.namespace, a.complete)
     summary = report["summary"]
     has_ttl = any(r.policy.startswith("the label") for r in report["rows"])
     if not summary["policies"] and not has_ttl:

@@ -642,6 +642,20 @@ def test_two_literals_have_one_answer_and_no_expression_is_stored_for_it() -> No
     assert kc.status(c, vap.Request(_probe()))[0] == "fail"
 
 
+@pytest.mark.parametrize("operator", ["DurationGreaterThanOrEquals", "DurationLessThan", "GreaterThan", "LessThan"])
+@pytest.mark.parametrize("value", [1e21, "1e21", 9.1e9, "1e400", 90, "90.5", -30])
+def test_a_number_past_what_a_duration_holds_is_no_constant_the_server_fails_on(operator: str, value: Any) -> None:
+    # Kubernetes 1.35 stored no policy for DurationGreaterThanOrEquals and 1e+21: "integer overflow".
+    for a, b in [("{{ request.object.a }}", value), (value, "{{ request.object.a }}")]:
+        c = kc.compile_policy(_policy(_rule(_one(a, operator, b))))[0]
+        assert c.objects, c.refused
+        for v in c.objects[0]["spec"]["variables"]:
+            assert cel.constant_fault(v["expression"]) == ""
+    c = kc.compile_policy(_policy(_rule(_one("{{ request.object.a }}", "DurationGreaterThanOrEquals", 90.7))))[0]
+    assert [kc.status(c, vap.Request(_probe(a=a)))[0] for a in ("90s", "89s", 90, 89.9, "x")] == [
+        "fail", "pass", "fail", "pass", "pass"]  # fmt: skip
+
+
 def test_a_list_of_lists_is_flattened_without_a_function_only_newer_api_servers_have() -> None:
     """`flatten`, `lists.range` and their like are taken in a new policy from Kubernetes 1.35 on (an API server takes
     what the one before it had), and a cluster of 1.33 turned eight policies of the library down for them."""
@@ -678,3 +692,31 @@ def test_a_deletion_is_refused_where_a_precondition_reads_what_cannot_be_told() 
     plain = {**rule, "preconditions": _one("{{ request.operation }}", "Equals", "CREATE")}
     asked = kc.compile_policy(_policy(plain))[0].objects[0]["spec"]["matchConstraints"]["resourceRules"][0]
     assert asked["operations"] == ["CREATE", "UPDATE"]
+
+
+@pytest.mark.parametrize(
+    ("text", "theirs"),
+    [("k", "fail"), ("a\nc", "error"), ("a\tc", "error"), ('a"c', "error"), ("a\u0001", "error"), ("none", "error"),
+     ("é", "fail")],
+)  # fmt: skip
+def test_a_text_put_between_the_quotes_of_a_key_is_read_as_json(text: str, theirs: str) -> None:
+    """Asked of Kyverno 1.19.2's own packages, after a run on a new seed: a line break between the quotes of a name is
+    an error of the rule, and in a text in single quotes it is a line break."""
+    deny = _rule(_one('{{ request.object.b."{{to_string(request.object.a)}}" }}', "Equals", 1))
+    said = _says(deny, a=text, b={"k": 1, "a\nc": 1, 'a"c': 1, "é": 1})
+    assert said == theirs or (theirs == "error" and said == "fail"), said  # an error refuses, and so does "cannot tell"
+    plain = _rule(_one("{{ request.object.a == '{{ request.object.a }}' }}", "Equals", True))
+    assert _says(plain, a=text) == "fail"
+
+
+def test_a_policy_an_api_server_may_not_check_in_time_is_said_to_be_one() -> None:
+    def notes(many: int) -> list[str]:
+        loops = [{"list": f"request.object.{k}", "pattern": {f"k{i}": "a*|b*|1-5|!c" for i in range(4)}}
+                 for k in ("a", "b")[:many]]  # fmt: skip
+        rule: Obj = {"name": "r", "match": PROBE, "validate": {"message": "no", "foreach": loops}}
+        c = kc.compile_policy(_policy(rule))[0]
+        assert c.objects, c.refused
+        return [n for n in c.notes if "characters of CEL" in n]
+
+    assert "some seconds" in notes(1)[0]
+    assert "34 seconds" in notes(2)[0] and "--dry-run=server" in notes(2)[0]

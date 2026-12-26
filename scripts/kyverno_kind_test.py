@@ -225,17 +225,17 @@ PROBES = {
 def as_stored(policy: Obj) -> dict[str, Any]:
     """The rules with a pattern that has a null in it, compiled as `kubectl apply` stores them: without those keys. The
     compiled rule holds an object to both readings, so where it refuses more than Kyverno does, this one must not."""
-    from kube_noob.kyverno_patterns import _null_keys, _without_nulls
+    from kube_noob.kyverno_patterns import null_keys, without_nulls
 
     def plain(part: Any) -> Any:
         if not isinstance(part, dict):
             return part
-        out = {k: _without_nulls(v) if k in {"pattern", "anyPattern"} else v for k, v in part.items()}
+        out = {k: without_nulls(v) if k in {"pattern", "anyPattern"} else v for k, v in part.items()}
         if isinstance(part.get("foreach"), list):
             out["foreach"] = [plain(loop) for loop in part["foreach"]]
         return out
 
-    rules = [{**r, "validate": plain(r.get("validate"))} for r in policy["spec"]["rules"] if _null_keys(r["validate"])]
+    rules = [{**r, "validate": plain(r.get("validate"))} for r in policy["spec"]["rules"] if null_keys(r["validate"])]
     if not rules:
         return {}
     other = {**policy, "spec": {**policy["spec"], "rules": rules}}

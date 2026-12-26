@@ -285,20 +285,25 @@ class _Vars:
         self.forced: list[str] = []
         self._written: dict[str, str] = {}
 
-    def every(self, node: Any) -> None:
+    def every(self, node: Any, anchors: bool | None = None) -> None:
         """Reads every variable of a patch, also one in a part the anchors beside it leave out: Kyverno puts the
-        values in before it looks at an anchor, and one that is missing is the rule's error all the same."""
+        values in before it looks at an anchor, and one that is missing is the rule's error all the same. So is a
+        value that holds a variable of its own, put into a longer text, which Kyverno reads again (`text`)."""
+        anchors = _anchored(node) if anchors is None else anchors
         if isinstance(node, dict):
             for key, value in node.items():
-                self.every(key)
-                self.every(value)
+                self.every(key, anchors)
+                self.every(value, anchors)
         elif isinstance(node, list):
             for value in node:
-                self.every(value)
+                self.every(value, anchors)
         elif isinstance(node, str) and "{{" in node:
-            for dynamic, part in self.parts(node):
+            parts = self.parts(node)
+            for dynamic, part in parts:
                 if dynamic:
                     self.value(part)
+            if anchors and len(parts) > 1:
+                self.forced.append(self.text(node))
 
     def first(self, patch: str) -> str:
         """The patch, read only once every variable has been: a missing one is the rule's error whatever else is."""
@@ -970,7 +975,9 @@ class _Overlay:
 
         content = {k: v for k, v in marked.items() if _tag(k)[0] in {"", "+"} and _tag(k)[1] != key}
         try:
-            kept = self.clean(content, below, state)[1]
+            # A name of its own says nothing (each copy is given the name of the element it is for), but with it the
+            # copy is not empty, and what it is for is moved to the front.
+            kept = "true" if key in marked else self.clean(content, below, state)[1]
         except _Undecided:
             kept = "true"
         e = names.new("e")
@@ -2363,8 +2370,7 @@ def _compile_rule(c: Compiled, policy: Obj, rule: Obj, plurals: Mapping[str, str
             p = names.new("p")
             made = kc.let(p, met, f"({p} == {kcond.ERROR} ? {FAILS} : ({p} == {kcond.FALSE} ? [] : {then}))")
         whole = f"({made if matched == 'true' else f'({matched}) ? {made} : []'}){_TYPED}"
-        if len(whole) > kc.MAX_EXPRESSION:
-            raise Refused(f"an expression of {len(whole)} characters, where an API server takes {kc.MAX_EXPRESSION}")
+        kc.storable(whole)
         c.expressions.append(whole)
 
 

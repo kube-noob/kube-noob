@@ -310,7 +310,7 @@ def test_a_cleanup_policy_asks_all_before_any() -> None:
 
 def test_an_operator_that_is_not_followed_and_one_that_does_not_exist_are_told_apart() -> None:
     with pytest.raises(kv.NotFollowed):
-        holds(one("a", "AnyIn", ["a"]))
+        holds(one("{{ time_now_utc() }}", "AnyIn", ["a"]))
     with pytest.raises(kv.KyvernoError):
         holds(one("a", "Resembles", "a"))
     with pytest.raises(kv.NotFollowed):
@@ -360,8 +360,14 @@ def test_what_is_only_partly_known_is_read_field_by_field_and_never_used_whole()
     assert q("spec.containers[*].name", data) == ["c"]
     assert q("spec.containers[?name == 'c'].name | [0]", data) == "c"
     assert q("spec.containers[*].ports[*].p", data) == [[80.0]]
+    # How many there are is known, and whether any of them is one.
+    assert q("length(spec.containers)", data) == q("spec.containers[?name == 'c'] | length(@)", data) == 1.0
+    assert q("spec.containers[?name == 'd'] || 'none'", data) == "none"
+    assert q("type(spec.containers[0])", data) == "object"
+    assert q("spec.containers[?name == 'c'] | [0].name", data) == "c"
     for whole in ("spec", "spec.containers", "spec.containers[0]", "to_string(spec.containers)", "spec.containers[*]",
-                  "length(spec.containers)", "spec.containers[0].ports", "[spec.containers[0]]", "spec.containers[:1]",
+                  "length(spec.containers[0])", "spec.containers[0].ports", "[spec.containers[0]]",
+                  "spec.containers[:1]",
                   "spec.containers[0].args", "spec.containers[0].ports[0].protocol", "{a: spec}", "spec.*",
                   "spec.containers[?name == 'c']"):  # fmt: skip
         with pytest.raises(kv.NotFollowed):
