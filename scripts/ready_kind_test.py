@@ -31,6 +31,7 @@ Obj = dict[str, Any]
 KINDS = "validatingadmissionpolicies,validatingadmissionpolicybindings,namespaces,deployments.apps,statefulsets.apps,"
 KINDS += "daemonsets.apps,replicasets.apps,jobs.batch,cronjobs.batch,replicationcontrollers,pods"
 OLD, QUIET = "kube-noob-kn-s001", "kube-noob-kn-s010"
+ANNOTATION = "validation.policy.admission.k8s.io/validation_failure"
 WEEK = 25  # seconds: what a week is for is held by the unit tests
 
 
@@ -53,11 +54,10 @@ def deployment(name: str, privileged: bool = False, path: str = "") -> Obj:
     }
 
 
-def apply(*objects: Obj) -> tuple[bool, str]:
+def apply(*objects: Obj, dry: bool = False) -> tuple[bool, str]:
     body = json.dumps({"apiVersion": "v1", "kind": "List", "items": list(objects)})
-    p = subprocess.run(
-        [KUBECTL, "apply", "-f", "-"], input=body, capture_output=True, text=True, timeout=120, check=False
-    )
+    words = [KUBECTL, "apply", "-f", "-", *(["--dry-run=server"] if dry else [])]
+    p = subprocess.run(words, input=body, capture_output=True, text=True, timeout=120, check=False)
     return p.returncode == 0, p.stdout + p.stderr
 
 
@@ -117,12 +117,12 @@ def main() -> int:
         got = ask(home)
         expect("nothing breaks the second", got[QUIET]["state"] == "ready", got[QUIET])
         old = got[OLD]["finding"] or {}
-        expect("the old one breaks the first", old.get("pods") == ["Deployment shop/old"], got[OLD])
+        expect("the old one breaks the first", old.get("made") == ["Deployment shop/old"], got[OLD])
 
         expect("somebody tries", *apply(deployment("late", path="/var/log")))
         time.sleep(3)
         tried = (ask(home)[QUIET]["finding"] or {}).get("tried") or []
-        expect("it is in the log", any("deployments shop/late by" in t for t in tried), tried)
+        expect("it is in the log", any("create deployments shop/late by" in t for t in tried), tried)
         run(KUBECTL, "-n", "shop", "delete", "deploy/late", "--wait=true")
         time.sleep(WEEK + 8)
         expect("a write", label("fine"))
@@ -130,11 +130,26 @@ def main() -> int:
         got = ask(home)
         expect("quiet again", got[QUIET]["state"] == "ready", got[QUIET])
 
+        # One request that breaks both policies: the API server writes only one of them.
+        expect("both at once", *apply(deployment("two", privileged=True, path="/var/log")))
+        time.sleep(3)
+        lines = run(DOCKER, "exec", f"{CLUSTER}-control-plane", "cat", LOG).split("\n")
+        held = [json.loads(x) for x in lines if '"name":"two"' in x and '"verb":"create"' in x]
+        notes = [e["annotations"].get(ANNOTATION, "") for e in held if e.get("annotations")]
+        rows = [r for n in notes if n for r in json.loads(n)]
+        expect("the log names one policy of the two", len(rows) == 1, notes)
+        said = ask(home)
+        named = {b["policy"] for b in said.values() if (b["finding"] or {}).get("tried")}
+        expect(
+            "the other is not called ready", said[QUIET]["state"] != "ready" and len(rows) == 1, (named, said[QUIET])
+        )
+        run(KUBECTL, "-n", "shop", "delete", "deploy/two", "--wait=true")
+
         # What it printed, word for word. The switch itself is a change of the binding.
         words = shlex.split(got[QUIET]["next"])
         run(KUBECTL, *words[1:])
         run(KUBECTL, *[w.replace(QUIET, OLD) for w in words[1:]])
-        refused = settled("refuses", lambda: not apply(deployment("late", path="/var/log"))[0])
+        refused = settled("refuses", lambda: not apply(deployment("late", path="/var/log"), dry=True)[0])
         expect("the second refuses now", refused)
         expect("the first refuses now", settled("refuses", lambda: not label("old")))
         expect("what was fine can be changed", label("fine"))
