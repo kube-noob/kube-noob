@@ -39,6 +39,8 @@ _FREE = ("user.extra", "impersonatedUser.extra", "annotations")
 _KEYED = {"annotations", "labels", "data", "stringData", "nodeSelector", "matchLabels", "extra"}
 #: Fields as long as whoever asks wants them to be
 _LONG = ("requestURI", "userAgent")
+#: What the mapping that is offered keeps as a time, for the store's own views
+_TIMES = {"requestReceivedTimestamp": "date"}
 _WORD = re.compile(r"[A-Za-z0-9_.:-]{4,}")
 _PLAIN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _SEP = "\\x1f"
@@ -153,7 +155,7 @@ def _way(steps: Sequence[str], name: str) -> str:
 
 
 _SIGNS = {"lt": ("<", ">="), "lte": ("<=", ">"), "gt": (">", "<="), "gte": (">=", "<")}
-_TEST = re.compile(r"(\w+[=!]~`\(\?i?s\))([^`]*)`")
+_TEST = re.compile(r"(\w+[=!]~`\(\?i?s\)\^\(\?:)([^`]*)\)\$`")
 
 
 def _one_pattern(parts: Sequence[str]) -> list[str]:
@@ -162,8 +164,7 @@ def _one_pattern(parts: Sequence[str]) -> list[str]:
     for x in parts:
         found = _TEST.fullmatch(x)
         out.setdefault(found[1] if found else x, []).append(found[2] if found else "")
-    return [k if not _TEST.fullmatch(f"{k}`") else f"{k}{v[0]}`" if len(v) == 1 else f"{k}({'|'.join(v)})`"
-            for k, v in out.items()]  # fmt: skip
+    return [f"{k}{'|'.join(v)})$`" if _TEST.fullmatch(f"{k})$`") else k for k, v in out.items()]
 
 
 def _has_case(pieces: Iterable[int]) -> bool:
@@ -251,7 +252,7 @@ class _Loki:
                 raise Cannot("a regular expression with a backtick")
             flags = "".join(f for f, names in (("i", {"i", "ignorecase"}), ("m", {"m", "multiline"}),
                                                ("s", {"s", "dotall"})) if how & names)  # fmt: skip
-            text = f"(?s:.*)(?{flags}:{value})(?s:.*)"
+            text = f"^(?s:.*)(?{flags}:{value})(?s:.*)$"
             empty = re2.matches(f"(?{flags}){value}" if flags else str(value), "")
         else:
             pieces = _pattern(value, how)
@@ -260,7 +261,8 @@ class _Loki:
             empty = not pieces
             fold = "i" if "cased" not in how and _has_case(pieces) else ""
             text = "".join(map(_go, pieces))
-            text = f"(?{fold}s).*{_SEP}{text}{_SEP}.*" if many else f"(?{fold}s){text}"
+            # Loki takes `a|b` and `a.*` on a label for any text with an `a` in it, unless both ends are written.
+            text = f"(?{fold}s)^(?:.*{_SEP}{text}{_SEP}.*)$" if many else f"(?{fold}s)^(?:{text})$"
         test = f"{label}{'!~' if no else '=~'}`{text}`"
         if empty and not many:  # a field that is not there is an empty label
             return f"({gone} or {test})" if no else f"({there} and {test})"
@@ -367,6 +369,14 @@ def _ask(kept: _Kept, path: str, value: Any, how: frozenset[str]) -> Obj:
         return {"exists": {"field": kept.name}}
     wild = any(c < 0 for c in pieces)
     text = "".join(chr(c) for c in pieces if c > 0)
+    if kept.type in {"date", "date_nanos"} or (kept.type == "ip" and (wild or _has_case(pieces))):
+        raise Cannot(
+            f"{path} is {'an address' if kept.type == 'ip' else 'a time'} to the index, and is asked for as a text"
+        )
+    if kept.type == "boolean" and not isinstance(value, bool):
+        if text.lower() not in ("true", "false") or wild:
+            raise Cannot(f"{path} is true or false to the index, and is asked for {_said(value)[:40]!r}")
+        value = text.lower() == "true"
     if path in sigma._NUMBERS or kept.type in _NUMBERS:
         if wild or not re.fullmatch(r"-?\d+(\.\d+)?", text):
             raise Cannot(f"{path} is a number to the index, and is asked for {_said(value)[:40]!r}")
@@ -409,10 +419,10 @@ def mapping(trees: Iterable[Tree], under: Sequence[str]) -> Obj:
     """The smallest mapping on which the queries work: the fields that they ask for, each as the type it has to be. The
     rest of an event stays in its source and is not indexed, since the objects of all kinds together have more fields
     than an index takes."""
-    asked: dict[str, set[str]] = {"user.username": {"keyword"}, "requestReceivedTimestamp": {"date"}}
+    asked: dict[str, set[str]] = {"user.username": {"keyword"}, **{k: {v} for k, v in _TIMES.items()}}
     for tree in trees:
         for x in _leaves(tree):
-            if x[0] in ("there", "is") and x[1] not in _HOLDERS:
+            if x[0] in ("there", "is") and x[1] not in _HOLDERS and not sigma._place(x[1]):
                 value = x[2] if x[0] == "is" else ""
                 number = isinstance(value, (int, float)) or x[1] in sigma._NUMBERS
                 asked.setdefault(x[1], set()).add("boolean" if isinstance(value, bool) else "long" if number else
@@ -508,8 +518,6 @@ def _on_the_index(r: sigma.Rule, tree: Tree, at: Index) -> Iterator[Obj]:
                 wild = pieces != [-2] and any(c < 0 for c in pieces)
                 if k.type == "flattened" and wild and any(c < 0 for c in pieces[:-1]):
                     why = "is flattened, and only a whole value or the start of one is found there"
-                elif k.type in {"ip", "date", "boolean", *_NUMBERS} and wild:
-                    why = f"is of the type {k.type}, and only a whole value is found there"
             if why:
                 broken[x] = why
     blind = _never(tree, set(broken))
@@ -539,7 +547,8 @@ def _never(tree: Tree, gone: set[Tree]) -> bool:
 _LIMITS = [
     "It writes what a rule asks for and not what it is for: whether a rule sees an attack is what `kube-noob posture "
     "detections` tells.",
-    'A field that is null, or an empty list, is one that is not there. The number 80 and the text "80" are the same.',
+    "A field that is null, or an empty list, is one that is not there, and so is an empty text of the event itself to "
+    'Loki. The number 80 and the text "80" are the same.',
     "A whole object below requestObject has no text in a store: ask for the values in it.",
     "A query sees what the audit policy keeps and what the shipper sends on. Loki refuses a line above max_line_size "
     "(256 KiB unless set), and a large object makes one.",
@@ -573,7 +582,7 @@ def report(files: Sequence[tuple[str, Sequence[Document]]], kind: str,
             if kind == "loki":
                 query: Any = _Loki(selector, way).query(tree)
             elif index is None:
-                query = elastic(tree, lambda path: [_Kept(".".join([*way, path]))])
+                query = elastic(tree, lambda path: [_Kept(".".join([*way, path]), _TIMES.get(path, "keyword"))])
             else:
                 findings += _on_the_index(r, tree, index)
                 for path in {x[1] for x in _leaves(tree) if x[0] != "cannot"}:

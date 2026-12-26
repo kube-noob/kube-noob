@@ -66,6 +66,47 @@ def recorded() -> list[Obj]:
     return [x for t in detections.recordings()[1] for x in t.lines]
 
 
+def close() -> list[Obj]:
+    """The events that the rules find, each with one of the values that they ask for changed a little, and a command
+    that is so long that an index may leave it out."""
+    found, _ = detections.rules(own(), detections._Names({}))
+    out: list[Obj] = []
+    events = recorded()
+    for r in found:
+        hit = next(e for e in events if r.on(detections._Line(e, whole=True)))
+        for path in sorted({str(x[1]) for x in queries._leaves(r.part.tree)} if r.part else ()):
+            for turn in (lambda v: f"x{v}", lambda v: f"{v}x", lambda v: f"{v}/x", str.upper):
+                new = json.loads(json.dumps(hit))
+                if change(new, queries._steps(path), turn):
+                    out.append(new)
+    way = next(e for e in events if "serviceaccount%2Ftoken" in e["requestURI"])
+    return [*out, {**way, "requestURI": way["requestURI"].replace("command=", f"command={'%20' * 200}", 1)}]
+
+
+def change(at: Any, steps: list[str], turn: Any) -> bool:
+    """Changes each text at a path, through lists."""
+    if isinstance(at, list):
+        return True in [change(x, steps, turn) for x in at]  # every one, and not only the first
+    if not isinstance(at, dict) or steps[0] not in at:
+        return False
+    here = at[steps[0]]
+    if len(steps) > 1:
+        return change(here, steps[1:], turn)
+    if isinstance(here, str):
+        at[steps[0]] = turn(here)
+    elif isinstance(here, list) and all(isinstance(x, str) for x in here):
+        at[steps[0]] = [turn(x) for x in here]
+    else:
+        return False
+    return True
+
+
+def without_empty(event: Obj) -> Obj:
+    """An event without the empty texts of its own fields, which Loki cannot tell from fields that are not there."""
+    return {k: without_empty(v) if isinstance(v, dict) and k not in ("requestObject", "responseObject") else v
+            for k, v in event.items() if v != ""}  # fmt: skip
+
+
 def random_rules() -> tuple[list[Obj], list[tuple[str, Any]]]:
     held = json.loads((ROOT / "tests" / "data" / "sigma_answers.json").read_text(encoding="utf-8"))
     source = {"product": "kubernetes", "service": "audit"}
@@ -105,7 +146,8 @@ def loki(image: str) -> None:
         docker("run", "-d", "--name", "store", "-p", "3100:3100", "-v", f"{tmp}:/loki/rules:ro", image,
                "-config.file=/etc/loki/local-config.yaml")  # fmt: skip
         wait(f"{base}/ready", "ready")
-        sets = {"audit": (own(), recorded(), report)}
+        nearly = queries.report(own(), "loki", selector='{log_type="close"}')[0]
+        sets = {"audit": (own(), recorded(), report), "close": (own(), close(), nearly)}
         events, files_ = random_rules()
         sets["random"] = (files_, events, queries.report(files_, "loki", selector='{log_type="random"}')[0])
         for name, (_, lines, _) in sets.items():
@@ -116,7 +158,7 @@ def loki(image: str) -> None:
                      json.dumps({"streams": [{"stream": {"log_type": name}, "values": values}]}))  # fmt: skip
         time.sleep(3)
         for name, (rules, lines, said) in sets.items():
-            want = expected(rules, lines)
+            want = expected(rules, map(without_empty, lines))
             same = 0
             for q in said["queries"]:
                 args = urllib.parse.urlencode({"query": q["query"], "start": now - 1, "end": now + len(lines) + 1,
@@ -198,7 +240,7 @@ def elastic(image: str) -> None:
     wait(f"{base}/_cluster/health?wait_for_status=yellow", "cluster_name")
     version = call(base)["version"]
     print(version.get("distribution", "elasticsearch"), version["number"])
-    events = recorded()
+    events = [*recorded(), *close()]
     rules, files = own(), queries.report(own(), "elastic")
     took = fill(base, "offered", events, files[1]["kube-noob-audit-mapping.json"])
     if len(took) != len(events):
