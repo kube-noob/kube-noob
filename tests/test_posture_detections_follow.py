@@ -843,3 +843,52 @@ def test_a_redirected_file_is_read_to_its_end_when_it_is_ended(tmp_path: Path) -
         p.send_signal(signal.SIGTERM)
         end, code = ended(p)
     assert (end["events"], code) == (20_001, 1) and not end["unread"]
+
+
+@pytest.mark.parametrize("more", [{}, {"impersonatedUser": {"username": "eve"}}])
+def test_a_request_and_its_answer_are_one_request(more: Obj) -> None:
+    """The API server fills in the name of what was made, and whom somebody acts as, after the first line."""
+    clock = Time()
+    f, said = one(clock, silence=0)
+    clean = {"verb": "create", "userAgent": "kubelet/v1", **user("system:node:a")}
+    where = {"resource": "events", "namespace": "b"}
+    f.line(event(clock, 1, stage="RequestReceived", responseStatus=None, objectRef=where, **clean))
+    f.line(event(clock, 1, objectRef={**where, "name": "made"}, **clean, **more))
+    f.line(event(clock, 2, stage="RequestReceived", responseStatus=None, **{**clean, "verb": "watch"}, objectRef=where))
+    clock.at = 500
+    f.tick()
+    assert not of(said, "part") and f.end() == 0
+
+
+def test_names_that_logrotate_uses_again_hide_no_file(tmp_path: Path) -> None:
+    log = tmp_path / "audit.log"
+    log.touch()
+    p = noob("--log", str(log))
+    told(p, "begin")
+    held = tmp_path / "audit.log.1.gz"
+
+    def pack(name: str) -> None:
+        with log.open("a") as f:
+            f.write(live(len(name), name))
+        time.sleep(0.02)
+        if held.exists():
+            os.rename(held, tmp_path / f"audit.log.{name}.gz")
+        held.write_bytes(gzip.compress(log.read_bytes()))
+        log.unlink()
+
+    with log.open("a") as f:
+        f.write(live(0, "zero"))
+    assert told(p, "fired")["user"] == "zero"
+    for names in (["one"], ["two", "three", "four"]):
+        p.send_signal(signal.SIGSTOP)
+        for name in names:
+            pack(name)
+        log.touch()
+        p.send_signal(signal.SIGCONT)
+        got = []
+        while len(got) < len(names):
+            got.append(told(p, "fired")["user"])
+        assert got == names
+    p.send_signal(signal.SIGTERM)
+    end, _ = ended(p)
+    assert (end["events"], end["unread"]) == (5, 0)

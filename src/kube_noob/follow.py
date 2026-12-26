@@ -160,9 +160,12 @@ class Follower:
 
     def pair(self, item: Obj) -> None:
         """A request is judged by the line that has its answer. A policy that leaves those out leaves nothing to
-        judge."""
-        same = _digest(json.dumps([sigma._shown(item), sigma._plain(item.get("requestURI"))]))
+        judge. The first line lacks the name of what is made and whom somebody acts as, so neither tells them apart."""
+        one, uri = sigma._shown(item), sigma._plain(item.get("requestURI"))
+        same = _digest(json.dumps([one["auditID"], one["user"], one["verb"], uri, one["time"]]))
         if item.get("stage") == "RequestReceived":
+            if one["verb"] == "watch" or re.search(r"/(?:exec|attach|portforward|proxy|log)\b", uri):
+                return  # its last line comes when it ends, and that may be tomorrow
             self.waits[same] = self.clock()
             if len(self.waits) > 10_000:
                 self.waits.popitem(last=False)
@@ -304,7 +307,7 @@ class Source:
         self.stop, self.quit = threading.Event(), threading.Event()
         self.at = self.left = 0
         self.past: set[tuple[int, int, int]] = set()
-        self.names: set[str] = set()
+        self.heads: set[bytes] = set()
         if path != "-":
             where = Path(path)
             if not where.is_file():
@@ -453,29 +456,27 @@ class Source:
         if (now.st_ino, now.st_dev) != (new.st_ino, new.st_dev):
             return None, []
         plain = {x.name for x, _ in around}
-        self.names |= {x.name for x, s in around if (s.st_ino, s.st_dev) == (old.st_ino, old.st_dev)}
+        self.heads.add(head)  # each begins with an event of its own, and its name may be another one's tomorrow
         for x, s in around:
             if (s.st_ino, s.st_dev) in ((old.st_ino, old.st_dev), (new.st_ino, new.st_dev)):
                 continue
             if s.st_mtime_ns < old.st_mtime_ns or _mark(s) in self.past:
                 continue
             is_packed = x.suffix in (".gz", ".zst", ".bz2", ".xz")
-            if is_packed and x.stem in plain | self.names:
-                continue  # its plain file is read, or was
+            if is_packed and x.stem in plain:
+                continue  # it is being packed, and the plain file is read
             try:
                 if x.suffix == ".gz":
                     with gzip.open(x) as f:
-                        if f.read(_MARK) == head:
-                            packed = True
-                            self.names.add(x.stem)
-                            continue
+                        begins = f.read(_MARK)
+                    packed = packed or begins == head
+                    if begins in self.heads:
+                        continue
                     found.append((s.st_mtime_ns, x.name, gzip.open(x)))  # noqa: SIM115 -- `_whole` closes it
-                    self.names.add(x.stem)
                 elif is_packed:
                     raise OSError("this reads no such file")
                 else:
                     found.append((s.st_mtime_ns, x.name, x.open("rb")))
-                    self.names.add(x.name)
             except (OSError, EOFError, zlib.error) as exc:
                 lost.append(f"{x.name} was filled and is gone or packed before it was read: {exc}")
             self.past.add(_mark(s))
@@ -495,6 +496,8 @@ class Source:
     def _whole(self, f: Any) -> None:
         part = bytearray()
         try:
+            self.heads.add(f.read(_MARK))
+            f.seek(0)
             while not self.quit.is_set() and (piece := f.read(1 << 20)):
                 self.lines(part, piece)
             self.left += bool(self.quit.is_set() and f.read(1))

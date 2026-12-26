@@ -97,6 +97,8 @@ def at_rest(lines: list[bytes]) -> Obj:
     unread = 0
     for line in lines:
         event = json.loads(line)
+        if event["stage"] == "RequestReceived":
+            continue  # it has neither the object nor the answer, and the line that has them follows
         one = json.dumps([event.get(k) for k in ("auditID", "user", "impersonatedUser", "verb", "requestURI",
                                                  "requestReceivedTimestamp")])  # fmt: skip
         if depth(line) > 64:  # nobody reads its object, and it is judged without it
@@ -167,7 +169,7 @@ def tricks(lab: tape.Lab) -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
     parser.add_argument("--image", required=True)
-    parser.add_argument("--compress", action="store_true", help="let the API server pack each file that is full")
+    parser.add_argument("--compress", action="store_true", help="another policy, and the API server packs what is full")
     a = parser.parse_args()
     home = Path(tempfile.mkdtemp(prefix="follow-"))
     logs = home / "logs"
@@ -176,7 +178,8 @@ def main() -> int:
     base.POLICY = tape.POLICY
     base.ARGS["map"] += '      audit-log-maxsize: "1"\n'
     base.ARGS["list"] += '    - {name: audit-log-maxsize, value: "1"}\n'
-    if a.compress:
+    if a.compress:  # and write each request down as it comes, too, as a policy does that says nothing of stages
+        base.POLICY = tape.POLICY.replace("omitStages: [RequestReceived]\n", "")
         base.ARGS["map"] += '      audit-log-compress: "true"\n'
         base.ARGS["list"] += '    - {name: audit-log-compress, value: "true"}\n'
     mount = "readOnly: true}]"
