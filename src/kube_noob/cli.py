@@ -4815,6 +4815,33 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
     pfs.add_argument(
         "--accept", action="append", default=[], metavar="KEY", help="a finding that is meant to be so, as printed"
     )
+    pin = posub.add_parser(
+        "incidents",
+        help="Which alerts of Falco or Tetragon are one incident, and who began it",
+        description="One intruder makes twenty alerts in four pods, and a sensor does not say that they belong "
+        "together. This follows each alert to its way in: the request that started its process, or the program of the "
+        "container itself. Then it follows the login that began it through the API server's audit log, to the tokens "
+        "it could read and the pods it made or went into. What is only likely is said to be. Offline. Exit codes: 0 "
+        "every incident is accepted, 1 not so, 2 a usage error, 4 refused, 5 not determined. Example: kube-noob "
+        "posture incidents --alerts tetragon.log --audit-log audit.log",
+    )
+    pin.add_argument(
+        "--alerts",
+        action="append",
+        required=True,
+        metavar="FILE",
+        help="Falco's alerts (json_output) or Tetragon's export, one in a line; repeat for each node, or '-'",
+    )
+    pin.add_argument(
+        "--audit-log",
+        action="append",
+        default=[],
+        metavar="FILE",
+        help="the API server's audit log, which says who went into a pod; repeat",
+    )
+    pin.add_argument(
+        "--accept", action="append", default=[], metavar="KEY", help="an incident that is fine, as the report prints it"
+    )
     pdt = posub.add_parser(
         "detections",
         help="Whether your rules for the audit log fire on a real attack",
@@ -10732,6 +10759,19 @@ def _follow(a: argparse.Namespace, held: Any, given: dict[str, str], unused: set
     return follow.run(follower, source, ending)
 
 
+def _posture_incidents(a: argparse.Namespace, fmt: str) -> int:
+    """`kube-noob posture incidents` (G687)."""
+    from kube_noob import detections, joined
+
+    if "-" in a.audit_log:
+        raise ConfigError("the audit log is read more than once, which standard input cannot be: give a file")
+    alerts = joined.read(line for f in a.alerts for line in _lines(f))
+    found = joined.join(alerts, (lambda: (line for f in a.audit_log for line in _lines(f))) if a.audit_log else None)
+    report = joined.report(alerts, found, a.accept)
+    _tprint(joined.text(report)) if a.format == "text" else _emit(report, fmt)
+    return detections.exit_code(report)
+
+
 def _posture_queries(a: argparse.Namespace, fmt: str) -> int:
     """`kube-noob posture queries` (G684)."""
     from kube_noob import detections, queries, re2, sanitize
@@ -10928,6 +10968,7 @@ def _posture(a: argparse.Namespace, s: Settings, fmt: str) -> int:
         "unguarded": _posture_unguarded,
         "detections": _posture_detections,
         "queries": _posture_queries,
+        "incidents": _posture_incidents,
         "first-seen": _posture_first_seen,
         "left-behind": _posture_left_behind,
         "seccomp": _posture_seccomp,

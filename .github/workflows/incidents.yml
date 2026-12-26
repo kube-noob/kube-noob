@@ -1,19 +1,15 @@
 name: incidents
 
-# `posture detections --follow` reads the audit log of a real API server while it is written, through the files that the
-# API server starts anew and through a pipe, and is held to the same log read at rest (G686).
+# `posture incidents` joins the alerts of a real Tetragon by the audit log of a real API server, and is held to what was
+# done there: five things, one beside the other (G687).
 on:
   push:
     paths:
       - "scripts/incidents_kind_test.py"
       - "scripts/record_attacks.py"
-      - "src/kube_noob/follow.py"
-      - "src/kube_noob/detections.py"
-      - "src/kube_noob/accounts.py"
-      - "src/kube_noob/sanitize.py"
-      - "src/kube_noob/containment/runtime.py"
-      - "src/kube_noob/data/recordings/**"
       - "scripts/unseen_kind_test.py"
+      - "src/kube_noob/joined.py"
+      - "src/kube_noob/leftbehind.py"
       - ".github/workflows/incidents.yml"
   workflow_dispatch:
 
@@ -26,13 +22,15 @@ concurrency:
 
 jobs:
   incidents:
-    runs-on: ${{ matrix.on }}
+    runs-on: ubuntu-latest
     timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
         include:
-          - {on: ubuntu-latest, kind: v0.33.0, kubectl: v1.37.1,
+          - {k8s: "1.33", kind: v0.32.0, kubectl: v1.33.12,
+             node: "kindest/node:v1.33.12@sha256:3f5c8443c620245e4d355cfe09e96a91ead32ceaa569d3f1ca9edf0cb2fe2ff4"}
+          - {k8s: "1.37", kind: v0.33.0, kubectl: v1.37.1,
              node: "kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5"}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
