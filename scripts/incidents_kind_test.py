@@ -44,7 +44,7 @@ def main() -> int:
         time.sleep(40)
         print(run(KUBECTL, "-n", "falco", "get", "pods", "-o", "wide"))
         print(run(KUBECTL, "-n", "falco", "describe", "pods")[-6000:])
-        print(run(DOCKER, "exec", f"{CLUSTER}-worker", "crictl", "inspecti", "docker.io/falcosecurity/falco:0.44.0", check=False)[:1500])
+        print(run(DOCKER, "exec", f"{CLUSTER}-worker", "crictl", "inspecti", a.falco, check=False)[:1500])
         run(KUBECTL, "-n", "shop", "exec", web, "--", "cat", "/etc/shadow", check=False)
         time.sleep(5)
         for pod in run(KUBECTL, "-n", "falco", "get", "pods", "-o", "name").split():

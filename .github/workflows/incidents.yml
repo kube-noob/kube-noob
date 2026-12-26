@@ -26,13 +26,15 @@ concurrency:
 
 jobs:
   incidents:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.on }}
     timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
         include:
-          - {k8s: "1.37", kind: v0.33.0, kubectl: v1.37.1,
+          - {on: ubuntu-24.04, falco: "0.44.0", kind: v0.33.0, kubectl: v1.37.1,
+             node: "kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5"}
+          - {on: ubuntu-latest, falco: "0.45.0", kind: v0.33.0, kubectl: v1.37.1,
              node: "kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5"}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -47,7 +49,7 @@ jobs:
           version: ${{ matrix.kind }}
           kubectl_version: ${{ matrix.kubectl }}
       - run: pip install -e .
-      - run: python scripts/incidents_kind_test.py --image "$NODE_IMAGE" --falco docker.io/falcosecurity/falco:0.44.0
+      - run: python scripts/incidents_kind_test.py --image "$NODE_IMAGE" --falco docker.io/falcosecurity/falco:$FALCO
         env:
-          MORE: ${{ matrix.more }}
+          FALCO: ${{ matrix.falco }}
           NODE_IMAGE: ${{ matrix.node }}
