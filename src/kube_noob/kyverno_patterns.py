@@ -149,9 +149,15 @@ def status(
             "leaves it out, so an object has to meet the pattern read both ways"
         )
         a, b = names.new("a"), names.new("b")
-        bad = f"({b} == {kc.FAIL} || {b} == {kc.ERROR})"
-        first = f"({a} == {kc.FAIL} || {a} == {kc.ERROR} || !{bad} ? {a} : {b})"
-        made = f"[{expanded(body)}].map({a}, [{expanded(_without_nulls(body))}].map({b}, {first})[0])[0]"
+        if not delete and "oldObject" in {root, world.obj if world is not None else ""}:
+            # The object as it was: that it failed already lets an update through, so it has to have failed both ways.
+            worse = f"({a} == {kc.FAIL} ? {b} : {a})"
+        else:
+            # A failure and an error are not the same to an update or to failurePolicy, and neither is the worse one.
+            apart = f"({a} == {kc.FAIL} && {b} == {kc.ERROR}) || ({a} == {kc.ERROR} && {b} == {kc.FAIL})"
+            bad = f"({b} == {kc.FAIL} || {b} == {kc.ERROR})"
+            worse = f"({apart} ? {UNDECIDED} : ({bad} ? {b} : {a}))"
+        made = f"[{expanded(body)}].map({a}, [{expanded(_without_nulls(body))}].map({b}, {worse})[0])[0]"
     else:
         made = expanded(body)
     can_error = unheld is None and which == "pattern" and kc.uses(body, "()", "^")

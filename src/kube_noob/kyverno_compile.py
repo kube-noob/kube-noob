@@ -1850,9 +1850,10 @@ def _compile_conditional(
     matched = match_expression(rule, replace(asked_of, root=root), namespace)
     if matched == "false":
         raise Refused("a match that no request can meet")
-    # A pattern is not held to an object that is deleted, but its preconditions are read, and can fail to be. Where they
-    # cannot, only Kyverno's command line has a word for it (skip), and no request turns on it.
-    deletes = which in {"deny", "foreach"} or reads_error or cli
+    # A pattern is not held to an object that is deleted, but its preconditions are read, and can fail to be, or read a
+    # value that cannot be told. Where neither can be, only Kyverno's command line has a word for it (skip), and no
+    # request turns on it.
+    deletes = which in {"deny", "foreach"} or reads_error or UNDECIDED in _read_by(gone, dict(asked)) or cli
     operations = ["CREATE", "UPDATE", "DELETE", "CONNECT"] if deletes else ["CREATE", "UPDATE"]
     rules, notes = resource_rules(rule, operations, plurals)
     c.notes += notes
@@ -1935,6 +1936,19 @@ def _compile_conditional(
             "rule matches; give the ConfigMap's file with --config-map to have it written into the policy instead"
         )
     c.objects = _objects(c, policy, rule, made, ["Deny"] if c.action == "Enforce" else ["Audit"], ref)
+
+
+def _read_by(text: str, variables: Mapping[str, str]) -> str:
+    """The expression with every one it reads through a variable of the policy, and those they read."""
+    seen: set[str] = set()
+    left = [text]
+    out = []
+    while left:
+        out.append(left.pop())
+        for name in set(re.findall(r"\bvariables\.(\w+)", out[-1])) - seen:
+            seen.add(name)
+            left.append(variables.get(name, ""))
+    return " ".join(out)
 
 
 def _failure_policy(spec: Obj) -> str:
