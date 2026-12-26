@@ -1,7 +1,7 @@
 name: hook-unseen
 
-# `kube-noob hook unseen` (G627), `posture accounts` (G642) and `policy ready` (G673) against the audit log of a real
-# API server. Their own workflow, because no other job has a cluster that writes one.
+# `kube-noob hook unseen` (G627), `posture accounts` (G642), `policy ready` (G673) and `posture tokens` (G677) against
+# the audit log of a real API server. Their own workflow, because no other job has a cluster that writes one.
 on:
   push:
     paths:
@@ -10,10 +10,13 @@ on:
       - "src/kube_noob/accounts.py"
       - "src/kube_noob/onenode.py"
       - "src/kube_noob/policy_ready.py"
+      - "src/kube_noob/tokens.py"
+      - "src/kube_noob/containment/runtime.py"
       - "src/kube_noob/vap.py"
       - "scripts/unseen_kind_test.py"
       - "scripts/accounts_kind_test.py"
       - "scripts/ready_kind_test.py"
+      - "scripts/token_kind_test.py"
       - ".github/workflows/hook-unseen.yml"
   schedule:
     - cron: "17 6 * * 3"
@@ -29,7 +32,7 @@ concurrency:
 jobs:
   audit-log:
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -51,7 +54,13 @@ jobs:
           version: ${{ matrix.kind }}
           kubectl_version: ${{ matrix.kubectl }}
       - run: pip install -e .
-      - run: python scripts/unseen_kind_test.py --image "$NODE_IMAGE"
+      - name: Who made a token, and who used it (G677)
+        run: python scripts/token_kind_test.py --image "$NODE_IMAGE"
+        env:
+          NODE_IMAGE: ${{ matrix.node }}
+      - name: What an agent's account did that no command explains (G627)
+        if: always()
+        run: python scripts/unseen_kind_test.py --image "$NODE_IMAGE"
         env:
           NODE_IMAGE: ${{ matrix.node }}
       - name: Tokens nobody used, and rights somebody takes (G642)
