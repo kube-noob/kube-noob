@@ -8,9 +8,11 @@ jobs:
     timeout-minutes: 20
     steps:
       - run: |
-          set +e; uname -r
-          for v in 0.41.0 0.41.3 0.42.0; do
-            docker run -d --name ff --privileged -v /sys/kernel/tracing:/sys/kernel/tracing:ro -v /proc:/host/proc:ro -v /etc:/host/etc:ro -v /var/run/docker.sock:/host/var/run/docker.sock docker.io/falcosecurity/falco:$v falco -o json_output=true -o engine.kind=modern_ebpf -U > /dev/null
-            sleep 20; docker run -d --name aa alpine:3.22 sleep 300 > /dev/null; sleep 2; docker exec aa cat /etc/shadow > /dev/null; docker exec aa sh -c 'cp /bin/busybox /tmp/x; /tmp/x id; ln -s /etc/shadow /tmp/l'; script -qec 'docker exec -it aa sh -c id' /dev/null; sleep 8
-            echo "== $v"; docker ps -a --format '{{.Names}} {{.Status}}'; docker logs ff 2>&1 | tail -25 | cut -c1-2500; docker rm -f ff aa > /dev/null
+          set +e; uname -r; sudo apt-get install -y linux-headers-$(uname -r) > /dev/null 2>&1; ls -d /usr/src/linux-headers-*
+          for v in 0.44.1 0.45.0; do
+            docker run --rm --privileged -v /root/.falco:/root/.falco -v /boot:/host/boot:ro -v /lib/modules:/host/lib/modules -v /usr:/host/usr:ro -v /etc:/host/etc:ro -v /proc:/host/proc:ro docker.io/falcosecurity/falco-driver-loader:$v kmod 2>&1 | tail -8 | cut -c1-400
+            lsmod | grep falco
+            docker run -d --name ff --privileged -v /dev:/host/dev -v /proc:/host/proc:ro -v /etc:/host/etc:ro -v /var/run/docker.sock:/host/var/run/docker.sock docker.io/falcosecurity/falco:$v falco -o json_output=true -o engine.kind=kmod -U > /dev/null
+            sleep 15; docker run -d --name aa alpine:3.22 sleep 300 > /dev/null; sleep 2; docker exec aa cat /etc/shadow > /dev/null; docker exec aa sh -c 'cp /bin/busybox /tmp/cat; /tmp/cat /etc/passwd'  > /dev/null; script -qec 'docker exec -it aa sh -c id' /dev/null; sleep 8
+            echo "== $v"; docker ps -a --format '{{.Names}} {{.Status}}'; docker logs ff 2>&1 | tail -15 | cut -c1-2500; docker rm -f ff aa > /dev/null; sudo rmmod falco
           done
