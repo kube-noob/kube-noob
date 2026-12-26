@@ -68,5 +68,12 @@ def table(obj: str = "object") -> str:
         f"[{lists}].map(l, [dyn(l), dyn([(type(s) == map && l in s && s[l] != null ? s[l] : [])].map(b, {one})[0])])"
     )
     whole = f"{parts}.filter(y, size(y[1]) > 0).transformMapEntry(z, y, {{string(y[0]): y[1]}})"
-    held = f"[{at}].map(a, [{spec}.orValue(null)].map(s, dyn({whole}))[0])"
+    # Kyverno stops at the first container without a name, or at a value of another shape, and then knows no image of
+    # the object at all: every question about one is an error there, also under `||`.
+    named = "type(e) != list && (type(e) != map || type(e.?name.orValue(null)) == string)"
+    sound = (
+        f"s == null || (type(s) == map && [{lists}].all(l, !(l in s) || s[l] == null || "
+        f"(type(s[l]) == list && s[l].all(e, {named}))))"
+    )
+    held = f"[{at}].map(a, [{spec}.orValue(null)].map(s, ({sound}) ? dyn({whole}) : dyn({UNDECIDED}))[0])"
     return f"({obj} == null ? [] : [request.kind.kind].map(k, {held}[0]).filter(m, size(m) > 0))"

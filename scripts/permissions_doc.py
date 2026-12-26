@@ -321,6 +321,46 @@ def _run_outage(b: RecordingBackend, _: Path) -> Any:
     return webhooks.outage(impact.LiveWorld(b))
 
 
+def _run_materialize(b: RecordingBackend, _: Path) -> Any:
+    """`policy materialize --check` and `policy cleanup` (G658): what they read follows from the policies given, so
+    the recording is of rules that name a Namespace, a NetworkPolicy, a ConfigMap and a Pod."""
+    from kube_noob import impact, kyverno_cleanup, kyverno_generate
+
+    b.fixture.objects += [_obj("configmaps", "base", NS, data={"k": "v"})]
+    match = {"any": [{"resources": {"kinds": ["Namespace"]}}]}
+    made = {
+        "apiVersion": "networking.k8s.io/v1",
+        "kind": "NetworkPolicy",
+        "name": "default-deny",
+        "namespace": "{{request.object.metadata.name}}",
+        "synchronize": True,
+        "data": {"spec": {"podSelector": {}}},
+    }
+    copied = {
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "name": "base",
+        "namespace": "{{request.object.metadata.name}}",
+        "clone": {"namespace": NS, "name": "base"},
+    }
+    rules = [{"name": "deny", "match": match, "generate": made}, {"name": "copy", "match": match, "generate": copied}]
+    policy = {
+        "apiVersion": "kyverno.io/v1",
+        "kind": "ClusterPolicy",
+        "metadata": {"name": "p"},
+        "spec": {"rules": rules},
+    }
+    sweep = {
+        "apiVersion": "kyverno.io/v2",
+        "kind": "ClusterCleanupPolicy",
+        "metadata": {"name": "c"},
+        "spec": {"match": {"any": [{"resources": {"kinds": ["Pod"]}}]}, "schedule": "* * * * *"},
+    }
+    source = kyverno_generate.LiveSource(impact.LiveWorld(b))
+    report = kyverno_generate.materialize([policy], source)
+    return [kyverno_generate.check(report, source), kyverno_cleanup.dry_run([sweep], source, "2026-01-01T00:00:00Z")]
+
+
 def _run_prove(b: RecordingBackend, _: Path) -> Any:
     from kube_noob import impact, proof
 
@@ -416,6 +456,14 @@ RUNNERS: list[tuple[str, str, Any]] = [
         "`policy outage`",
         "the admission webhooks, the namespaces' labels, and the Service and pods behind each webhook",
         _run_outage,
+    ),
+    (
+        "`policy materialize`, `policy cleanup`",
+        "the kinds the Kyverno policies given name, and no other: the triggers of a generate rule, the source of a "
+        "clone, what is generated already, and what a cleanup policy matches. Only kinds on the allowlist; a Secret "
+        "is never read, and a ConfigMap's data is masked as everywhere (recorded here for rules that name a "
+        "Namespace, a NetworkPolicy, a ConfigMap and a Pod)",
+        _run_materialize,
     ),
     (
         "`plan --promise`, `prove`",

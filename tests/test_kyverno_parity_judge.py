@@ -6,8 +6,10 @@ everything. Here the recorded answers of Kyverno's command line are held to comp
 
 from __future__ import annotations
 
+import ast
 import importlib.util
 import json
+import re
 from collections import Counter
 from collections.abc import Callable
 from pathlib import Path
@@ -84,6 +86,17 @@ def test_a_run_that_compiled_little_or_compared_nothing_does_not() -> None:
     said = parity.shown_too_little(_totals(lambda word, why: (word, why), compiled=0.3), WHAT)
     assert any("rules compiled" in line for line in said)
     assert parity.shown_too_little(Counter(), WHAT)
+
+
+def test_every_kind_of_round_a_script_can_be_asked_for_is_run() -> None:
+    """A merge once left the podSecurity rounds out of the script and their option in: nothing was compared, and only
+    the count of what was shown said so."""
+    for path in sorted((ROOT / "scripts").glob("kyverno_*parity.py")):
+        text = path.read_text(encoding="utf-8")
+        made = {n.name for n in ast.parse(text).body if isinstance(n, ast.FunctionDef)}
+        asked = {m.replace("-", "_") for m in re.findall(r'add_argument\(\s*"--([a-z-]+)"', text)}
+        assert not {a for a in asked if not re.search(rf"\b(?:args|a)\.{a}\b", text)}, path.name
+        assert not {n for n in made if n != "main" and len(re.findall(rf"\b{n}\b", text)) < 2}, path.name
 
 
 @pytest.mark.parametrize(
