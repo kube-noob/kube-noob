@@ -448,13 +448,13 @@ def acting(lab: Lab) -> list[str]:
     asks = {"refused": (viewer, "--as=eve", "configmaps/a", 403, False), "barred": (ci, "--as=eve", "configmaps/b", 403,
             True), "missing": (ci, "--as=admin --as-group=system:masters", "configmaps/c", 404, True)}  # fmt: skip
     for login, who, what, _, _ in asks.values():
-        run(KUBECTL, "--kubeconfig", login, *who.split(), "-n", "shop", "get", what, check=False)
+        run(KUBECTL, "--kubeconfig", login, *who.split(), "get", "--raw",
+            f"/api/v1/namespaces/shop/{what}", check=False)  # fmt: skip
     time.sleep(QUIET)
     events = [json.loads(x) for x in log()]
     out = []
     for name, (_, _, what, code, named) in asks.items():
-        his = [o for o in events if (o.get("objectRef") or {}).get("name") == what.partition("/")[2]
-               and (o.get("objectRef") or {}).get("resource") == "configmaps" and o["stage"] == "ResponseComplete"]  # fmt: skip
+        his = [o for o in events if o["requestURI"].endswith(f"/shop/{what}") and o["stage"] == "ResponseComplete"]
         got = [((o.get("responseStatus") or {}).get("code"), "impersonatedUser" in o) for o in his]
         print(f"acting as somebody, {name}: {got}", flush=True)
         if not got or set(got) != {(code, named)}:
