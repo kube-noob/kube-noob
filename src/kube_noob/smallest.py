@@ -280,7 +280,7 @@ def _kept(rule: Rule) -> Iterable[tuple[Atom, str]]:
         if a.url or "*" in (a.verb, a.resource):
             continue
         if a.verb not in _PLAIN and a.verb != "impersonate":
-            yield a, f"no request shows the use of {a.verb}"
+            yield a, f"no request shows whether it needs {a.verb}"
         elif a.resource.endswith("/finalizers"):
             yield a, "asked for beside other requests where owners are guarded, as on OpenShift"
 
@@ -606,7 +606,7 @@ def report(files: Sequence[tuple[str, Sequence[Document]]], t: Trail, only: set[
         if not s.unused:
             rows.append(_row(s, "small"))
             continue
-        title = f"{label} holds {_held_count(s)} and used {_rights(_count(s.did.asked))}"
+        title = f"{label} holds {_held_count(s)} and used {_rights(_count({*s.did.asked, *s.did.beside}))}"
         why = (
             f"What it did not use lets it {_where(s.power)}"
             if s.power
@@ -653,7 +653,7 @@ def _row(s: Smaller, state: str) -> Obj:
     return {
         "account": f"{s.account.space}/{s.account.name}", "state": state,
         "bindings": [f"{k} {f'{ns}/' if ns else ''}{n}" for k, ns, n in (h.ref for h in s.held)],
-        "holds": _held_count(s), "used": _count(s.did.asked), "refused": s.did.refused,
+        "holds": _held_count(s), "used": _count({*s.did.asked, *s.did.beside}), "refused": s.did.refused,
         "needs": [{**row, "why": s.need[a]} for a in sorted(s.need, key=_sorting) for row in rights._listed([a])],
         "unused": rights._listed(s.unused), "unusedPower": [{"can": w, "namespace": ns} for w, ns in s.power],
         "waits": s.waits, "notes": [*s.notes, *writers], "objects": s.objects,

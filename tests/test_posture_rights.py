@@ -131,7 +131,9 @@ def test_what_no_request_shows_is_kept_or_added() -> None:
     assert rows(ev("update", "configmaps", "work", "x", code=201)) == {("configmaps", ("create", "update")), *kept}
     assert rows(ev("get", "pods/exec", "work", "p", code=101)) == {("pods/exec", ("get", "create")), *kept}
     why = {n["why"] for n in told([ev("list", "secrets")], objects)["accounts"][0]["needs"]}
-    assert any("no request shows the use of use" in w for w in why) and any("owners are guarded" in w for w in why)
+    assert any("no request shows whether it needs use" in w for w in why) and any(
+        "owners are guarded" in w for w in why
+    )
 
 
 def test_an_owner_that_may_not_go_first() -> None:
