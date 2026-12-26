@@ -146,6 +146,8 @@ class _Part:
     why: tuple[str, ...] = ()
     #: The fields that it goes by
     fields: frozenset[str] = frozenset()
+    #: The same as a tree, for whoever writes it down in another language (`kube_noob.queries`)
+    tree: tuple[Any, ...] = ()
 
 
 def _joined(parts: Sequence[_Part], every: bool) -> _Part:
@@ -162,7 +164,8 @@ def _joined(parts: Sequence[_Part], every: bool) -> _Part:
     always = whole(p.always for p in parts)
     why = tuple(dict.fromkeys(w for p in parts if p.always is always for w in p.why)) if always is not None else ()
     return _Part(lambda x: whole(p.test(x) for p in parts), always, why,
-                 frozenset().union(*(p.fields for p in parts)))  # fmt: skip
+                 frozenset().union(*(p.fields for p in parts)),
+                 ("all" if every else "any", *(p.tree for p in parts)))  # fmt: skip
 
 
 def _all(parts: Sequence[_Part]) -> _Part:
@@ -178,7 +181,7 @@ def _turned(v: bool | None) -> bool | None:
 
 
 def _not(p: _Part) -> _Part:
-    return _Part(lambda x: _turned(p.test(x)), _turned(p.always), p.why, p.fields)
+    return _Part(lambda x: _turned(p.test(x)), _turned(p.always), p.why, p.fields, ("not", p.tree))
 
 
 def _pieces(text: str) -> list[int]:
@@ -314,13 +317,13 @@ class _Names:
         return out
 
 
-def _asks(name: str, gone: str, test: Callable[[_Line], bool]) -> _Part:
+def _asks(name: str, gone: str, test: Callable[[_Line], bool], *what: Any) -> _Part:
     """A test of one field. No event has one that is ``gone``."""
 
     def of(x: _Line) -> bool | None:
         return None if x.unknown(name) else test(x)
 
-    return _Part(of, False if gone else None, (gone,) if gone else (), frozenset({name}))
+    return _Part(of, False if gone else None, (gone,) if gone else (), frozenset({name}), (what[0], name, *what[1:]))
 
 
 def _some(name: str, test: Callable[[Any], bool]) -> Callable[[_Line], bool]:
@@ -334,18 +337,18 @@ def _field(key: str, values: Any, names: _Names) -> _Part:
         raise Unread(f"the modifier {strange[0]}")
     name = names.of(name)
     if name == names.skip:
-        return _Part(lambda x: True)
+        return _Part(lambda x: True, tree=("all",))
     gone = _place(name, names.added)
     if "exists" in how:
         if not isinstance(values, bool):
             raise Unread(f"{key} takes true or false")
-        there = _asks(name, gone, lambda x: x.has(name))
+        there = _asks(name, gone, lambda x: x.has(name), "there")
         return there if values else _not(there)
     held = values if isinstance(values, list) else [values]
     parts = []
     for v in held:
         if v is None:
-            parts.append(_not(_asks(name, gone, lambda x: bool(x.values(name)))))
+            parts.append(_not(_asks(name, gone, lambda x: bool(x.values(name)), "there")))
         elif "fieldref" in how:
             other = names.of(str(v))
             parts.append(_reference(name, other, how, gone or _place(other, names.added)))
@@ -353,7 +356,7 @@ def _field(key: str, values: Any, names: _Names) -> _Part:
             why = gone
             if not why and name in _NUMBERS and isinstance(v, str) and not how and not re.fullmatch(r"[\d*?]+", v):
                 why = f"{name} is a number, and never {v[:40]!r}"
-            parts.append(_asks(name, why, _some(name, _one(v, how))))
+            parts.append(_asks(name, why, _some(name, _one(v, how)), "is", v, frozenset(how - {"all", "neq"})))
     if not parts:
         raise Unread(f"{key} has no value")
     whole = _all(parts) if "all" in how else _any(parts)
@@ -376,14 +379,16 @@ def _reference(name: str, other: str, how: set[str], gone: str) -> _Part:
             return any(a.endswith(b) for a, b in pairs)
         return any(a == b for a, b in pairs)
 
-    return _Part(test, False if gone else None, (gone,) if gone else (), frozenset({name, other}))
+    return _Part(test, False if gone else None, (gone,) if gone else (), frozenset({name, other}),
+                 ("cannot", "a field that is held to another field"))  # fmt: skip
 
 
 def _keyword(value: Any) -> _Part:
     if not isinstance(value, (str, int, float)) or isinstance(value, bool):
         raise Unread("a search word that is no text")
     word = _text(str(value), {"contains"})
-    return _Part(lambda x: word(x.low) or (None if "requestObject" in x.lost else False))
+    return _Part(lambda x: word(x.low) or (None if "requestObject" in x.lost else False),
+                 tree=("cannot", "a search word without a field"))  # fmt: skip
 
 
 def _search(held: Any, names: _Names) -> _Part:
@@ -661,6 +666,11 @@ def recordings(at: Path | None = None) -> tuple[Obj, list[Recording]]:
                              [sanitize.loads_bounded(x) for x in raw(r, at).decode().split("\n") if x],
                              frozenset(r["attack"])))  # fmt: skip
     return index, out
+
+
+def own_rules() -> str:
+    """The rules that come with the recordings."""
+    return (_data() / "rules.yml").read_text(encoding="utf-8")
 
 
 def raw(r: Obj, at: Path) -> bytes:

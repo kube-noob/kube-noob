@@ -1,0 +1,47 @@
+name: queries
+
+# `posture queries` (G684) against the stores it writes for: the recorded attacks go into a real Loki, Elasticsearch and
+# OpenSearch, and each query has to find the events that the rule finds.
+on:
+  push:
+    paths:
+      - "src/kube_noob/queries.py"
+      - "src/kube_noob/detections.py"
+      - "src/kube_noob/data/recordings/**"
+      - "scripts/queries_store_test.py"
+      - ".github/workflows/queries.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: queries-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  store:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {kind: loki, image: "docker.io/grafana/loki:2.9.8@sha256:8b5bd7748d0e4da66cd741ac276e485517514af0bea32167e27c0e1a95bcf8aa"}
+          - {kind: loki, image: "docker.io/grafana/loki:3.5.0@sha256:4c431d2e6b9b38718694b31c5d56be7c80dc69c513215fde1aeb5b02cd4e2665"}
+          - {kind: elasticsearch, image: "docker.elastic.co/elasticsearch/elasticsearch:8.17.0@sha256:2f602552550869fb29b6fd5848c5118d3ef3a2e1d5d45802e3ab9088cb2de8e2"}
+          - {kind: elasticsearch, image: "docker.elastic.co/elasticsearch/elasticsearch:9.0.0@sha256:5856b2c77263336792b80fc0e03df42922b2f86a816a4daf23397fb02ef7b138"}
+          - {kind: opensearch, image: "docker.io/opensearchproject/opensearch:2.19.1@sha256:72fe2fc84be8295906b8efca020b46c58ed45c8da60cd9b8b49e1991e38e89a4"}
+          - {kind: opensearch, image: "docker.io/opensearchproject/opensearch:3.0.0@sha256:00565f63fa1aa1643d5a2cf61cb5f09b4aeddee2f12703f01c534f051bff1a99"}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: pip install -e .
+      - run: python scripts/queries_store_test.py "$KIND" "$IMAGE"
+        env:
+          KIND: ${{ matrix.kind }}
+          IMAGE: ${{ matrix.image }}
