@@ -2732,12 +2732,15 @@ something was (`time_since()`) is not determined.
 Exit code 1 means that a rule fails or ends in an error, 5 that none does and something is not determined or was not
 read, or that no rule looked at any object.
 
-Measured against Kyverno 1.19.2's command line, none different:
+Measured against Kyverno 1.19.2's command line, asked the way the command asks, none different:
 
-- the library's validate rules on their own test objects: 13,385 pairs, 11 more not determined;
-- made-up rules with conditions, loops, contexts and exceptions, worked out both ways: 19,890 pairs;
-- made-up rules that read ConfigMaps: 4,372 pairs;
-- made-up rules that call the API server, on a Kubernetes 1.35 one: 4,897 pairs.
+- the library's validate rules on their own test objects: 11,414 pairs, 18 more not determined;
+- made-up rules with conditions, loops, contexts and exceptions: 15,643 pairs, 2,237 more not determined;
+- made-up rules that read ConfigMaps: 2,537 pairs;
+- made-up rules that call the API server, on a Kubernetes 1.35 one, some with addresses and selectors it refuses:
+  2,921 pairs, 298 more not determined.
+
+The same rules worked out by the expressions alone, also where an admission policy decided, differ nowhere either.
 
 Not followed, and then not determined: a lookup in an image registry, Kyverno's own cache (`globalReference`), a call
 that posts, the roles of whoever asks, and an address that names no kind of Kubernetes' own and of none of the
@@ -2868,10 +2871,10 @@ What was measured, against Kyverno 1.19.2 itself:
   policy and a trigger, with Kyverno's labels on. One copies a Secret. Nine are not worked out: two use `random()`,
   two are about Rancher's Secrets (`parse_yaml()`, two context entries of one name), two ask for the namespace of a
   Namespace, one runs on DELETE only, one on an exec only, one matches on cluster roles.
-- 1,200 made-up rules, contexts among them, each on six made-up triggers, both sides reading the same YAML files: 354
-  pairs give the same objects, 3,975 give nothing in both, 1,125 are not determined, none differs. With one or two
-  PolicyExceptions beside the rule: 85, 1,121 and 256, none differs. 109 pairs are not compared because Kyverno's
-  command line runs a `foreach` whose preconditions it could not work out, and 65 because it creates what an API
+- 1,200 made-up rules, contexts among them, each on six made-up triggers, both sides reading the same YAML files: 401
+  pairs give the same objects, 3,942 give nothing in both, 1,061 are not determined, none differs. With one or two
+  PolicyExceptions beside the rule: 119, 1,732 and 296, none differs. 61 pairs are not compared because Kyverno's
+  command line runs a `foreach` whose preconditions it could not work out, and 56 because it creates what an API
   server would refuse.
 - A clone: `kyverno test` passes the file kube-noob writes and fails it with one value changed.
 - Both cleanup policies of the library: their conditions give the answer of Kyverno's evaluator on 400 made-up

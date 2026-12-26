@@ -302,6 +302,8 @@ PREDICATES: list[Obj] = [
     {"a": 0, "image": {"registry": "z"}, "n": {"d": "{{ gone }}"}, "list": ["{{ a }}"], "b": "{{ n.d }}"},
     {"a": None, "b": "{{ a }}{{ a }}", "n": {}, "list": [{"c": 1}], "scan": "x"},
     {"a": 10, "b": "1h", "n": {"c": "1Gi"}, "list": ["x", "y"], "images": {"containers": "none"}},
+    # The id of a build is a number Go prints as 1.2345678901e+10, and an operator of sets holds it to that text.
+    {"a": 12345678901, "b": "1-5", "n": {"c": 1000000, "d": "3"}, "list": [1000620000, "1-5"], "scan": {"high": 2}},
 ]
 KEYS = [
     "{{ a }}", "{{ b }}", "{{ n.c }}", "{{ n.d }}", "{{ n.c || `7` }}", "{{ list }}", "{{ list[0] }}",
@@ -329,6 +331,11 @@ VALUES = [
     "2h",
     "2Gi",
     "*",
+    ["12345678901", "x"],
+    ["1.2345678901e+10"],
+    ["1e+06", "1000620000"],
+    "1-5",
+    1000000,
 ]
 MESSAGES = [None, None, None, "plain", "found {{ a }}", "found {{ gone }}", "{{ a }}", "{{ b }}"]
 OPERATORS = (
