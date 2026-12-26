@@ -4687,13 +4687,14 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
     pdt = posub.add_parser(
         "detections",
         help="Whether your rules for the audit log fire on a real attack",
-        description="A rule that never fires looks like a quiet cluster. This runs Sigma rules for the Kubernetes audit "
-        "log over recordings of attacks that come with kube-noob, each a few commands on a throwaway cluster as a real "
-        "API server wrote them down. It says which attack no rule sees, which rule can never fire because no audit event "
-        "has the field it asks for, and how often each fires on ordinary work. With --log it runs the rules over a log "
-        "of yours. Without rules it lists the recordings, and --export writes them out for any other tool. Offline. Exit "
-        "codes: 0 every attack is seen by a rule and every rule can fire (with --log: no rule fired), 1 not so, 2 a "
-        "usage error, 4 refused, 5 not determined. Example: kube-noob posture detections -r rules/",
+        description="A rule that never fires looks like a quiet cluster. This runs Sigma rules for the Kubernetes "
+        "audit log over recordings of attacks that come with kube-noob, each a few commands on a throwaway cluster as "
+        "a real API server wrote them down. It says which attack no rule sees, which rule can never fire because no "
+        "audit event has the field it asks for, and how often each fires on ordinary work. With --log it runs the "
+        "rules over a log of yours. Without rules it lists the recordings, and --export writes them out for any other "
+        "tool. Offline. Exit codes: 0 every attack is seen by a rule and every rule can fire (with --log: no rule "
+        "fired), 1 not so, 2 a usage error, 4 refused, 5 not determined. Example: kube-noob posture detections -r "
+        "rules/",
     )
     pdt.add_argument("-r", "--rules", action="append", default=[], help="Sigma rules: file, directory or '-'")
     pdt.add_argument(

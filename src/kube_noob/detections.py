@@ -518,9 +518,9 @@ def report(files: Sequence[tuple[str, Sequence[Document]]], names: Mapping[str, 
     for tape in tapes:
         lines = [_Line(x) for x in tape.lines]
         if not tape.attack:
-            ordinary += len(lines)
+            ordinary += len({x.event.get("auditID") for x in lines})
             for i, r in enumerate(held):
-                noise[i] += sum(r.hits(x) for x in lines)
+                noise[i] += len({x.event.get("auditID") for x in lines if r.hits(x)})
             continue
         his = [x for x in lines if x.event.get("auditID") in tape.attack]
         seen = [i for i, r in enumerate(held) if any(r.hits(x) for x in his)]
@@ -543,11 +543,11 @@ def report(files: Sequence[tuple[str, Sequence[Document]]], names: Mapping[str, 
     if not held:
         opened.append({"what": "no rule in the files is for the Kubernetes audit log (logsource: product kubernetes, "
                        "service audit)"})  # fmt: skip
-    told = [{"name": r.name, "title": r.title, "level": r.level, "attacksSeen": fired[i], "ordinaryLines": noise[i],
+    told = [{"name": r.name, "title": r.title, "level": r.level, "attacksSeen": fired[i], "ordinaryRequests": noise[i],
              "state": "not-run" if r.unread else "never-fires" if r.dead else "seen" if fired[i] else "silent"}
             for i, r in enumerate(held)]  # fmt: skip
     return _answer(findings, opened, accepted, {
-        "recordedOn": {"kubernetes": index["kubernetes"], "date": index["recorded"], "ordinaryLines": ordinary},
+        "recordedOn": {"kubernetes": index["kubernetes"], "date": index["recorded"], "ordinaryRequests": ordinary},
         "rules": told, "rulesForOtherLogs": others, "attacks": attacks, "limits": _LIMITS})  # fmt: skip
 
 
@@ -688,9 +688,11 @@ def text(r: Obj) -> str:
             if a["seenBy"]:
                 more = f" and {len(a['seenBy']) - 3} more" if len(a["seenBy"]) > 3 else ""
                 lines.append(f"  {a['id']}: {', '.join(a['seenBy'][:3])}{more}")
-        loud = sorted((x for x in r["rules"] if x["ordinaryLines"]), key=lambda x: (-x["ordinaryLines"], x["title"]))
+        loud = sorted(
+            (x for x in r["rules"] if x["ordinaryRequests"]), key=lambda x: (-x["ordinaryRequests"], x["title"])
+        )
         if loud:
-            lines.append(f"how often they fire on {r['recordedOn']['ordinaryLines']} lines of ordinary work:")
+            lines.append(f"how often they fire on {r['recordedOn']['ordinaryRequests']} requests of ordinary work:")
             lines += [f"  {x['ordinaryLines']} times: {x['title']}" for x in loud[:10]]
         silent = [x["title"] for x in r["rules"] if x["state"] == "silent"]
         if silent:

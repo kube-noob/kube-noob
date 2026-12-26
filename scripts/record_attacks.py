@@ -365,11 +365,13 @@ def main() -> int:
         beside.start()
         times: list[tuple[Obj, datetime, datetime]] = []
         try:
+            time.sleep(2 * QUIET)  # what set the cluster up is no ordinary work
             start = now()
             working_day(lab)
             times.append(
                 ({"id": "ordinary-work", "title": "Ordinary work, and no attack", "techniques": []}, start, now())
             )
+            time.sleep(2 * QUIET)
             for one in attacks(lab):
                 time.sleep(2 * QUIET)
                 start = now()
