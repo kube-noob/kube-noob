@@ -41,8 +41,15 @@ def main() -> int:
         for words in (["cat", "/etc/shadow"], ["sh", "-c", "cat /var/run/secrets/kubernetes.io/serviceaccount/token | wc -c"]):
             print(run(KUBECTL, "-n", "shop", "exec", web, "--", *words, check=False)[:100])
         subprocess.run(["script", "-qec", f"{KUBECTL} -n shop exec -it {web} -- sh -c 'id; ls /'", "/dev/null"], timeout=60, check=False)
-        time.sleep(10)
+        time.sleep(40)
+        print(run(KUBECTL, "-n", "falco", "get", "pods", "-o", "wide"))
+        print(run(KUBECTL, "-n", "falco", "describe", "pods")[-6000:])
+        print(run(DOCKER, "exec", f"{CLUSTER}-worker", "crictl", "inspecti", "docker.io/falcosecurity/falco:0.44.0", check=False)[:1500])
+        run(KUBECTL, "-n", "shop", "exec", web, "--", "cat", "/etc/shadow", check=False)
+        time.sleep(5)
         for pod in run(KUBECTL, "-n", "falco", "get", "pods", "-o", "name").split():
+            old = run(KUBECTL, "-n", "falco", "logs", "-p", pod, check=False)
+            print("== before", pod); print("\n".join(x[:1500] for x in old.splitlines()[-60:]))
             text = run(KUBECTL, "-n", "falco", "logs", pod, check=False)
             print("==", pod)
             for x in text.splitlines()[:400]:
