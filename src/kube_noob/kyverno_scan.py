@@ -26,6 +26,7 @@ from kube_noob import kyverno_exceptions as kexc
 from kube_noob import kyverno_generate as kg
 from kube_noob import kyverno_image_parts as kimg
 from kube_noob import kyverno_lookup as kl
+from kube_noob import kyverno_patterns as kpat
 from kube_noob import kyverno_vars as kv
 
 Obj = dict[str, Any]
@@ -39,6 +40,10 @@ REPORT_APIS = {
 }
 SEVERITIES = ("critical", "high", "medium", "low", "info")
 _UNTOLD = "cannot tell how Kyverno"
+_NULL = (
+    "the pattern has a key whose value is null, and the answer hangs on it: `kubectl create` sends it to Kyverno and "
+    'Kyverno holds the object to it, `kubectl apply` leaves it out (write "null" in quotes, and it is there either way)'
+)
 
 
 @dataclass
@@ -325,11 +330,12 @@ def _space(o: Obj, source: kg.Source) -> Obj | None:
     return source.space(str(name)) if name and vap.resource_of(o)[3] else None
 
 
-def worked_out(policy: Obj, rule: Obj, o: Obj, source: kg.Source, options: Options) -> _Answer:
+def worked_out(policy: Obj, rule: Obj, o: Obj, source: kg.Source, options: Options, as_sent: bool = False) -> _Answer:
     """What the rule says of the object by Kyverno's expressions in Python, or `Unsettled`. Kyverno holds the whole
-    numbers of an object as floats in one place and as integers in another, so it has to be the same either way."""
+    numbers of an object as floats in one place and as integers in another, so it has to be the same either way.
+    ``as_sent``: a key of a pattern whose value is null is there, as in the file."""
     answers = []
-    for whole in (False,) if options.cli else (False, True):
+    for whole in (False,) if options.cli or as_sent else (False, True):
         try:
             answers.append(kv.at_both_ends(options.now, lambda at, whole=whole: _Reading(  # type: ignore[misc]
                 policy, rule, o, source, replace(options, now=at), whole).run(), lambda a: a.word))  # fmt: skip
@@ -354,6 +360,8 @@ class _Rule:
     compiled: kc.Compiled
     #: Why no object is held to the rule at all.
     lost: str = ""
+    #: The rule as ``kubectl apply`` sends it, where its pattern has a key whose value is null.
+    applied: _Rule | None = None
 
 
 def _rules(policies: Iterable[Any], options: Options, config_maps: Mapping[tuple[str, str], Obj]) -> list[_Rule]:
@@ -362,6 +370,8 @@ def _rules(policies: Iterable[Any], options: Options, config_maps: Mapping[tuple
         if not kc.is_legacy(given):
             continue
         policy, lost = given, ""
+        sent = None if options.cli else _applied(given)
+        applied = {r.compiled.rule: r for r in _rules([sent], options, config_maps)} if sent else {}
         try:
             policy = kc.placed(given, options.cli)
         except kc.Refused as exc:
@@ -372,7 +382,9 @@ def _rules(policies: Iterable[Any], options: Options, config_maps: Mapping[tuple
         for c in made:
             if c.rule in written:
                 # What Kyverno does not take, or does not ask as it stands, has no answer in any other way either.
-                out.append(_Rule(policy, written[c.rule], c, lost or (c.refused if c.not_taken else "")))
+                why = lost or (c.refused if c.not_taken else "")
+                other = applied.get(c.rule) if kpat.null_keys(written[c.rule]["validate"]) else None
+                out.append(_Rule(policy, written[c.rule], c, why, other))
         for rule in (policy.get("spec") or {}).get("rules") or []:
             if not isinstance(rule, dict) or isinstance(rule.get("validate"), dict):
                 continue
@@ -386,6 +398,16 @@ def _rules(policies: Iterable[Any], options: Options, config_maps: Mapping[tuple
             c = kc.Compiled(str((policy.get("metadata") or {}).get("name")), name, name, "nothing")
             out.append(_Rule(policy, rule, c, why))
     return out
+
+
+def _applied(policy: Obj) -> Obj | None:
+    """The policy without the keys of its patterns whose value is null, or None where it has none."""
+    rules = [r for r in (policy.get("spec") or {}).get("rules") or [] if isinstance(r, dict)]
+    if not any(isinstance(r.get("validate"), dict) and kpat.null_keys(r["validate"]) for r in rules):
+        return None
+    left = [{**r, "validate": kpat.without_nulls(r["validate"])} if isinstance(r.get("validate"), dict) else r
+            for r in rules]  # fmt: skip
+    return {**policy, "spec": {**policy["spec"], "rules": left}}
 
 
 #: Documents of Kyverno's that are no policies with rules, and are nobody's answer when they lie among them.
@@ -411,6 +433,11 @@ def _not_policies(documents: Iterable[Any]) -> list[str]:
 
 def _decide(r: _Rule, o: Obj, source: kg.Source, options: Options) -> tuple[_Answer, bool]:
     """The answer, and whether it was worked out here and not by the compiled policy."""
+    if r.applied is not None:
+        got, by_hand = _decide(r.applied, o, source, options)
+        if got.word != "not matched" and worked_out(r.policy, r.rule, o, source, options, True).word != got.word:
+            raise Unsettled(_NULL)
+        return got, by_hand
     space = str((r.policy.get("metadata") or {}).get("namespace") or "") if r.policy.get("kind") == "Policy" else ""
     if not matches(r.rule, o, source, space):
         return _Answer("not matched"), False

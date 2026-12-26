@@ -2699,8 +2699,12 @@ kube-noob --cluster-enabled policy scan -p policies/
 
 Each validate rule is asked about each object it is for, as Kyverno's reports controller asks: as if the object were
 made now, by nobody. The answer is Kyverno's word for it: pass, fail, warn (a policy with
-`policies.kyverno.io/scored: "false"`), error or skip. A rule with an `apiCall` in its `context` is answered by the
-objects given, so "no two Ingresses with one host" is decided in CI:
+`policies.kyverno.io/scored: "false"`), error or skip. Such a question holds the object, its namespace and the
+operation `CREATE`, and nothing else of a request: `request.name` or `request.oldObject` is unknown there, as it is to
+Kyverno's own scan. An object whose file names no namespace is taken as one of `default`.
+
+A rule with an `apiCall` in its `context` is answered by the objects given, so "no two Ingresses with one host" is
+decided in CI:
 
 - An object that is looked up by name is read where it is among the files. One that is not may be in the cluster, and
   the rule is then not determined.
@@ -2709,16 +2713,24 @@ objects given, so "no two Ingresses with one host" is decided in CI:
 - A policy with `background: false` is asked only when an object is made, and then the object is in no list yet.
   Kyverno's own reports leave such a policy out; here it is asked in that way.
 - What the API server fills in is not in a file. A rule that reads the whole of an object it looked up, or a field the
-  server sets, is not determined.
+  server sets, is not determined. A file written by `kubectl get -o yaml` holds those fields (it has a `uid` and a
+  `resourceVersion`) and is read as what the cluster has, except for a Secret and for `metadata.managedFields`.
+- A call the API server would refuse is an error of the rule and no empty list: a version it does not serve, or a
+  label selector with a value no label can have. Two objects of one kind and name in the files make a list that is
+  not determined.
 
 Every rule has a row with how many objects it looked at, and one that looked at none is named: a rule for a kind that
-nobody has reads like a clean report. `verifyImages` rules are named as not asked. `--report` writes one PolicyReport
-for each object, in the form Kyverno writes and Policy Reporter reads; `--report-api openreports.io/v1alpha1` writes the
-newer one. What was not determined stands there as an `error` with the property `kube-noob.com/result: undetermined`.
+nobody has reads like a clean report. What was not read is named too, and is never a clean run: a document that is no
+Kubernetes object, a policy of a newer kind among the legacy ones, a `verifyImages` rule, and a policy Kyverno itself
+does not take, such as one with two rules of one name. `--report` writes one PolicyReport for each object, in the form
+Kyverno writes and Policy Reporter reads; `--report-api openreports.io/v1alpha1` writes the newer one. What was not
+determined stands there as an `error` with the property `kube-noob.com/result: undetermined`, and what was not read in
+a ClusterPolicyReport of its own, `kube-noob-not-read`.
 Without `--at` a report has no time in it, so the same input makes the same file, and a rule that asks how long ago
 something was (`time_since()`) is not determined.
 
-Exit code 1 means that a rule fails or ends in an error, 5 that none does and something is not determined.
+Exit code 1 means that a rule fails or ends in an error, 5 that none does and something is not determined or was not
+read, or that no rule looked at any object.
 
 Measured against Kyverno 1.19.2's command line, none different:
 
@@ -2847,7 +2859,7 @@ What was measured, against Kyverno 1.19.2 itself:
 
 - Kyverno's JMESPath, its functions, its `{{ }}` substitution and its condition operators are worked out by
   `kube_noob.kyverno_vars`. On 130,000 made-up expressions, documents, conditions and elements of a `foreach` (four
-  seeds), against a Go build of Kyverno's own packages, 125,445 are answered the same and 4,555 are not followed and
+  seeds), against a Go build of Kyverno's own packages, 124,552 are answered the same and 5,448 are not followed and
   said so. None differs. 16,252 of them are one element of a `foreach`, put into the context by Kyverno's own code as
   its controller does it: a map or a list keeps the whole numbers of the trigger as integers, a number alone does not.
 - 1,500 expressions against the released `kyverno jp query`: 1,473 the same, 26 not followed, one with an answer

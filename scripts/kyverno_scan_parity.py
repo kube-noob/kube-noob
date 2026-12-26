@@ -270,11 +270,15 @@ class Rules:
         if r.random() < 0.25:
             path += "?labelSelector=" + r.choice(["app=x", "app%3Dx", "app", "!app", "app!=x", "app=x,tier=y", "app==y",
                                                   "app%20in%20(x,y)", "tier%20notin%20(one),app", "app%20in%20(one)",
+                                                  "app%20in%20(x,%20y)", "app=", "app!=", "app%20in%20()", "app=x,",
+                                                  "app%3E1", "app%20tier", "!app,tier", "app=a%20b", "app=x&limit=1",
                                                   "app={{ request.object.metadata.labels.app }}"])  # fmt: skip
         elif r.random() < 0.1:
             path += "?fieldSelector=metadata.name=" + r.choice(["one", "{{ request.object.metadata.name }}"])
         elif r.random() < 0.05:
             path = path.replace(plural, plural.capitalize())
+        elif r.random() < 0.06:  # a version the API server does not serve
+            path = path.replace("/v1/", r.choice(["/v2/", "/v1beta1/"]), 1)
         return path
 
     def entry(self, name: str, element: bool, before: list[str]) -> Obj:
@@ -308,7 +312,8 @@ class Rules:
                 "items[].data.a", "items[].spec.containers[].image | [?contains(@, ':')]",
             ])  # fmt: skip
         if r.random() < 0.25:
-            call["default"] = r.choice(["", [], 0, "x", {"a": "one"}, "{{ request.namespace }}"])
+            call["default"] = r.choice(["", [], 0, "x", {"a": "one"}, "{{ request.namespace }}",
+                                        "{{ request.object.nope }}", "{{ request.object.a }}"])  # fmt: skip
         return {"name": name, "apiCall": call}
 
     def context(self, prefix: str, element: bool, before: list[str]) -> list[Obj]:
