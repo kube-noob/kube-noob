@@ -4823,9 +4823,10 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         "a real API server wrote them down. It says which attack no rule sees, which rule can never fire because no "
         "audit event has the field it asks for, and how often each fires on ordinary work. With --log it runs the "
         "rules over a log of yours. Without rules it lists the recordings, and --export writes them out for any other "
-        "tool. Offline. Exit codes: 0 every attack is seen by a rule and every rule can fire (with --log: no rule "
-        "fired), 1 not so, 2 a usage error, 4 refused, 5 not determined. Example: kube-noob posture detections -r "
-        "rules/",
+        "tool. With --follow it runs them while the log is written, and says as well when the log falls silent or an "
+        "event cannot be judged. Offline. Exit codes: 0 every attack is seen by a rule and every rule can fire (with "
+        "--log: no rule fired), 1 not so, 2 a usage error, 4 refused, 5 not determined. Example: "
+        "kube-noob posture detections -r rules/",
     )
     pdt.add_argument("-r", "--rules", action="append", default=[], help="Sigma rules: file, directory or '-'")
     pdt.add_argument(
@@ -4838,6 +4839,26 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         metavar="FIELD=PATH",
         help="a field that your product renames, and where it is in the event, or a prefix as kubernetes.audit.= ; "
         "repeat",
+    )
+    pdt.add_argument(
+        "--follow",
+        action="store_true",
+        help="read the log while it is written and say what fires as it comes, until it ends or you end it. A file is "
+        "read from its end on and through its rotation; '-' reads a pipe. With --format json each line is one record",
+    )
+    pdt.add_argument(
+        "--again",
+        type=int,
+        default=300,
+        metavar="SECONDS",
+        help="with --follow: what one account does again is counted, and told with its names this often (default 300)",
+    )
+    pdt.add_argument(
+        "--silence",
+        type=int,
+        default=300,
+        metavar="SECONDS",
+        help="with --follow: say so when no event came for this long (default 300, 0: never)",
     )
     pdt.add_argument(
         "--export", default="", metavar="DIR", help="write the recordings and kube-noob's own rules into this directory"
@@ -10606,6 +10627,13 @@ def _posture_detections(a: argparse.Namespace, fmt: str) -> int:
     from kube_noob import detections
     from kube_noob.yamlio import load_documents
 
+    if a.follow and (len(a.log) != 1 or a.accept or a.export or a.format not in ("text", "json")):
+        raise ConfigError("--follow takes one --log, a file or '-', and says what comes as text or as json: nothing is "
+                          "accepted beforehand")  # fmt: skip
+    if not a.follow and (a.again != 300 or a.silence != 300):
+        raise ConfigError("--again and --silence belong to --follow")
+    if not 10 <= a.again <= 86_400 or not (a.silence == 0 or 5 <= a.silence <= 86_400):
+        raise ConfigError("--again takes 10 to 86400 seconds, and --silence 5 to 86400 or 0")
     if a.export:
         if a.rules or a.log or a.map or a.accept:
             raise ConfigError("--export only writes the recordings: give nothing else with it")
@@ -10616,8 +10644,8 @@ def _posture_detections(a: argparse.Namespace, fmt: str) -> int:
         _tprint(f"wrote {len(names_)} files into {a.export}: one audit log for each recording, and index.json, which "
                 "holds what was done and the auditID of each request of the attacker")  # fmt: skip
         return 0
-    if not a.rules:
-        if a.log or a.map or a.accept:
+    if not a.rules and not a.log:
+        if a.map or a.accept:
             raise ConfigError("give the rules with -r")
         _tprint(detections.listing())
         return 0
@@ -10629,7 +10657,10 @@ def _posture_detections(a: argparse.Namespace, fmt: str) -> int:
             raise ConfigError("--map takes FIELD=PATH, such as capabilities=requestObject.spec.containers, or a prefix "
                               f"and what stands for it, such as kubernetes.audit.= , and not {x}")  # fmt: skip
         names[old] = new
-    files = [(name, load_documents(text)) for name, text in _yaml_files(a.rules)]
+    files = [(n, load_documents(text)) for n, text in _yaml_files(a.rules)] if a.rules else [
+        ("rules.yml", load_documents(detections.own_rules()))]  # fmt: skip
+    if a.follow:
+        return _follow(a, detections.rules(files, detections._Names(names))[0])
     if a.log:
         report = detections.on_a_log(files, names, (line for f in a.log for line in _lines(f)), a.accept)
     else:
@@ -10669,6 +10700,34 @@ def _withdrawn(a: argparse.Namespace, fmt: str) -> int:
     report = withdrawn.report(kept, asked, unread, a.accept, a.made_with)
     _tprint(withdrawn.text(report)) if a.format == "text" else _emit(report, fmt)
     return withdrawn.exit_code(report)
+
+
+def _follow(a: argparse.Namespace, held: Any) -> int:
+    """`kube-noob posture detections --follow` (G686)."""
+    import signal
+    import time
+    from datetime import UTC, datetime
+
+    from kube_noob import follow
+
+    def wall() -> datetime:
+        return datetime.now(UTC)
+
+    def say(x: dict[str, Any]) -> None:
+        _write_document((json_document(x) if a.format == "json" else follow.text(x)) + "\n")
+        sys.stdout.flush()
+
+    def ended(*_: Any) -> None:
+        raise KeyboardInterrupt
+
+    if not any(not r.unread for r in held):
+        raise ConfigError("no rule in the files can be run")
+    source = follow.Source(a.log[0])
+    signal.signal(signal.SIGTERM, ended)
+    first = follow.begin(held, source)
+    follower = follow.Follower(held, say, time.monotonic, wall, a.again, a.silence)
+    follower.say(first)
+    return follow.run(follower, source)
 
 
 def _posture_queries(a: argparse.Namespace, fmt: str) -> int:
@@ -10872,6 +10931,8 @@ def _posture(a: argparse.Namespace, s: Settings, fmt: str) -> int:
         "seccomp": _posture_seccomp,
     }
     if run := whole.get(a.posture_cmd):
+        if getattr(a, "follow", False):  # it has no end, and so no limit of time
+            return run(a, fmt)
         with _whole_cluster(f"posture {a.posture_cmd}"):
             return run(a, fmt)
     if a.posture_cmd == "controls":
