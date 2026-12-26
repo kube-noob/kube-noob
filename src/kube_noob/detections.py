@@ -114,19 +114,21 @@ class _Part:
     needs: frozenset[str] = frozenset()
 
 
+def _joined(parts: Sequence[_Part], every: bool) -> _Part:
+    """All of the parts, or any of them. One that is known decides the whole, or all of them do."""
+    known = [p.always for p in parts]
+    always = (not every) if (not every) in known else every if None not in known else None
+    why = tuple(dict.fromkeys(w for p in parts if p.always is always for w in p.why)) if always is not None else ()
+    tests, join = [p.test for p in parts], all if every else any
+    return _Part(lambda x: join(t(x) for t in tests), always, why, frozenset().union(*(p.needs for p in parts)))
+
+
 def _all(parts: Sequence[_Part]) -> _Part:
-    false = [p for p in parts if p.always is False]
-    always = False if false else True if {p.always for p in parts} <= {True} else None
-    why = tuple(w for p in false[:1] for w in p.why)
-    tests = [p.test for p in parts]
-    return _Part(lambda x: all(t(x) for t in tests), always, why, frozenset().union(*(p.needs for p in parts)))
+    return _joined(parts, True)
 
 
 def _any(parts: Sequence[_Part]) -> _Part:
-    always = True if True in {p.always for p in parts} else False if {p.always for p in parts} <= {False} else None
-    why = tuple(dict.fromkeys(w for p in parts for w in p.why)) if always is False else ()
-    tests = [p.test for p in parts]
-    return _Part(lambda x: any(t(x) for t in tests), always, why, frozenset().union(*(p.needs for p in parts)))
+    return _joined(parts, False)
 
 
 def _not(p: _Part) -> _Part:
@@ -557,7 +559,8 @@ def on_a_log(files: Sequence[tuple[str, Sequence[Document]]], names: Mapping[str
     from kube_noob import accounts
 
     held, others = rules(files, names)
-    hits: dict[int, list[Obj]] = {i: [] for i in range(len(held))}
+    #: What fired it, once for each account that did a thing: the first line of it
+    hits: dict[int, dict[tuple[str, str, str], Obj]] = {i: {} for i in range(len(held))}
     count: dict[int, int] = dict.fromkeys(hits, 0)
     there: set[str] = set()
 
@@ -567,8 +570,8 @@ def on_a_log(files: Sequence[tuple[str, Sequence[Document]]], names: Mapping[str
         for i, r in enumerate(held):
             if r.hits(line):
                 count[i] += 1
-                if len(hits[i]) < _SHOWN:
-                    hits[i].append(_shown(item))
+                one = _shown(item)
+                hits[i].setdefault((one["user"], one["verb"], one["what"]), one)
 
     read = accounts.read_log(log, each)
     findings: list[Obj] = []
@@ -582,10 +585,10 @@ def on_a_log(files: Sequence[tuple[str, Sequence[Document]]], names: Mapping[str
         elif count[i]:
             level = r.level.lower()
             findings.append({
-                "id": "rule-fired", "objects": [r.name], "lines": hits[i], "count": count[i],
+                "id": "rule-fired", "objects": [r.name], "lines": list(hits[i].values()), "count": count[i],
                 "severity": "high" if level in ("high", "critical") else "medium" if level == "medium" else "low",
                 "title": f"{r.title}: {count[i]} {'line' if count[i] == 1 else 'lines'}",
-                "acceptAs": f"fired={_digest(r.name)}"})  # fmt: skip
+                "acceptAs": f"fired={_digest(r.name, sorted(hits[i]))}"})  # fmt: skip
         elif r.part is not None and read.events and (gone := sorted(r.part.needs & _OBJECTS - there)):
             opened.append({"what": f"{r.title} goes by {', '.join(gone)}, and no line of the log has that: the audit "
                            "policy does not keep it", "acceptAs": f"no-objects={_digest(r.name)}"})  # fmt: skip
@@ -679,7 +682,9 @@ def text(r: Obj) -> str:
     for f in r["findings"]:
         lines.append(f"{'accepted' if f['accepted'] else f['severity'].upper()} {f['title']}")
         lines += [f"    {c}" for c in f.get("how", [])[:_SHOWN]]
-        lines += [f"    {x['time']} {x['user']} {x['verb']} {x['what']}" for x in f.get("lines", [])]
+        fired = f.get("lines", [])
+        lines += [f"    {x['time']} {x['user']} {x['verb']} {x['what']}" for x in fired[:_SHOWN]]
+        lines += [f"    and {len(fired) - _SHOWN} more, in --format json"] if len(fired) > _SHOWN else []
         if not f["accepted"]:
             lines.append(f"  meant to be so? --accept {shlex.quote(f['acceptAs'])}")
     if "attacks" in r:
@@ -693,7 +698,7 @@ def text(r: Obj) -> str:
         )
         if loud:
             lines.append(f"how often they fire on {r['recordedOn']['ordinaryRequests']} requests of ordinary work:")
-            lines += [f"  {x['ordinaryLines']} times: {x['title']}" for x in loud[:10]]
+            lines += [f"  {x['ordinaryRequests']} times: {x['title']}" for x in loud[:10]]
         silent = [x["title"] for x in r["rules"] if x["state"] == "silent"]
         if silent:
             lines.append("rules that no recorded attack is for: " + ", ".join(silent[:10])

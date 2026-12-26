@@ -34,12 +34,16 @@ from typing import Any
 import unseen_kind_test as base
 from unseen_kind_test import CLUSTER, DOCKER, KIND, KUBECTL, LOG, run
 
+from kube_noob import detections
+from kube_noob.yamlio import load_documents
+
 Obj = dict[str, Any]
 IMAGE = "registry.k8s.io/e2e-test-images/agnhost:2.53"
 AT = "/var/run/secrets/kubernetes.io/serviceaccount/token"
 RBAC = "rbac.authorization.k8s.io"
 CI = "system:serviceaccount:build:ci"
 WEB = "system:serviceaccount:shop:web"
+RULES = Path(__file__).parents[1] / "examples" / "sigma" / "kubernetes-audit.yml"
 QUIET = 5  # seconds kept before and after an attack
 #: What an audit policy usually keeps: who and what of everything, the object of each change, and never what a Secret or
 #: a token holds. The API server's own chatter is left out, as the example of the Kubernetes documentation does it.
@@ -167,8 +171,9 @@ def attacks(lab: Lab) -> list[Obj]:
     node = lab.nodes[-1]
     return [
         {"id": "looked-around", "title": "Asks what the account may do and what there is",
-         "techniques": ["T1613", "T1069"], "who": CI, "steps": [(ci, ["auth", "can-i", "--list"], ""), (ci, ["get", "nodes,namespaces"], ""),
-                              (ci, ["get", "pods", "-A"], ""), (ci, ["get", "clusterrolebindings"], "")]},
+         "techniques": ["T1613", "T1069"], "who": CI, "steps": [
+             (ci, ["auth", "can-i", "--list"], ""), (ci, ["get", "nodes,namespaces"], ""),
+             (ci, ["get", "pods", "-A"], ""), (ci, ["get", "clusterrolebindings"], "")]},
         {"id": "refused-again-and-again", "title": "Tries one thing after the other with a weak account",
          "techniques": ["T1613"], "who": WEB, "fails": True, "steps": [
              (web, ["get", "secrets", "-A"], ""), (web, ["get", "secrets", "-n", "shop"], ""),
@@ -420,7 +425,11 @@ def main() -> int:
         for i in range(0, len(text), 4000):
             print(f"R:{text[i : i + 4000]}")
         print("RECORDINGS-END", flush=True)
-    return 1 if [x for x in problems if "no request of" in x] else 0
+    r = detections.report([(str(RULES), load_documents(RULES.read_text(encoding="utf-8")))], {}, at=a.out)
+    print(detections.text(r), flush=True)
+    if r["verdict"] != "ok":
+        print("::error title=recordings::the rules in examples/sigma do not see every attack of this recording")
+    return 1 if r["verdict"] != "ok" or [x for x in problems if "no request of" in x] else 0
 
 
 if __name__ == "__main__":

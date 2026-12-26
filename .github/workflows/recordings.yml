@@ -6,6 +6,8 @@ on:
   push:
     paths:
       - "scripts/record_attacks.py"
+      - "examples/sigma/**"
+      - "src/kube_noob/detections.py"
       - ".github/workflows/recordings.yml"
   workflow_dispatch:
 
