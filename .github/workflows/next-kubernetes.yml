@@ -38,7 +38,7 @@ jobs:
         run: |
           versions="$(python scripts/next_kubernetes.py --versions)"
           echo "versions=$versions" >> "$GITHUB_OUTPUT"
-          echo "Newer than what ci covers: $versions" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "Newer than what ci covers: $versions" >> "$GITHUB_STEP_SUMMARY"
 
   hold:
     name: ${{ matrix.job }} on ${{ matrix.version }}
