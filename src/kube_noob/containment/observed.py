@@ -66,6 +66,7 @@ MAX_LISTED = 50
 #: The annotation prefix a proposed policy carries its provenance under.
 ANNOTATION = "kube-noob.io/"
 DIRECTIONS = ("egress", "ingress")
+_ANSWER = "only its answer was seen, which may name the port of a Service and not of the pod"
 _SIDE = {"egress": "to", "ingress": "from"}
 _TYPE = {"egress": "Egress", "ingress": "Ingress"}
 #: The protocols a NetworkPolicy port can name.
@@ -493,11 +494,20 @@ class Seen:
         return f"{self.peer.shown}, {port}"
 
 
+def _who(e: End) -> tuple[str, str]:
+    """One end of a connection: the pod, whatever address a record gives it, or else the address."""
+    return (e.ns, e.pod) if e.pod else ("", e.ip)
+
+
 def _net(ip: str) -> netpol.IPNet | None:
     try:
         return ipaddress.ip_network(runtime._address(ip), strict=False)
     except ValueError:
         return None
+
+
+def _dicts(value: Any) -> list[dict[str, Any]]:
+    return [x for x in value if isinstance(x, dict)] if isinstance(value, list) else []
 
 
 class _Review:
@@ -542,12 +552,10 @@ class _Review:
         """The ports of a workload's pods behind the Services that are asked at ``port``."""
         if (ref, port) not in self._asked:
             me, site = self.endpoint(ref), self.sites.get(ref)
-            out: set[Any] = set()
-            names = {
-                p.get("name"): p.get("containerPort")
-                for c in reversed(site.spec.get("containers") or [] if site is not None else [])
-                for p in reversed(c.get("ports") or [])
-            }
+            out: set[int] = set()
+            boxes = _dicts(site.spec.get("containers")) if site is not None else []
+            names = {p.get("name"): p.get("containerPort") for c in boxes[::-1] for p in _dicts(c.get("ports"))[::-1]
+                     if isinstance(p.get("name"), str)}  # fmt: skip
             for d in self.docs:
                 want = ap._get(d, "spec", "selector")
                 if me is None or d.get("kind") != "Service" or ap._ns(d) != me.namespace:
@@ -556,11 +564,13 @@ class _Review:
                     continue
                 if any(me.labels.get(str(k)) != str(v) for k, v in want.items()):
                     continue
-                for p in ap._get(d, "spec", "ports") or []:
+                for p in _dicts(ap._get(d, "spec", "ports")):
                     if p.get("port") == port:
                         target = p.get("targetPort") or port
-                        out.add(names.get(target) if isinstance(target, str) else target)
-            self._asked[ref, port] = {x for x in out if isinstance(x, int)}
+                        out |= {
+                            x for x in (names.get(target) if isinstance(target, str) else target,) if isinstance(x, int)
+                        }
+            self._asked[ref, port] = out
         return self._asked[ref, port]
 
     def belongs_lower(self, ns: str, kind: str, name: str) -> bool:
@@ -1146,7 +1156,7 @@ def compile_documents(
     # workload was ever asked, and a proposal closed what comes in. A drop stays with the end its direction names, whose
     # policy decided it.
     seen: dict[tuple[str, str], dict[tuple[Peer, str, int | None, str], Seen]] = {}
-    there: set[tuple[End, End, str, int | None]] = set()
+    there: set[tuple[Any, Any, str, int | None]] = set()
     answers: dict[tuple[End, End, str, int | None], Record] = {}
     strange: dict[tuple[str, str], dict[str, int]] = {}
     subjects: dict[tuple[str, str], set[str]] = {}
@@ -1191,7 +1201,7 @@ def compile_documents(
             if r.verdict == "FORWARDED":
                 answers.setdefault((r.dst, r.src, r.proto, r.sport), r)
             continue
-        there.add((r.src, r.dst, r.proto, r.port))
+        there.add((_who(r.src), _who(r.dst), r.proto, r.port))
         if r.verdict == "DROPPED":
             state = "denied" if r.drop in POLICY_DROPS else f"dropped:{r.drop or 'no reason given'}"
         elif r.verdict == "FORWARDED":
@@ -1215,14 +1225,15 @@ def compile_documents(
             limits.check_time("placing the observed flows", evidence=True)
         refs = review.of_pod(server.ns, server.pod)
         if any(
-            (client, server, proto, p) in there for p in {port, *(x for ref in refs for x in review.asked(ref, port))}
+            (_who(client), _who(server), proto, p) in there
+            for p in {port, *(x for ref in refs for x in review.asked(ref, port))}
         ):
             continue
         for direction, own, other in (("egress", client, server), ("ingress", server, client)):
             peer = review.peer(other, direction)
             for ref in review.of_pod(own.ns, own.pod) & reviewed_refs if peer.kind != "own-node" else ():
                 tally = seen.setdefault((ref, direction), {}).setdefault(
-                    (peer, proto, port, "verdict:only its answer was seen"), Seen(peer, proto, port)
+                    (peer, proto, port, f"verdict:{_ANSWER}"), Seen(peer, proto, port)
                 )
                 tally.count += 1
                 tally.last = max(tally.last, r.at)
@@ -1255,6 +1266,7 @@ def compile_documents(
             denied: list[str] = []
             unexplained: list[dict[str, str]] = []
             otherwise: dict[str, int] = {}
+            meant: list[str] = []  # dropped for a reason that is no policy's, and never seen to pass
             keep: list[Seen] = []
             for (peer, _proto, _port, state), s in sorted(
                 seen.get((ref, direction), {}).items(), key=lambda kv: (kv[1].shown, kv[0][3])
@@ -1299,10 +1311,12 @@ def compile_documents(
                 elif state.startswith("dropped:"):
                     reason = state.partition(":")[2]
                     otherwise[reason] = otherwise.get(reason, 0) + s.count
+                    if (peer, _proto, _port, "forwarded") not in seen[ref, direction]:
+                        meant.append(shown)
                 else:
-                    unexplained.append(
-                        {"connection": shown, "why": f"a verdict this does not read ({state.partition(':')[2]})"}
-                    )
+                    what = state.partition(":")[2]
+                    why = "" if what == _ANSWER else "a verdict this does not read "
+                    unexplained.append({"connection": shown, "why": f"{why}({what})" if why else what})
             for what, count in sorted(strange.get((ref, direction), {}).items()):
                 unexplained.append({"connection": what, "why": f"{count} record(s) cannot be placed in a direction"})
             used_rows, never_rows, dns_unseen = [], [], []
@@ -1358,6 +1372,11 @@ def compile_documents(
             block["droppedOtherwise"] = dict(sorted(otherwise.items()))
             block["fromOwnNode"] = own_node.get((ref, direction), 0)
             directions[direction] = block
+            if meant:
+                blocked.append(
+                    f"{len(meant)} {direction} connection(s) were dropped for a reason that is no policy's and never "
+                    f"passed ({meant[0]}): a policy that keeps what passed would close them"
+                )
             if unexplained:
                 blocked.append(
                     f"{len(unexplained)} {direction} connection(s) observed and not explained: a policy that keeps "

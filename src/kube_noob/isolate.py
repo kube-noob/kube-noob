@@ -52,14 +52,14 @@ _SIDE = {"ingress": "from", "egress": "to"}
 _TYPE = {"ingress": "Ingress", "egress": "Egress"}
 #: Namespaces that hold the cluster itself. They are asked about only where they are named with -n.
 _SYSTEM = re.compile(r"^(?:kube-(?:system|public|node-lease)|openshift(?:-.*)?)\Z")
-_ROUTES = {"Ingress", "Route", "HTTPRoute", "GRPCRoute", "TCPRoute", "TLSRoute", "UDPRoute"}
+_ROUTES = {"Ingress", "Route", "HTTPRoute", "GRPCRoute", "TCPRoute", "TLSRoute", "UDPRoute", "IngressRoute",
+           "IngressRouteTCP", "IngressRouteUDP", "TraefikService", "HTTPProxy", "VirtualService"}  # fmt: skip
 _WEBHOOKS = {"ValidatingWebhookConfiguration", "MutatingWebhookConfiguration"}
 _TEMPLATED = {"Job", "CronJob"}  # the API server makes their selector, so their template's labels are used
-#: Labels that differ between the Pods of one owner, or from one release to the next
-_PASSING = re.compile(
-    r"(?i)hash|revision|generation|version|chart|(?:^|[/_.-])(?:tag|commit|sha|build|release-id|role)\Z|"
-    r"instance[-_]?(?:name|index)|pod[-_]?(?:name|index)|ordinal"
-)
+#: Labels that differ from one release to the next
+_PASSING = re.compile(r"(?i)hash|revision|generation|version|chart|(?:^|[/_.-])(?:tag|commit|sha|build|release-id)\Z")
+#: And those that differ between the Pods of one owner, or change while they run
+_TURNS = re.compile(r"(?i)(?:^|[/_-])role\Z|instance[-_]?(?:name|index)|pod[-_]?(?:name|index)|ordinal")
 #: How long a watched node may show nothing: probes and lookups are there every few seconds
 GAP = timedelta(minutes=10)
 MARK = "kube-noob.io/default-deny"
@@ -74,7 +74,10 @@ _HOST = re.compile(r"(?i)(?<![\w./@-])([a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,}|\d
 
 _LIMITS = [
     "A window shows what ran in it. What runs less often, such as a yearly report or a restore, is kept only where a "
-    "manifest names it. A Service that is named in a ConfigMap, a Secret or a program is not found.",
+    "manifest names it, and what a release of the last hours needs is known from those hours alone. A Service that is "
+    "named in a ConfigMap, a Secret or a program is not found, nor a route of a kind that is not read. Read are "
+    "Ingress, OpenShift's Route, the Gateway API, Traefik, Contour and Istio's VirtualService.",
+    "Only Hubble's flows are read. What its records mean was checked on Cilium 1.19.",
     "That the flows are complete and unfiltered is your word (--flows-unfiltered), and that the files hold every "
     "object too (--complete). What the records themselves contradict is found.",
     "The probes of a Pod come from its own node, which Cilium, Calico and OVN-Kubernetes always let in. A Pod on the "
@@ -82,6 +85,10 @@ _LIMITS = [
     "probe, and is let in only from there.",
     "Connections that are open when a policy comes may last until they end, so watch longer than a moment.",
     "What starts later in such a namespace is closed until somebody writes it a policy. That is the purpose of it.",
+    "An address outside is kept as its port to every address outside, so --egress does not stop data from leaving "
+    "by that port.",
+    "A later run keeps every rule of the earlier ones that the export holds: export right before it, and delete a "
+    "policy to have it made from nothing.",
 ]
 
 
@@ -184,6 +191,8 @@ class _World:
                 w.selector = _common(w)
                 if w.kind not in ("Pod", *_TEMPLATED) and w.selector is not None:
                     self.guessed.append(w)
+            if w.selector is not None and not all(_selected(w, x) for x in w.labels):
+                self.waits[w.ns].append(f"{w.ref}: its selector does not match the labels of all its Pods")
             if not w.on_host and any(x.get("hostNetwork") is True for x in w.specs):
                 self.waits[w.ns].append(f"{w.ref}: some of its Pods are on the host's network and some are not")
         spaces = {w.ns for w in self.all}
@@ -215,6 +224,8 @@ class _World:
         if grouped or (kind != "Pod" and kind not in _TEMPLATED):
             from_ = self.owners.get((ns, kind, name)) if grouped else o
             held = running._sub(from_, "spec", "selector")
+            if grouped and not (isinstance(held, dict) and netpol.selector_matches(held, w.labels[-1])):
+                held = None  # its selector is about something else
             if isinstance(held, dict) and held and not {"matchLabels", "matchExpressions"} & set(held):
                 held = {"matchLabels": held}  # a ReplicationController's or a DeploymentConfig's
             w.selector = observed._copy_selector(held) or None
@@ -252,8 +263,13 @@ def _common(w: _Workload) -> Obj | None:
     """What selects the Pods of an owner that says no selector: the labels that all of them have, but for those that
     differ from Pod to Pod or from one release to the next."""
     shared = set.intersection(*(set(x.items()) for x in w.labels)) if w.labels else set()
-    alone = w.kind == "Pod"
-    labels = {k: v for k, v in shared if k not in network.CONTROLLER_LABELS and (alone or not _PASSING.search(k))}
+
+    def lasts(key: str) -> bool:
+        if w.kind == "Pod" or key in network.CONTROLLER_LABELS:
+            return key not in network.CONTROLLER_LABELS
+        return not _PASSING.search(key) and (w.kind in _TEMPLATED or not _TURNS.search(key))
+
+    labels = {k: v for k, v in shared if lasts(k)}
     return observed._copy_selector({"matchLabels": labels}) or None
 
 
@@ -267,7 +283,8 @@ def _selected(w: _Workload, labels: dict[str, str]) -> bool:
 @dataclass
 class _Flows:
     in_window: set[str] = field(default_factory=set)  # the workloads that a record of the window names
-    first: dict[str, datetime] = field(default_factory=dict)  # when a record named each first
+    #: a workload -> each Pod of it that a record names -> when it was named first and last
+    spans: dict[str, dict[str, tuple[datetime, datetime]]] = field(default_factory=lambda: defaultdict(dict))
     gone: set[str] = field(default_factory=set)  # those with Pods that the files do not hold
     orphans: dict[str, set[str]] = field(default_factory=lambda: defaultdict(set))  # a namespace -> Pods of nothing
     nameless: dict[str, int] = field(default_factory=lambda: defaultdict(int))
@@ -332,11 +349,15 @@ def _unwatched(w: _Workload, flows: _Flows, window: tuple[datetime, datetime]) -
         return ["no Pod of it ran in the window"]
     born = [observed.when(running._sub(p, "metadata", "creationTimestamp")) for p in w.pods]
     if w.kind not in _TEMPLATED:
-        known = [t for t in (*born, flows.first.get(w.ref)) if t is not None]
-        if not known or min(known) > window[0] + GAP:
+        ran = sorted([*((t, window[1]) for t in born if t is not None), *flows.spans.get(w.ref, {}).values()])
+        if not ran or ran[0][0] > window[0] + GAP:
             return ["nothing shows a Pod of it at the start of the window"]
-        if not seen and not any(t is not None and t <= window[0] + GAP for t in born):
-            return ["no record of the window is about it, and its Pods are younger than that"]
+        upto, shown = window[0], timedelta()
+        for a, b in ran:
+            shown += max(timedelta(), min(b, window[1]) - max(a, upto))
+            upto = max(upto, b)
+        if shown * 2 < window[1] - window[0]:
+            return ["nothing shows a Pod of it for more than half of the window"]
     bad = [*(f"node {n}: {why}" for n, why in sorted(flows.nodes.items()) if why), *flows.joined]
     if not bad:
         return []
@@ -373,7 +394,8 @@ def _read(world: _World, logs: list[observed.FlowLog], window: tuple[datetime, d
                 out.nameless[e.ns] += 1
             for w in names[e]:
                 if (at := r.when) is not None:
-                    out.first[w.ref] = min(out.first.get(w.ref, at), at)
+                    a, b = out.spans[w.ref].get(e.pod, (at, at))
+                    out.spans[w.ref][e.pod] = min(a, at), max(b, at)
                     if window[0] <= at <= window[1]:
                         out.in_window.add(w.ref)
         # What a policy dropped does not work today, and a trace point is no connection. What the dataplane dropped for
@@ -546,7 +568,11 @@ def _backends(at: Any, ns: str) -> Iterator[tuple[str, str]]:
         for key, held in at.items():
             if key == "service" and isinstance(held, dict) and held.get("name"):  # Ingress
                 yield ns, str(held["name"])
-            elif key in ("to", "alternateBackends", "backendRefs", "backendRef"):  # Route, Gateway API
+            elif key == "destination" and isinstance(held, dict) and isinstance(held.get("host"), str):  # Istio
+                name, _, rest = held["host"].partition(".")
+                yield rest.partition(".")[0] or ns, name
+            elif key in ("to", "alternateBackends", "backendRefs", "backendRef", "services", "tcpproxy"):  # and others
+                yield from _backends(held, ns) if key == "tcpproxy" else ()
                 for x in held if isinstance(held, list) else [held]:
                     if isinstance(x, dict) and x.get("name") and x.get("kind") in (None, "Service"):
                         yield str(x.get("namespace") or ns), str(x["name"])
@@ -933,13 +959,19 @@ def _answer(
     for w in world.asked:
         for way, side in w.sides.items():
             old = ours.get((w.ns, tripwires._policy_name(way, w.kind, w.name)))
-            if old is not None and running._sub(old, "metadata", "annotations", MARK) == "keep":
+            if old is not None and (old["spec"].get(way) or []) != [{}]:  # also one that somebody narrowed by hand
                 side.before, side.closed = list(old["spec"].get(way) or []), True
+            elif old is None and (w.ns, f"{NAME}-{way}") in ours:
+                side.closed = True  # it came later, and the default-deny holds it
         why = _unwatched(w, flows, when)
         for way, side in w.sides.items():
             _seen(world, w, way)
             # What an earlier run closed stays closed, with what it had: to open it now would undo that.
-            side.why = [] if side.closed else [*why, *side.why]
+            why_ = list(dict.fromkeys([*why, *side.why]))
+            side.why = [] if side.closed else why_
+            if side.closed and why_ and not w.on_host:
+                left.open("it stays closed, as it is today, but for what was seen or declared, and what it needs is "
+                          f"not known: {'; '.join(why_)}", f"{way} of {w.ref}", f"closed={way}:{w.ref}")  # fmt: skip
     for client, server, proto, port in flows.dropped if ours else ():
         ends = [f"{e.ns}/{e.pod}" if e.pod else e.ip or "?" for e in (client, server)]
         what = f"{ends[0]} to {ends[1]} {proto} {port or 'no port'}"
@@ -973,8 +1005,8 @@ def _answer(
     said = [*notes]
     steps, texts, cut = _steps(world, logs, left, notes, ours)
     if cut:  # the evaluator says that a file is wrong: that namespace waits, and the others are written without it
-        for ns, why_ in cut.items():
-            world.waits[ns].append(f"{why_}. This is a mistake in kube-noob: please report it")
+        for ns, says in cut.items():
+            world.waits[ns].append(f"{says}. This is a mistake in kube-noob: please report it")
         left.unsettled, notes = found, said
         steps, texts, cut = _steps(world, logs, left, notes, ours)
         if cut:

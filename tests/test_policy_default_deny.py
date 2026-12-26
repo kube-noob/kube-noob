@@ -400,8 +400,10 @@ def test_what_the_window_does_not_show_of_a_pod() -> None:
     for made in (MID, AFTER, "2026-12-01T09:00:00Z"):  # its only Pod is younger than the window
         world[8]["metadata"]["creationTimestamp"] = made
         assert world[8]["metadata"]["name"] == "db-0" and "Deployment/shop/db" not in closed(world, watched(*SEEN[:1]))
-    early = flow(end("orders"), {"namespace": "shop", "pod_name": "db-9", "labels": []}, 5432, at=TIMES[1])
-    assert "Deployment/shop/db" in closed(world, watched(*SEEN, early))  # an older one was seen
+    old = {"namespace": "shop", "pod_name": "db-9", "labels": []}
+    early, later = (flow(end("orders"), old, 5432, at=at) for at in (TIMES[1], TIMES[-2]))
+    assert "Deployment/shop/db" in closed(world, watched(*SEEN, early, later))  # an older one was there
+    assert "Deployment/shop/db" not in closed(world, watched(*SEEN[:1], early))  # for a moment only
     late = [*shop(), node("n2", "2026-12-01T00:20:00Z")]
     assert closed(late, [*watched(), *watched(where="n2", times=TIMES[6:])])
     r, _ = ask(late, [*watched(early), *watched(where="n2", times=TIMES[11:])])
@@ -712,3 +714,65 @@ def test_many_answers_do_not_take_long(monkeypatch: pytest.MonkeyPatch) -> None:
     ]
     ask([*shop(), service("orders")], watched(many))
     assert calls < 20
+
+
+# -- a third review ----------------------------------------------------------------------------------------------------
+
+
+def test_a_policy_that_somebody_narrowed_by_hand_is_kept() -> None:
+    _, files = ask(shop(), watched()[:9])
+    held = policies(files)
+    db = next(p for p in held if p["metadata"]["name"] == "kube-noob-ingress-deployment-db")
+    assert db["spec"]["ingress"] == [{}] and db["metadata"]["annotations"][isolate.MARK] == "open"
+    db["spec"]["ingress"] = [{"from": [{"podSelector": {"matchLabels": {"app": "idle"}}}]}]
+    for lines in (watched(SEEN[0]), watched()[:9]):
+        _, again = ask([*shop(), *held], lines)
+        assert passes(shop(), again, "shop/idle", "shop/db", 5432) == "allowed"
+        assert passes(shop(), again, "web/front", "shop/db", 5432) == "denied"
+
+
+def test_what_came_after_the_default_deny_is_not_opened() -> None:
+    _, files = ask(shop(), watched(*SEEN))
+    new = app("new")
+    for o in new:
+        o["metadata"]["creationTimestamp"] = AFTER
+    r, again = ask([*shop(), *new, *policies(files)], watched(*SEEN))
+    assert passes([*shop(), *new], again, "web/front", "shop/new", 8080) == "denied"
+    said = next(x for x in r["notDetermined"] if x["acceptAs"] == "closed=ingress:Deployment/shop/new")
+    assert "it stays closed" in said["what"]
+    r, _ = ask([*shop(), *policies(files)], watched(*SEEN), unfiltered=False)
+    assert r["verdict"] == "not-determined" and "closed=ingress:Deployment/shop/db" in str(r["notDetermined"])
+
+
+def test_a_selector_that_is_about_something_else() -> None:
+    owner = ("a.b/v1", "Farm", "f")
+    farm = {"apiVersion": owner[0], "kind": owner[1], "metadata": {"name": "f", "namespace": "shop"},
+            "spec": {"selector": {"matchLabels": {"disk": "ssd"}}}}  # fmt: skip
+    world = [*shop(), farm, owned("f-1", owner, {"app": "farm"}), service("farm", type="LoadBalancer")]
+    r, files = ask(world, watched(*SEEN))
+    assert "labels=Farm/shop/f" in str(r["notDetermined"])
+    assert passes(world, files, "web/front", "shop/pod/f-1", 8080) == "allowed"
+
+
+def test_a_cron_job_is_told_from_its_neighbour_by_its_role() -> None:
+    inside = {"containers": [{"name": "c", "image": "i:1"}], "restartPolicy": "Never"}
+    labels = {"app": "db", "role": "cron", "helm.sh/chart": "db-1.2"}
+    job = {"apiVersion": "batch/v1", "kind": "CronJob", "metadata": {"name": "nightly", "namespace": "shop"}, "spec": {
+        "schedule": "0 0 * * *", "jobTemplate": {"spec": {"template": {
+            "metadata": {"labels": labels}, "spec": inside}}}}}  # fmt: skip
+    _, files = ask([*shop(), job], watched(*SEEN))
+    policy = next(p for p in policies(files) if p["metadata"]["name"] == "kube-noob-ingress-cronjob-nightly")
+    assert policy["spec"]["podSelector"] == {"matchLabels": {"app": "db", "role": "cron"}}
+    assert passes(shop(), files, "web/front", "shop/db", 5432) == "denied"
+
+
+@pytest.mark.parametrize(("kind", "spec"), [
+    ("IngressRoute", {"routes": [{"match": "Host(`a`)", "services": [{"name": "orders", "port": 80}]}]}),
+    ("HTTPProxy", {"routes": [{"services": [{"name": "orders", "port": 80}]}]}),
+    ("VirtualService", {"http": [{"route": [{"destination": {"host": "orders.shop.svc.cluster.local"}}]}]}),
+])  # fmt: skip
+def test_the_routes_of_other_projects(kind: str, spec: Obj) -> None:
+    route = {"apiVersion": "x/v1", "kind": kind, "metadata": {"name": "r", "namespace": "shop"}, "spec": spec}
+    _, files = ask([*shop(), service("orders"), route], watched())
+    assert passes(shop(), files, "web/front", "shop/orders", 8080) == "allowed"
+    assert passes(shop(), files, "web/front", "shop/db", 5432) == "denied"

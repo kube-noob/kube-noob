@@ -823,16 +823,22 @@ def test_what_was_not_plainly_forwarded_is_not_lost_at_the_server(line: str) -> 
     inward = row["directions"]["ingress"]
     if "CT_MAP" in line:
         assert inward["droppedOtherwise"] == {"CT_MAP_INSERTION_FAILED": 1}
+        assert "a reason that is no policy's" in str(row["proposal"]["reasons"])
     else:
-        assert row["proposal"]["state"] == "not-proposed" and "9187" in str(inward["observedUnexplained"])
+        assert "9187" in str(inward["observedUnexplained"])
+    assert row["proposal"]["state"] == "not-proposed"
 
 
 def test_an_answer_that_names_the_port_of_the_service() -> None:
     svc = {"apiVersion": "v1", "kind": "Service", "metadata": {"name": "api", "namespace": "shop"},
            "spec": {"selector": {"app": "api"}, "ports": [{"port": 80, "targetPort": 8080}]}}  # fmt: skip
+    back = json.loads(answer(API, WEB, 80))
+    back["flow"]["IP"]["source"] = "10.96.0.7"  # whatever address it gives, it is the pod
     for docs, blocked in ((cluster(), True), ([*cluster(), svc], False)):
-        row = of(compiled(docs, [*bracket(), answer(API, WEB, 80)]), "api")
+        row = of(compiled(docs, [*bracket(), json.dumps(back)]), "api")
         assert bool(row["directions"]["ingress"]["observedUnexplained"]) is blocked
+    for ports in (5, [5], [{"port": 80, "targetPort": [1]}]):
+        assert compiled([*cluster(), {**svc, "spec": {**svc["spec"], "ports": ports}}], [*bracket(), json.dumps(back)])
 
 
 def test_a_drop_stays_with_the_end_whose_policy_made_it() -> None:
