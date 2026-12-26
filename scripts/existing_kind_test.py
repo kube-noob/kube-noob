@@ -93,9 +93,9 @@ def policies(engine: str, spare: bool, out: Path) -> None:
             "rules": [{"apiGroups": ["*"], "resources": ["*"], "verbs": ["*"]}]}  # fmt: skip
     strange = binding("zoe")
     strange["metadata"]["name"] = f"{SPACE}-new"
-    secret, open_ = settings(LEAK), service("192.0.2.9")
-    secret["metadata"]["name"] = open_["metadata"]["name"] = "new"
-    for obj in (new, only_volume, role, strange, secret, open_):
+    written, open_ = settings(LINE), service("192.0.2.9")
+    written["metadata"]["name"] = open_["metadata"]["name"] = "new"
+    for obj in (new, only_volume, role, strange, written, open_):
         if not wait(f"{obj['kind']} refused", lambda o=obj: refused(o)):
             raise RuntimeError(f"a new {obj['kind']} that breaks a rule is let through")
 
@@ -127,14 +127,14 @@ def tries() -> dict[str, bool]:
     out["a label on the binding"] = not refused(binding("ann", label="x"))
     out["a user more in the binding"] = not refused(binding("ann", "bob"))
     out["a user less in the binding"] = not refused(binding(label="x"))
-    out["a harmless key in the settings"] = not refused(settings(LEAK, mode="b"))
-    out["a credential in a key that was fine"] = not refused(settings(LEAK, mode="db.password=hunter2"))
+    out["a harmless key in the settings"] = not refused(settings(LINE, mode="b"))
+    out["a credential in a key that was fine"] = not refused(settings(LINE, mode="db.password=hunter2"))
     out["another port of the Service"] = not refused(service("192.0.2.9", port=81))
     out["an external IP more"] = not refused(service("192.0.2.9", "192.0.2.10"))
     return out
 
 
-LEAK = "db.password=hunter1"
+LINE = "db.password=hunter1"
 
 
 def settings(old: str, mode: str = "a") -> Obj:
@@ -162,7 +162,7 @@ def main() -> int:
     engine = parser.parse_args().engine
     must("create", "namespace", SPACE)
     must("apply", "-f", "-", stdin=deployment("old"))
-    for obj in (binding("ann"), settings(LEAK), service("192.0.2.9")):
+    for obj in (binding("ann"), settings(LINE), service("192.0.2.9")):
         must("apply", "-f", "-", stdin=obj)
     must("-n", SPACE, "rollout", "status", "deploy/old", "--timeout=180s")
     problems = []
