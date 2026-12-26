@@ -17,6 +17,7 @@ from kube_noob.yamlio import load_documents
 
 Obj = dict[str, Any]
 KEY = "authentication.kubernetes.io/"
+RBAC = "rbac.authorization.k8s.io"
 NODES = {"n1": "172.18.0.2", "n2": "172.18.0.4"}
 
 
@@ -38,7 +39,7 @@ def cluster() -> list[Obj]:
         for n, ip in NODES.items()]  # fmt: skip
     accounts = [{"apiVersion": "v1", "kind": "ServiceAccount", "metadata": {"name": n, "namespace": "shop"}}
                 for n in ("web", "reader", "maker")]  # fmt: skip
-    rbac = "rbac.authorization.k8s.io"
+    rbac = RBAC
     role = {"apiVersion": f"{rbac}/v1", "kind": "Role", "metadata": {"name": "r", "namespace": "shop"},
             "rules": [{"apiGroups": [""], "resources": ["pods"], "verbs": ["list"]}]}  # fmt: skip
     gives = {"apiVersion": f"{rbac}/v1", "kind": "RoleBinding", "metadata": {"name": "r", "namespace": "shop"},
@@ -157,6 +158,9 @@ def test_what_was_asked_is_told_with_the_worst_first() -> None:
                 responseStatus={"code": 403})]  # fmt: skip
     detail = ask([*HOME, *lots, *bad])["findings"][0]["detail"]
     assert ": get secrets, create pods, list aa0" in detail and "and 7 more" in detail and "(refused)" not in detail
+    odd = [used("1", "203.0.113.9", at=i, objectRef={"resource": f"x{i}"}) for i in range(210)]
+    detail = ask([*HOME, *odd, bad[0]])["findings"][0]["detail"]
+    assert ": get secrets, " in detail and "and 10 requests of more kinds than are kept" in detail
     assert "delete nodes (refused)" in ask([*HOME, *bad])["findings"][0]["detail"]
 
 
@@ -186,10 +190,13 @@ def test_a_time_that_cannot_be_read() -> None:
 
 def test_a_pod_that_is_not_in_the_files() -> None:
     said = open_(ask([*HOME, used("7", "203.0.113.9", "gone", "n1")]))
-    assert "the token of shop/gone (account shop/web) was used from 203.0.113.9: the Pod is not in the files" in said
+    assert "the token of shop/gone was used from 203.0.113.9 (list pods): the Pod is not in the files" in said
     assert ask([*HOME, used("7", NODES["n1"], "gone", "n1")])["verdict"] == "ok"  # its token names its node
     r = ask([*HOME, used("7", "10.244.1.3", "gone", "n1", at=5)])
     assert ids(r) == ["used-elsewhere"] and "Pod shop/other" in r["findings"][0]["title"]
+    r = ask([*HOME, used("o", "10.244.1.3", "other", "n1"), used("7", NODES["n2"], "gone", "n1")])
+    assert ids(r) == ["used-elsewhere"] and f"{NODES['n2']} (node n2)" in r["findings"][0]["title"]
+    open_(ask([*HOME, used("7", NODES["n2"], "gone", "n1"), used("8", NODES["n2"], "gone-too", "n1")]))
     many = ask([*HOME, *(used(f"g{i}", f"10.244.7.{i}", f"gone{i}", "n1") for i in range(6))])
     assert len(many["notDetermined"]) == 1 and "and 3 more" in many["notDetermined"][0]["what"]
     key = many["notDetermined"][0]["acceptAs"]
@@ -221,6 +228,25 @@ def test_the_range_of_a_node_tells_where_a_pod_that_is_gone_was() -> None:
     open_(ask([*HOME, used("7", "10.244.1.77", "gone", "n1")], other))
 
 
+def test_a_neighbour_of_a_pod_that_is_gone() -> None:
+    lines = [*HOME, *(used("7", f"10.244.1.{i}", "gone", "n1", at=i) for i in (77, 78))]
+    said = open_(ask(lines, ranged(cluster())))
+    assert "10.244.1.77 (a Pod of node n1), 10.244.1.78 (a Pod of node n1): a Pod has one address" in said
+
+
+def test_a_range_accuses_no_pod_of_its_own_node() -> None:
+    world = ranged(cluster())
+    ready = {"type": "PodReadyToStartContainers", "status": "True", "lastTransitionTime": "2026-12-01T10:00:05Z"}
+    world[-2]["status"].update(podIP="10.244.2.9", podIPs=[{"ip": "10.244.2.9"}], conditions=[ready])
+    assert "in the range of its node, and no Pod" in open_(ask([*HOME[:2], used("1", "10.244.2.9", at=30)], world))
+    world[-2]["status"] = {"phase": "Failed", "reason": "Evicted"}
+    open_(ask(HOME[:2], [*world, pod("x", "n2", "10.244.2.5")]))
+    late = [*ranged([*cluster(), node("n3", "172.18.0.9", creationTimestamp="2026-12-03T00:00:00Z")]),
+            pod("new", "n3", "10.244.3.2", made="2026-12-03T00:00:00Z")]  # fmt: skip
+    said = open_(ask([*HOME, used("7", "10.244.3.4", "gone", "n1")], late))
+    assert "10.244.3.4: the Pod is not in the files" in said
+
+
 def test_an_address_that_somebody_got_later() -> None:
     late = pod("late", "n1", "10.244.1.9", made="2026-12-01T09:59:00Z")
     late["status"]["startTime"] = "2026-12-01T10:05:00Z"
@@ -244,6 +270,8 @@ def test_a_pod_that_got_another_address() -> None:
     assert ids(ask([*lines, used("1", "10.244.2.2", at=40)], world)) == ["used-elsewhere"]
     world[-2]["status"]["conditions"][0]["status"] = "False"  # and then it is not since when it has it
     assert ids(ask(lines, world)) == ["used-elsewhere"]
+    world[-2]["status"]["conditions"] = [{**ready, "status": "True", "lastTransitionTime": "2026-12-01T10:05:00Z"}]
+    assert "the Pod got this address later than that" in open_(ask([HOME[0], used("1", "10.244.2.9", at=30)], world))
     del world[-2]["status"]["conditions"]
     world[-2]["status"]["containerStatuses"] = [{"state": {"running": {"startedAt": "2026-12-01T10:00:05Z"}}}]
     open_(ask(lines, world))
@@ -264,6 +292,12 @@ def test_a_pod_that_has_ended() -> None:
     assert ask([*HOME, used("1", "10.244.2.2", at=110)], world)["verdict"] == "ok"  # clocks differ
     r = ask([*HOME, used("1", "10.244.2.2", at=200)], world)
     assert ids(r) == ["used-elsewhere"] and "after the Pod had ended" in r["findings"][0]["title"]
+    r = ask([*HOME, used("1", NODES["n2"], at=200)], world)
+    assert ids(r) == ["used-elsewhere"] and "(node n2, after the Pod had ended)" in r["findings"][0]["title"]
+    late = {"state": {"terminated": {"finishedAt": "2026-12-01T10:04:00Z"}}}
+    world[-2]["status"]["initContainerStatuses"] = [late]  # a sidecar, which goes last
+    assert ask([*HOME, used("1", "10.244.2.2", at=200)], world)["verdict"] == "ok"
+    del world[-2]["status"]["initContainerStatuses"]
     more = world[-2]["status"]["containerStatuses"]
     more.append({"state": {"running": {}}})  # one of them says nothing of its end
     assert ask([*HOME, used("1", "10.244.2.2", at=200)], world)["verdict"] == "ok"
@@ -273,6 +307,14 @@ def test_a_pod_that_has_ended() -> None:
     assert ask(HOME, after)["verdict"] == "ok"
     r = ask([*HOME, used("1", "10.244.2.2", at=300)], after)
     assert "Pod shop/thief" in r["findings"][0]["title"]
+    # Without the time of its end, the address goes to whoever has it.
+    world[-2]["status"] = {"phase": "Failed", "podIP": "10.244.2.2"}
+    after = [*world, pod("thief", "n1", "10.244.2.2", made="2026-12-01T09:00:00Z")]
+    assert "Pod shop/thief" in ask(HOME, after)["findings"][0]["title"]
+    assert ask(HOME, world)["verdict"] == "ok"
+    world[-2]["status"] = {"phase": "Succeeded", "podIP": "10.244.2.2", "containerStatuses": [
+        {"state": {"terminated": {"finishedAt": "9999-12-31T23:59:30Z"}}}]}  # fmt: skip
+    assert ask(HOME, world)["verdict"] == "ok"
 
 
 def test_every_address_of_a_pod_and_of_a_node_counts() -> None:
@@ -309,10 +351,12 @@ def test_a_machine_that_took_the_name_of_another() -> None:
 
 def test_an_address_that_says_nothing() -> None:
     assert "the log has no address for it" in open_(ask([*HOME, change(used("1", "x", at=5), sourceIPs=[])]))
+    said = open_(ask([*KUBELETS, *(change(of(i), sourceIPs=[]) for i in range(12))], big()))
+    assert "the log has no address for it" in said and "stands before" not in said
     assert "the API server's own machine" in open_(ask([*HOME, used("1", "127.0.0.1", at=5)]))
     assert "no address of the node" in open_(ask([*HOME, made("9", "system:node:n2", "127.0.0.1")]))
     world = cluster()
-    world[1]["metadata"]["labels"] = {"node-role.kubernetes.io/control-plane": ""}
+    world[1]["metadata"]["labels"] = {"node-role.kubernetes.io/master": ""}
     lines = [*HOME, used("1", "127.0.0.1", at=5), made("9", "system:node:n2", "::1")]
     assert ask(lines, world)["verdict"] == "ok"
 
@@ -354,6 +398,29 @@ def test_two_pods_that_only_somebody_else_used() -> None:
     assert ids(ask([*lines, used("o", "10.244.1.3", "other", "n1")], world)) == ["used-elsewhere"] * 2
 
 
+def test_whoever_took_the_tokens_of_quiet_pods() -> None:
+    seen = [*KUBELETS, *(of(i) for i in range(5))]
+    r = ask([*seen, *(of(i, "203.0.113.9", 60) for i in range(6, 12))], big())
+    assert ids(r) == ["used-elsewhere"] * 5 and "shop/p11" in str(r["notDetermined"])  # nothing else runs beside p11
+    assert "way=" not in str(r["notDetermined"])
+    r = ask([*seen[:-5], *(of(i) for i in range(1, 5)), *(of(i, "10.244.0.2", 60) for i in range(6, 12))], big())
+    assert ids(r) == ["used-elsewhere"] * 6 and "Pod shop/p0" in r["findings"][0]["title"]
+    assert not r["notDetermined"]
+
+
+def test_the_way_of_all_kubelets_changes() -> None:
+    kubelets = [event(f"system:node:w{i}", f"10.0.0.{10 + i}", 1) for i in range(6)]
+    for ip in ("192.0.2.10", "10.0.0.11"):  # the end point becomes public, and a shared address moves to another node
+        r = ask([*OWN, *KUBELETS[:1], *kubelets, *(event(f"system:node:w{i}", ip, 600) for i in range(6))], big())
+        assert f"come from {ip}, where none of them was seen" in open_(r)
+    # Kubelets that go on at home are no part of a crowd.
+    thief = [event(f"system:node:w{i}", "203.0.113.9", 600) for i in range(6)]
+    on = [event(f"system:node:w{i}", f"10.0.0.{10 + i}", 900) for i in range(6)]
+    assert ids(ask([*OWN, *KUBELETS[:1], *kubelets, *thief, *on], big())) == ["kubelet-elsewhere"] * 6
+    r = ask([*OWN, *KUBELETS[:1], *kubelets, *thief, on[0]], big())
+    assert ids(r) == ["kubelet-elsewhere"] and "node w0" in r["findings"][0]["title"]
+
+
 def test_a_crowd_is_no_alibi() -> None:
     r = ask([*KUBELETS, *(of(i, "203.0.113.9") for i in (0, 1))], big())
     assert ids(r) == [] and "way=" not in str(r["notDetermined"])  # two are no crowd
@@ -368,7 +435,10 @@ def test_a_crowd_is_no_alibi() -> None:
 def test_kubelets_behind_something() -> None:
     for ip in ("192.0.2.10", "10.0.0.10"):  # a load balancer, and one that runs on a node
         lines = [*OWN, *(made(f"p{i}", f"system:node:w{i % 6}", ip) for i in range(12))]
-        assert "was not seen at its own address before" in open_(ask(lines, big()))
+        said = open_(ask(lines, big()))
+        assert f"most of all that were seen, come from {ip}, where none of them was seen at its own address" in said
+    lines = [*OWN, *KUBELETS[2:6], *(made(f"p{i}", f"system:node:w{i}", "192.0.2.10") for i in (0, 1))]
+    assert "the credential of node w0, w1 was used from 192.0.2.10: the node was not seen" in open_(ask(lines, big()))
 
 
 def test_what_was_passed_on() -> None:
@@ -382,6 +452,10 @@ def test_what_was_passed_on() -> None:
     assert ids(r) == ["used-elsewhere"] and "passed on from 10.244.2.2 as it says" in r["findings"][0]["detail"]
     line = change(used("1", "x", at=5), sourceIPs=["203.0.113.9", NODES["n2"]])
     assert "its node passed it on, and names another address" in open_(ask([*HOME, line]))
+    for line in (used("7", "x", "gone", "n1"), used("a", "x", "agent", "n1"), event("system:node:n1", "x", 9)):
+        r = ask([*HOME, change(line, sourceIPs=["203.0.113.9", NODES["n1"]])],
+                [*world, pod("agent", "n1", NODES["n1"], hostNetwork=True)])  # fmt: skip
+        assert "node passed it on, and names another address" in open_(r)
     line = change(made("9", "system:node:n2", "x"), sourceIPs=[NODES["n2"], NODES["n1"]])
     assert "says that it came from the node" in open_(ask([*HOME, line], world))
     line = change(made("9", "system:node:n2", "x"), sourceIPs=[NODES["n2"], "203.0.113.9"])
@@ -442,15 +516,29 @@ def controllers(at: str, used_at: str = "") -> list[str]:
 def test_the_controller_manager_makes_tokens_for_its_controllers() -> None:
     world = cluster()
     world[0]["metadata"]["labels"] = {"node-role.kubernetes.io/control-plane": ""}
+    world += [{"apiVersion": f"{RBAC}/v1", "kind": "ClusterRoleBinding", "metadata": {"name": f"system:controller:{c}"},
+               "roleRef": {"apiGroup": RBAC, "kind": "ClusterRole", "name": f"system:controller:{c}"},
+               "subjects": [{"kind": "ServiceAccount", "name": c, "namespace": "kube-system"}]}
+              for c in ("deployment-controller", "namespace-controller")]  # fmt: skip
     ours = controllers(NODES["n1"])
     assert ask([*HOME, *ours], world)["verdict"] == "ok"
     assert ask([*HOME, *ours[1::2]], world)["verdict"] == "ok"  # made before the log begins
     r = ask([*HOME, *controllers(NODES["n1"], "203.0.113.9")], world)
     assert ids(r) == ["strange-token"] * 2 and "used elsewhere" in r["findings"][0]["title"]
+    world.append({**world[-1], "metadata": {"name": "ours"}, "roleRef": {
+        "apiGroup": RBAC, "kind": "ClusterRole", "name": "cluster-admin"}, "subjects": [
+            {"kind": "ServiceAccount", "name": "break-glass", "namespace": "kube-system"}]})  # fmt: skip
+    kept = used("9", NODES["n1"], "", account="break-glass", ns="kube-system")  # an account that is no controller's
+    assert "of kube-system/break-glass, were used from" in open_(ask([*HOME, kept], world))
     r = ask([*HOME, *controllers(NODES["n2"])], world)  # its credential on a worker
     assert ids(r) == ["made-by-hand"] * 2
     r = ask([*HOME, *controllers("192.0.2.50")])  # a control plane that somebody else runs
-    assert "made tokens of 2 controllers from 192.0.2.50" in open_(r)
+    assert "made or used tokens of 2 controllers from 192.0.2.50" in open_(r)
+    said = open_(ask([*HOME, *controllers("192.0.2.50", "192.0.2.51")]))
+    assert "from 192.0.2.50" in said and "from 192.0.2.51" in said
+    assert ids(ask([*HOME, *controllers("192.0.2.50", "10.244.1.3")])) == ["strange-token"] * 2
+    openshift = made("9", "system:kube-controller-manager", NODES["n1"], "x", ns="openshift-infra")
+    assert ask([*HOME, openshift], world)["verdict"] == "ok"
     other = made("9", "system:kube-controller-manager", NODES["n1"], "web")
     assert ids(ask([*HOME, other], world)) == ["made-by-hand"]
     for ip in (NODES["n1"], "127.0.0.1"):  # another control-plane node, or the machine itself
@@ -495,6 +583,48 @@ def test_a_token_of_the_old_kind() -> None:
 # ------------------------------------------------------------------------------------------------- what is left out
 
 
+def test_what_is_accepted_is_all_shown() -> None:
+    many = [*HOME, *(used(f"g{i}", f"10.9.0.{i}", f"g{i}", "n1") for i in range(40))]
+    many.append(used("z", "203.0.113.9", "victim", "n1", verb="delete", objectRef={"resource": "secrets"}))
+    r = ask(many)
+    held = {x["addresses"][0]: x for x in r["notDetermined"]}
+    # An address that is nowhere in the cluster is said alone, with what it asked for.
+    assert "shop/victim was used from 203.0.113.9 (delete secrets)" in held["203.0.113.9"]["what"]
+    assert len(held["10.9.0.0"]["addresses"]) == len(held["10.9.0.0"]["names"]) == 40
+    assert "all of it, 40 addresses and 40 names, is in --format json" in tokens.text(r)
+    r = ask([*HOME, *(event(f"system:serviceaccount:shop:a{i}", f"10.8.0.{i}") for i in range(9))])
+    assert len(r["notDetermined"][0]["addresses"]) == 9
+    ways = [*KUBELETS, *(of(i, "192.0.2.1") for i in range(12))]
+    assert len(ask(ways, big())["notDetermined"][0]["names"]) == 12
+
+
+@pytest.mark.parametrize(("lines", "more"), [
+    ([used("7", "10.9.0.1", "gone", "n1")], used("7", "10.9.0.2", "gone", "n1")),
+    ([used("7", "203.0.113.9", "gone", "n1")], used("8", "203.0.113.9", "other-one", "n1")),
+    ([event("system:node:n7", "10.9.0.1")], event("system:node:n8", "10.9.0.1")),
+    ([change(made("9", "eve", "10.9.0.1"), annotations={})], change(made("9", "eve", "10.9.0.2"), annotations={})),
+])  # fmt: skip
+def test_what_is_accepted_covers_nothing_more(lines: list[str], more: str) -> None:
+    keys = [x["acceptAs"] for x in ask([*HOME, *lines])["notDetermined"]]
+    assert ask([*HOME, *lines], accepted=keys)["verdict"] == "ok"
+    open_(ask([*HOME, *lines, more], accepted=keys))
+
+
+def test_strange_tokens_are_accepted_by_their_addresses() -> None:
+    lines = [*HOME, made("9", "system:node:n2", NODES["n2"]), used("9", "203.0.113.9", "")]
+    keys = [ask(lines)["findings"][0]["acceptAs"]]
+    assert ask(lines, accepted=keys)["verdict"] == "ok"
+    assert ask([*lines, used("9", "203.0.113.8", "")], accepted=keys)["verdict"] == "at-risk"
+
+
+def test_two_exports_of_one_cluster() -> None:
+    old, new = cluster(), cluster()
+    new[-2]["metadata"]["uid"] = "new"
+    new[-2]["status"].update(podIP="10.244.2.50", podIPs=[{"ip": "10.244.2.50"}])
+    for both in ([*old, new[-2]], [new[-2], *old]):
+        assert ask(HOME, both)["verdict"] == "ok"
+
+
 def test_what_cannot_be_told() -> None:
     assert "every one" in open_(ask(HOME, every=False))
     bare = event("system:serviceaccount:shop:web", "10.244.2.2")
@@ -511,6 +641,7 @@ def test_what_cannot_be_told() -> None:
     assert "holds no token being made" in open_(ask(HOME[1:]))
     page = json.dumps({"events": [{"message": x} for x in HOME], "nextToken": "x"})
     assert "one page of a longer answer" in open_(ask([page]))
+    assert "holds no read by an account" in open_(ask([change(x, verb="create") for x in HOME]))
 
 
 def test_a_log_that_leaves_reads_out() -> None:
@@ -542,6 +673,8 @@ def test_a_token_is_never_printed(tmp_path: Path, capsys: pytest.CaptureFixture[
     whole = ".".join(("eyJ" + "a" * 20, "b" * 20, "c" * 20))
     r = ask([*HOME, used("1", "203.0.113.9", at=9, userAgent=f"x {whole}")])
     assert whole not in json.dumps(r) and "eyJ" not in json.dumps(r)
+    r = ask([*HOME, used("1", "203.0.113.9", at=9, userAgent=f"{'x ' * 45}{whole}")])  # it is cut after that
+    assert "eyJ" not in json.dumps(r)
     for wrong in (whole, "JTI=1", "x"):
         with pytest.raises(ConfigError):
             tokens.number(wrong)

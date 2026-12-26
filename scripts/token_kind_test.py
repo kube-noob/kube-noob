@@ -58,7 +58,7 @@ def world() -> list[Obj]:
         "name": "old", "namespace": "shop",
         "annotations": {"kubernetes.io/service-account.name": "reader"}}}  # fmt: skip
     return [*spaces, *accounts, may, gives, old, pod("web", "web", 1), pod("maker", "maker", 2), pod("quiet", "web", 2),
-            pod("thief", "thief", 1, "other"),
+            pod("thief", "thief", 2, "other"),
             pod("host", "thief", 2, "other", hostNetwork=True, dnsPolicy="ClusterFirstWithHostNet")]  # fmt: skip
 
 
@@ -70,10 +70,12 @@ def curl(token: str, url: str = URL) -> list[str]:
     return ["curl", "-sk", "-o", "/dev/null", "-w", "%{http_code}", "-H", f"Authorization: Bearer {token}", url]
 
 
-def ask(home: Path) -> Obj:
+def ask(home: Path, without: str = "") -> Obj:
+    """What the command says of the cluster as it is, and of its log without the lines that hold a word."""
     export = run(KUBECTL, "get", KINDS, "-A", "-o", "json")
     (home / "export.json").write_text(export, encoding="utf-8")
-    trail = tokens.read_log(run(DOCKER, "exec", f"{CLUSTER}-control-plane", "cat", LOG).split("\n"))
+    lines = run(DOCKER, "exec", f"{CLUSTER}-control-plane", "cat", LOG).split("\n")
+    trail = tokens.read_log(x for x in lines if not without or without not in x)
     r = tokens.report([("export.json", load_documents(export))], trail, every=True)
     print(tokens.text(r), flush=True)
     return r
@@ -120,6 +122,9 @@ def main() -> int:
         time.sleep(3)
         r = ask(home)
         expect("nothing is found while each token is where it belongs", r["verdict"] == "ok", r)
+        r = ask(home, without="issued-credential-id")  # as if each token had been made before the log begins
+        said = [x["what"] for x in r["notDetermined"]]
+        expect("a log that begins later", len(said) == 1 and "no token being made" in said[0] and not r["findings"], r)
         made = run(KUBECTL, "-n", "shop", "create", "token", "reader").strip()
         kept = run(KUBECTL, "-n", "shop", "get", "secret", "old", "-o", "go-template={{.data.token | base64decode}}")
         request = {"apiVersion": "authentication.k8s.io/v1", "kind": "TokenRequest", "spec": {}}
@@ -142,30 +147,30 @@ def main() -> int:
             expect(f"it can be done: {what}", got == code, got)
         time.sleep(3)
         r = ask(home)
-        found = {(f["id"], *f["objects"]): f for f in r["findings"]}
+        found = r["findings"]
         gate = run(DOCKER, "network", "inspect", "kind", "-f", "{{range .IPAM.Config}}{{.Gateway}} {{end}}").split()
         outer = next(x for x in gate if ":" not in x)
         where = json.loads(run(KUBECTL, "-n", "other", "get", "pod", "host", "-o", "json"))
-        web = found.pop(("used-elsewhere", "Pod shop/web"), None)
+        web = next((f for f in found if f["objects"] == ["Pod shop/web"]), None)
         expect("the stolen token is found, and from outside", web is not None and outer in web["title"], r["findings"])
         expect("and from the other node", web is not None and where["status"]["hostIP"] in web["title"], web)
-        expect("and from the other Pod", web is not None and "Pod other/thief" in web["title"], web)
-        hand = [f for k, f in found.items() if k[0] == "made-by-hand"]
+        # kindnet hides a Pod behind its node, so the Pod there and the one on the host's network come as one.
+        expect("twice, by two Pods", web is not None and f"2 from {where['status']['hostIP']}" in web["detail"], web)
+        hand = [f for f in found if f["id"] == "made-by-hand"]
         says = " ".join(f["title"] for f in hand)
         expect("who made a token by hand", "kubernetes-admin made" in says and "shop:maker made" in says, says)
-        old = [f for k, f in found.items() if k[0] == "old-token"]
+        old = [f for f in found if f["id"] == "old-token"]
         expect("the token of the old kind, by its Secret", len(old) == 1 and "Secret shop/old" in old[0]["title"], old)
         expect("each of them once", len(hand) == 2, says)
-        node = found.get(("kubelet-elsewhere", f"Node {there}"))
+        node = next((f for f in found if f["objects"] == [f"Node {there}"]), None)
         expect("the kubelet's credential from outside", node is not None and outer in node["title"], r["findings"])
-        rest = [f["title"] for f in found.values() if f is not node and f not in hand and f not in old]
+        rest = [f["title"] for f in found if f not in (web, node, *hand, *old)]
         expect("and nobody else is accused", not rest, rest)
         run(KUBECTL, "-n", "shop", "delete", "pod", "web", "--wait=true")
         r = ask(home)
         web = next((f for f in r["findings"] if f["objects"] == ["Pod shop/web"]), None)
-        expect(
-            "a Pod that is gone, and the Pod that took its token", web is not None and "other/thief" in web["title"], r
-        )
+        host = where["status"]["hostIP"]
+        expect("a Pod that is gone, and its token on another node", web is not None and host in web["title"], r)
         said = [x["what"] for x in r["notDetermined"] if "shop/web" in x["what"]]
         expect("and what is not known of it", len(said) == 1 and outer in said[0], r["notDetermined"])
     finally:
