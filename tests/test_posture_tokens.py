@@ -451,6 +451,10 @@ def test_the_way_of_all_kubelets_changes() -> None:
 def test_a_crowd_is_no_alibi() -> None:
     r = ask([*KUBELETS, *(of(i, "203.0.113.9") for i in (0, 1))], big())
     assert ids(r) == [] and "way=" not in str(r["notDetermined"])  # two are no crowd
+    r = ask([*(of(i) for i in (3, 4, 5, 9, 10)), *(of(i, "203.0.113.9") for i in range(3))], big())
+    assert "way=" not in str(r["notDetermined"])  # and three of eight are not most
+    r = ask([*OWN, *(event(f"system:node:w{i}", "10.244.0.2", 5) for i in range(6))], big())
+    assert ids(r) == ["kubelet-elsewhere"] * 6  # whoever is in a Pod is no way for the nodes
     r = ask([*KUBELETS, *(of(i, "203.0.113.9") for i in (0, 6, 12))], big(13))
     assert "way=" not in str(r["notDetermined"])  # and three of one node are none
     r = ask([*OWN, *(of(i, "203.0.113.9", 60) for i in range(9))], big())
@@ -570,7 +574,10 @@ def test_the_controller_manager_makes_tokens_for_its_controllers() -> None:
     assert ids(ask([*HOME, other], world)) == ["made-by-hand"]
     for ip in (NODES["n1"], "127.0.0.1"):  # another control-plane node, or the machine itself
         assert ask([*HOME, *controllers("::1", ip)], world)["verdict"] == "ok"
-    open_(ask([*HOME, used("5", NODES["n1"], "", account="reader")], world))  # no controller
+    world.append({**world[-2], "metadata": {"name": "x"}, "subjects": [
+        {"kind": "ServiceAccount", "name": "reader", "namespace": "shop"}]})  # fmt: skip
+    assert world[-1]["roleRef"]["name"].startswith("system:controller:")
+    open_(ask([*HOME, used("5", NODES["n1"], "", account="reader")], world))  # no controller, whatever it holds
 
 
 def test_the_credential_of_a_node_from_elsewhere() -> None:
@@ -668,6 +675,18 @@ def test_an_address_that_goes_from_one_pod_to_the_next() -> None:
     job["status"].update(phase="Succeeded", containerStatuses=[
         {"state": {"terminated": {"finishedAt": "2026-12-01T09:59:50Z"}}}])  # fmt: skip
     assert ask(HOME[:2], [job, *world])["verdict"] == "ok"
+    # The minute between two clocks accuses nobody: neither who had the address before nor who got it after.
+    late = pod("late", "n1", "10.244.1.9", made="2026-12-01T10:00:30Z")
+    job["status"].update(podIP="10.244.1.9", podIPs=[{"ip": "10.244.1.9"}])
+    assert "the Pod is not in the files" in open_(
+        ask([*HOME, used("7", "10.244.1.9", "gone", "n1")], [*world, job, late])
+    )
+
+
+def test_a_pod_whose_uid_the_files_lack() -> None:
+    world = cluster()
+    del world[-2]["metadata"]["uid"]
+    assert ask(HOME, world)["verdict"] == "ok"
 
 
 def test_strange_tokens_are_accepted_by_their_addresses() -> None:
