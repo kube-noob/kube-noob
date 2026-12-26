@@ -229,6 +229,7 @@ def loki(image: str) -> None:
                            json.dumps({"kubernetes": {"audit": x}}) if name == "under" else
                            json.dumps(x, separators=(",", ":"), ensure_ascii=False)]
                           for n, x in enumerate(lines[i : i + 200])]  # fmt: skip
+                time.sleep(0.3)  # Loki takes four megabytes a second
                 call(f"{base}/loki/api/v1/push",
                      json.dumps({"streams": [{"stream": {"log_type": name}, "values": values}]}))  # fmt: skip
         time.sleep(3)
@@ -314,6 +315,7 @@ def hostile(event: Obj) -> dict[str, str]:
         deep = {"a": deep}
     for name, held in {
         "a number for a text": {"roleRef": {"name": 7}}, "an object for a text": {"roleRef": {"name": {"a": 1}}},
+        "two labels with one beginning": {"metadata": {"labels": {"app": "x", "app.kubernetes.io/name": "x"}}},
         "a text for true": {"spec": {"containers": [{"securityContext": {"privileged": "no"}}]}},
         "a long text": {"roleRef": {"name": "x" * 40000}}, "a deep object": deep,
         "a very deep object": json.loads('{"a":' * 1100 + "1" + "}" * 1100), "a key of zero": {"a\0b": 1},

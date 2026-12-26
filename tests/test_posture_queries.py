@@ -242,6 +242,9 @@ def test_a_length_that_matters_is_the_callers_to_choose() -> None:
     ({"requestObject": {"type": "flattened", "ignore_above": 9}}, "a long value or a deep object"),
     ({"requestObject": {"type": "flat_object"}}, "as a larger ConfigMap has"),
     ({"requestObject": {"properties": {"a": {"properties": {"b": KEYWORD}}}}}, "in the place of one"),
+    ({"requestURI": {"type": "text", "fields": {"keyword": KEYWORD}}}, "more than 32766 bytes"),
+    ({"requestURI": {**KEYWORD, "ignore_above": 32766}}, "more than 32766 bytes"),
+    ({"requestObject": {"dynamic": False, "properties": {"spec": {"dynamic": True}}}}, "with the first event"),
     ({"requestObject": {"dynamic": True}}, "in the place of one"),
     ({"x": {"dynamic": "strict"}}, "a field that is not in its mapping"),
 ])  # fmt: skip
@@ -258,9 +261,27 @@ def test_the_mapping_that_is_offered_passes() -> None:
         report, _ = queries.report(own(), store, under="kubernetes.audit", held=out["kube-noob-audit-mapping.json"])
         assert report["notDetermined"] == [] and len(report["queries"]) == 23
         said = {f["id"]: f["objects"] for f in report["findings"]}
-        # It is said of an index what is said of the mapping: OpenSearch has nothing better.
-        assert said.pop("refused-events", None) == (["requestObject"] if store == "opensearch" else None)
-        assert set(said) == {"long-values"}
+        # OpenSearch has nothing better.
+        assert said == ({"refused-events": ["requestObject"]} if store == "opensearch" else {})
+
+
+def test_a_key_that_people_name_has_no_field_in_opensearch() -> None:
+    rule = {"requestObject.metadata.labels.app": "x"}
+    assert "people name the keys below labels" in cannot(rule, "opensearch")
+    assert one(rule, "elasticsearch") == {"term": {"requestObject.metadata.labels.app":
+                                                   {"value": "x", "case_insensitive": True}}}  # fmt: skip
+
+
+@pytest.mark.parametrize(("around", "why"), [
+    ({"dynamic": "strict"}, "(dynamic: strict)"), ({"type": "flattened"}, "is flattened"),
+    ({"type": "flattened", "ignore_above": 32766, "depth_limit": 1000}, "is flattened"),
+    ({"dynamic": True}, "with the first"),
+])  # fmt: skip
+def test_what_is_around_the_event_holds_for_it(around: Any, why: str) -> None:
+    held = index(kubernetes={"properties": {"audit": {**around, **({} if "type" in around else
+                                                                  {"properties": {"verb": KEYWORD}})}}})  # fmt: skip
+    report, _ = queries.report(files({"verb": "get"}), "elasticsearch", under="kubernetes.audit", held=held)
+    assert [why in f["title"] for f in report["findings"]] == [True]
 
 
 def test_a_value_and_an_object_in_one_place() -> None:
@@ -296,7 +317,7 @@ def test_an_alias_is_followed_and_a_ring_of_them_ends() -> None:
 
 
 def test_a_field_that_the_index_has_not_seen_is_not_known() -> None:
-    held = {"audit": {"mappings": {"properties": {"level": KEYWORD}}}}
+    held = {"audit": {"mappings": {"properties": {"level": KEYWORD, "requestObject": {"enabled": False}}}}}
     report, _ = queries.report(files({"verb": "get"}), "elasticsearch", held=held)
     assert report["findings"] == [] and "has not seen verb yet" in report["notDetermined"][0]["what"]
     assert queries.exit_code(report) == 5
@@ -488,6 +509,7 @@ def test_the_command_reads_a_mapping(tmp_path: Path, capsys: pytest.CaptureFixtu
     ("--for", "loki", "--mapping", "x"), ("--for", "opensearch", "--window", "5m"), ("--for", "loki", "--window", "x"),
     ("--for", "loki", "--window", "30s"), ("--for", "loki", "--selector", "{a=b}"),
     ("--for", "loki", "--selector", '{a!="b"}'), ("--for", "loki", "--selector", '{a=""}'),
+    ("--for", "loki", "--selector", '{a=~".*"}'),
     ("--for", "elasticsearch", "--selector", "{a=\"b\"}"), ("--for", "loki", "--selector", "audit"),
     ("--for", "loki", "--under", "a b"), ("--for", "loki", "--selector", '{a="b"} | json {x}'),
 ])  # fmt: skip

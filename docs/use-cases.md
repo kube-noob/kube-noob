@@ -2326,14 +2326,15 @@ MEDIUM a requestURI longer than 256 characters is not in the index (ignore_above
 - The mapping that it writes keeps the fields that the rules ask for and leaves the rest of an event in its source. For
   Elasticsearch the object of a request is one field in it: whoever sends a patch can put anything anywhere into it, and an
   index that has a type for each value refuses the whole event, so that no rule sees it. `--mapping` says so of yours.
-  OpenSearch has no type that takes everything, and `posture queries` says that too.
+  OpenSearch has no type that takes everything, so `--mapping` says it of every index there that has fields for objects.
 - Some events are refused whatever the mapping, such as a patch with one key twice or a very deep object. Let your shipper
   tell you what the index refuses: it is as good as an alert.
 - `--under kubernetes.audit` is for a shipper that puts the event inside a field, and `--selector '{job="audit"}'` for the
   labels that your stream has in Loki. The default is `{log_type="audit"}`, as OpenShift's logging names it.
 - What a store cannot be asked in the same meaning is not written, and named with the reason: a search word without a field,
-  a network, or a regular expression in Elasticsearch. It exits 5 then, 1 when a rule cannot fire, and 0 when all are
-  written and can.
+  a network, or a regular expression in Elasticsearch. It exits 5 then. It exits 1 when a
+  rule cannot fire, when a value may be too long for the index, and when somebody can send an event that the index refuses.
+  It exits 0 when all rules are written and nothing of that is so.
 - Splunk is not among them: a query that was never run there would only be a guess.
 
 ### Did an account do something it never did before?

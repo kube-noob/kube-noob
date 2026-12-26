@@ -10606,7 +10606,7 @@ def _posture_detections(a: argparse.Namespace, fmt: str) -> int:
 
 def _posture_queries(a: argparse.Namespace, fmt: str) -> int:
     """`kube-noob posture queries` (G684)."""
-    from kube_noob import detections, queries, sanitize
+    from kube_noob import detections, queries, re2, sanitize
     from kube_noob.yamlio import load_documents
 
     if a.mapping and a.to == "loki":
@@ -10617,7 +10617,8 @@ def _posture_queries(a: argparse.Namespace, fmt: str) -> int:
     one = r'\s*[A-Za-z_]\w*\s*(=~|!~|!=|=)\s*("([^"\\\n]|\\.)*"|`[^`\n]*`)\s*'
     if not re.fullmatch(rf"\{{{one}(,{one})*\}}", selector.strip(), re.ASCII):
         raise ConfigError("--selector takes the labels of the stream, such as '{log_type=\"audit\"}'")
-    if not re.search(r"[\w\s]=~?\s*[\"`][^\"`]", selector):
+    if all(m[1] in ("!=", "!~") or len(m[2]) == 2 or (m[1] == "=~" and re2.matches(f"^(?:{m[2][1:-1]})$", ""))
+           for m in re.finditer(one, selector)):  # fmt: skip
         raise ConfigError("--selector has to say of one label what it is, and not only what it is not")
     if not re.fullmatch(r"[1-9][0-9]{0,4}[smhd]", window):
         raise ConfigError("--window takes a time such as 5m")
