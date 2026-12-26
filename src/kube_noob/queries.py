@@ -59,7 +59,8 @@ _ORDER = ("lt", "lte", "gt", "gte")
 _WORD = re.compile(r"[A-Za-z0-9_.:-]{4,}")
 _PLAIN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 #: What stands around each value of a list in a label, and any text within one value
-_FROM, _TO, _IN = "\\x02", "\\x03", "[^\\x02\\x03]"
+_FROM, _TO = "\\x02", "\\x03"
+_IN = f"[^{_FROM}{_TO}]"
 
 
 class Cannot(Exception):
