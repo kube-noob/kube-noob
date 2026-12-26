@@ -1156,6 +1156,7 @@ NOT_DRIVEN: dict[str, str] = {
             "posture unguarded",
             "posture detections",
             "posture first-seen",
+            "posture left-behind",
             "posture diff",
             "posture report",
             "rhacs compare",

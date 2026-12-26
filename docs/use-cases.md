@@ -2347,6 +2347,41 @@ It exits 0 when it has no finding, 1 when it has one, and 5 when part of the log
 log only, and not again with the next one. With 0, still read what it names as new. CI records 21 attacks on real clusters (Kubernetes 1.33 and 1.37) and holds this to finding the attacker in each. The past is
 a minute of ordinary work there, so how much it says on a cluster of yours in a month is not measured.
 
+### What did the intruder leave behind?
+
+The stolen token is revoked, the pod is deleted, and he comes back: through an account that he made, a token that he made
+for it, or a CronJob that this one started. The audit log has every step. This follows him from login to login:
+
+```bash
+kubectl get serviceaccounts,secrets,configmaps,pods,deployments,daemonsets,statefulsets,cronjobs,jobs,roles,\
+clusterroles,rolebindings,clusterrolebindings,certificatesigningrequests,validatingwebhookconfigurations,\
+mutatingwebhookconfigurations -A -o yaml > today.yaml   # keep it safe: it holds Secrets
+kube-noob posture left-behind --who system:serviceaccount:build:ci@203.0.113.7 --since 2026-12-26T10:00:00Z \
+  --audit-log audit.log -f today.yaml --taken "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+```
+
+```text
+how he got from login to login:
+  system:serviceaccount:build:ci from 203.0.113.7, 9 requests
+  token JTI=…: system:serviceaccount:build:ci had a token made for account kube-system/helper at …, 6 requests
+HIGH cronjobs.batch kube-system/cleanup is still there: made by token JTI=…
+    take it away: kubectl delete cronjobs.batch cleanup -n kube-system
+he read these Secrets, so change what is in them:
+```
+
+- `--who` is an account, an account from one address, or one token by its number, as `posture tokens` prints it. Give the
+  address where the account also has honest work.
+- From there on he is also whoever uses a token that he had made, an account that he made, a certificate that he approved,
+  or a pod that he started. What they do is followed again.
+- A pod that he ran a command in goes on with its own work beside him. What comes from there is told as "maybe".
+- An object is gone when the log says who removed it, or when it is not in the export and others of its kind are.
+- Tokens that he had made and that still last are findings of their own. They end with their account.
+- It does not see what he did on a node, in a database or in a cloud, and says so where he reached a kubelet.
+- The log is read again for each step, so give a file. No value of a Secret is printed.
+
+It exits 0 when nothing of his is left, 1 when something is, and 5 when it could not be told. CI sends an intruder through a
+real cluster (Kubernetes 1.33 and 1.37), compares all objects before and after, and holds this to naming exactly his.
+
 ### Which attack paths does no guard of my cluster stop?
 
 `posture scan` lists the ways from outside to a node or to rights in the API. The cluster also has guards: Pod Security,

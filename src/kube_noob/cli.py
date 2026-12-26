@@ -4689,12 +4689,12 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         help="What an intruder made, what he can still get in with, and what is still there, from the audit log",
         description="The stolen token is revoked and he comes back, through an account that he made with it or a "
         "CronJob that this one started. This follows him through the audit log, from login to login: tokens that he "
-        "had made, accounts, certificates, pods that he started or entered. It lists what they made, says by an export of "
-        "today what is still there with the command that takes it away, which logins still last, which Secrets he read "
-        "and what he removed. What may be somebody else's doing is said to be so. Offline: it reads files only, and no "
-        "value of a Secret. Exit codes: 0 nothing of his is left, 1 something is, 2 a usage error, 4 refused, 5 not "
-        "determined. Example: kube-noob posture left-behind --who system:serviceaccount:build:ci@203.0.113.7 --since "
-        "2026-12-26T10:00:00Z --audit-log audit.log -f today.yaml",
+        "had made, accounts, certificates, pods that he started or entered. It lists what they made, says by an export "
+        "of today what is still there with the command that takes it away, which logins still last, which Secrets he "
+        "read and what he removed. What may be somebody else's doing is said to be so. Offline: it reads files only, "
+        "and no value of a Secret. Exit codes: 0 nothing of his is left, 1 something is, 2 a usage error, 4 refused, 5 "
+        "not determined. Example: kube-noob posture left-behind --who system:serviceaccount:build:ci@203.0.113.7 "
+        "--since 2026-12-26T10:00:00Z --audit-log audit.log -f today.yaml",
     )
     plb.add_argument(
         "--who",

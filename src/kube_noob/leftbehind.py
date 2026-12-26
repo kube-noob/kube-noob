@@ -87,6 +87,8 @@ class Thing:
     by: Login
     sure: bool
     verbs: set[str] = field(default_factory=set)
+    #: When it was made last
+    last: datetime | None = None
     level: str = "low"
     why: str = "it was not there before"
     gone: str = ""
@@ -106,6 +108,8 @@ class Trail:
     unnamed: list[tuple[Key, str, Thing]] = field(default_factory=list)
     #: What cannot be followed, by its key
     lost: dict[str, str] = field(default_factory=dict)
+    #: Whoever removed an object last, for every object of the log
+    ends: dict[Key, tuple[datetime | None, str, Login | None, bool]] = field(default_factory=dict)
     requests: int = 0
     log: accounts._Log | None = None
     first: datetime | None = None
@@ -197,7 +201,7 @@ class _Reader:
                 or (k == "pods" and pod and f"{ns}/{pod}".startswith(what))
             ):
                 found.append((login, got.sure))
-        return max(found, key=lambda x: x[1]) if found else None
+        return max(found, key=lambda x: (x[1], x[0].kind != "user")) if found else None
 
     def event(self, e: runtime.Event, item: Obj) -> None:
         if item.get("stage") == "RequestReceived":
@@ -206,11 +210,14 @@ class _Reader:
         if self.since is not None and when is not None and when < self.since:
             return
         his = self.his(e, item, when)
-        done = e.decision != "forbid" and (e.code is None or e.code < 400) and not firstseen._deed(e)[0][0] == "try"
+        done = e.decision != "forbid" and (e.code is None or e.code < 400) and firstseen._deed(e)[0][0] != "try"
         name = _name(e, item)
         key = (e.group, e.resource, "" if e.resource == "namespaces" else e.ns, name)
-        if done and e.verb == "delete" and not e.sub and key in self.t.things:
-            self.t.things[key].gone = "he removed it himself" if his else f"removed by {e.authenticated or e.user}"
+        if done and e.verb in ("delete", "deletecollection") and not e.sub:
+            end = self.t.ends.get(key)
+            if end is None or not end[0] or not when or when >= end[0]:
+                by, sure = his or (None, False)
+                self.t.ends[key] = (when, e.authenticated or e.user, by, sure)
         if his is None:
             return
         login, sure = his
@@ -238,18 +245,14 @@ class _Reader:
             self._gets(Login("pod", at), when, f"ran a command in pod {at}", login, False)
             return
         if of == ("", "nodes") and e.sub == "proxy":
-            t.lost.setdefault(f"node={name}", f"{login} reached the kubelet of node {name}, which runs commands in every "
-                              "pod there and writes nothing into this log")  # fmt: skip
+            what = f"{login} reached the kubelet of node {name}, which runs commands in every pod there"
+            t.lost.setdefault(f"node={name}", f"{what} and writes nothing into this log")
             return
         if of == ("", "serviceaccounts") and e.sub == "token":
             self._makes_token(e, item, when, login, sure, at)
             return
         if of == ("certificates.k8s.io", "certificatesigningrequests") and e.sub == "approval":
             self._approves(when, login, sure, name)
-            return
-        if e.verb in ("delete", "deletecollection") and not e.sub:
-            if key not in t.things:
-                t.removed.setdefault(key, (when, login, sure))
             return
         if (
             e.verb not in _CHANGES
@@ -271,8 +274,8 @@ class _Reader:
         if isinstance(issued, str) and issued:
             self._gets(Login("token", issued), when, f"had a token made for account {at}", login, sure, until)
         else:
-            self.t.lost.setdefault(f"token={at}", f"{login} had a token made for account {at}, and the log does not hold "
-                                   "its number: who used it is not known")  # fmt: skip
+            what = f"{login} had a token made for account {at}, and the log does not hold its number"
+            self.t.lost.setdefault(f"token={at}", f"{what}: who used it is not known")
 
     def _approves(self, when: datetime | None, login: Login, sure: bool, name: str) -> None:
         who = self.asked.get(name, "")
@@ -304,12 +307,12 @@ class _Reader:
         thing.made = thing.made or made
         thing.verbs.add(e.verb)
         thing.sure = thing.sure or sure
-        if made:
-            thing.gone = ""
+        if made and when and (thing.last is None or when > thing.last):
+            thing.last = when
         deed, place = firstseen._deed(e)
-        if weight := firstseen._weigh(deed, place[0]):
-            if _ORDER.index(weight[0]) <= _ORDER.index(thing.level):
-                thing.level, thing.why = weight
+        weight = firstseen._weigh(deed, place[0])
+        if weight and _ORDER.index(weight[0]) <= _ORDER.index(thing.level):
+            thing.level, thing.why = weight
         if of == ("", "serviceaccounts") and made:
             self._gets(Login("user", f"{_ACCOUNT}{e.ns}:{name}"), when, f"made account {at}", login, sure)
         elif of == ("", "secrets"):
@@ -348,6 +351,14 @@ def follow(who: Sequence[Login], lines: Callable[[], Iterable[str]], since: date
         known |= reader.new
     else:
         t.lost["steps"] = f"he went from login to login more than {MAX_STEPS} times, and was followed no further"
+    for key, (when, name, by, sure) in t.ends.items():
+        x = t.things.get(key)
+        if x is not None and when and when < (x.last or x.when or when):
+            continue  # and made after that
+        if x is not None:
+            x.gone = "he removed it himself" if by else f"removed by {name}"
+        if by and (x is None or not x.made):
+            t.removed[key] = (when, by, sure)
     t.log = log
     times = log.stretches()
     if times:
@@ -410,10 +421,10 @@ class Now:
 
 
 _LIMITS = [
-    "It follows what the audit log holds. What he did on a node, in a database or in a cloud is not in it, and neither is "
-    "a Secret that he used outside the cluster: change every one that he read.",
-    "It takes a login that he got for his from then on. One that somebody else uses as well is told as what may be his, "
-    "and so is everything that comes from it.",
+    "It follows what the audit log holds. What he did on a node, in a database or in a cloud is not in it, and neither "
+    "is what he did outside the cluster with a Secret: change every one that he read.",
+    "It takes a login that he got for his from then on. One that somebody else uses as well is told as what may be "
+    "his, and so is everything that comes from it.",
     "An object that he made and somebody else changed since is still told as his.",
 ]
 
@@ -471,7 +482,8 @@ def report(t: Trail, now: Now | None, taken: datetime | None, accepted: Iterable
                 "id": "still-there", "severity": x.level if x.sure else firstseen._down(x.level, 1) or "low",
                 "objects": [label], "title": f"{label} is still there: {'' if x.sure else 'maybe '}{did} by {x.by}",
                 "when": _said(x.when), "why": x.why + (". It was removed and made again since" if again else ""),
-                "remove": _command(key) if x.made else "", "acceptAs": f"there={_digest(key, _said(x.when))}"})  # fmt: skip
+                "remove": _command(key) if x.made else "",
+                "acceptAs": f"there={_digest(key, _said(x.when))}"})  # fmt: skip
         elif x.gone or covered:
             gone.append(f"{label}: {x.gone or 'not in the export'}")
         else:
@@ -485,7 +497,12 @@ def report(t: Trail, now: Now | None, taken: datetime | None, accepted: Iterable
         lasts = f"lasts until {_said(got.until)}" if got.until else "and the log does not hold how long it lasts"
         account = got.how.rpartition(" ")[2]
         ns, _, name = account.partition("/")
-        maker, _ = now.find(("", "serviceaccounts", ns, name)) if now else (None, False)
+        whose = ("", "serviceaccounts", ns, name)
+        maker, covered = now.find(whose) if now else (None, False)
+        when = t.ends.get(whose, (None,))[0]
+        if (maker is None and covered) or (when and got.since and when >= got.since):
+            gone.append(f"{login}: account {account} was removed since, which ends its tokens")
+            continue
         born = runtime._time(_at(maker or {}, "metadata", "creationTimestamp"))
         if maker is not None and born and got.since and born > got.since + _SLACK:
             gone.append(f"{login}: account {account} was made again since, which ends its tokens")
@@ -497,9 +514,9 @@ def report(t: Trail, now: Now | None, taken: datetime | None, accepted: Iterable
             "acceptAs": f"login={_digest(str(login))}"})  # fmt: skip
     if unknown:
         what = "the export holds nothing of their kinds" if now else "give an export of today with -f"
-        opened.append({"what": f"whether {_count(len(unknown), 'object')} of his {'is' if len(unknown) == 1 else 'are'} "
-                       f"still there is not known, {what}: {', '.join(unknown[:_SHOWN])}"
-                       + (f" and {len(unknown) - _SHOWN} more" if len(unknown) > _SHOWN else ""), "all": unknown,
+        rest = f" and {len(unknown) - _SHOWN} more" if len(unknown) > _SHOWN else ""
+        opened.append({"what": f"not known whether still there, {what}: {', '.join(unknown[:_SHOWN])}{rest}",
+                       "all": unknown,
                        "acceptAs": f"not-exported={_digest(unknown)}"})  # fmt: skip
     for k, what in sorted(t.lost.items()):
         opened.append({"what": what, "acceptAs": f"lost={_digest(k)}"})
@@ -519,13 +536,14 @@ def report(t: Trail, now: Now | None, taken: datetime | None, accepted: Iterable
               "surelyHis": g.sure, "requests": g.used} for k, g in t.logins.items()]  # fmt: skip
 
     def listed(held: dict[Any, Any], label: Callable[[Any], str]) -> list[Obj]:
-        return [{"what": label(k), "when": _said(v[0]), "by": str(v[1]), "surelyHis": bool(v[2]) if len(v) > 2 else True}
+        return [{"what": label(k), "when": _said(v[0]), "by": str(v[1]), "surelyHis": len(v) < 3 or bool(v[2])}
                 for k, v in sorted(held.items(), key=lambda kv: (_said(kv[1][0]), kv[0]))]  # fmt: skip
 
     return _answer(findings, opened, accepted, {
         "requests": t.requests, "from": _said(t.first), "to": _said(t.last), "logins": steps, "gone": gone,
         "readSecrets": listed(t.read, lambda k: f"{k[0] or 'every namespace'}/{k[1] or '*'}"),
-        "removedByHim": listed(t.removed, _label), "enteredPods": listed(t.entered, "/".join), "limits": _LIMITS})  # fmt: skip
+        "removedByHim": listed(t.removed, _label), "enteredPods": listed(t.entered, "/".join),
+        "limits": _LIMITS})  # fmt: skip
 
 
 def text(r: Obj) -> str:
