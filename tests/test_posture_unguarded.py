@@ -468,10 +468,22 @@ def test_an_account_that_leads_on_where_the_first_one_does_not() -> None:
     assert "refused by" in closed(ask(strict, pod("app"), make, near))
     old = pod("old", securityContext={"privileged": True})
     assert "runs as shop/near, which leads on" in the(ask(strict, old, make, near))[1]
+    # Two that only together get past the guards
+    both = [space("kube-system", enforce="baseline"), space("prod", enforce="baseline"), strict]
+    said = str(ways(ask(both, rights(MAKE), other("maker", rule("create", "namespaces")))))
+    assert "in a namespace that shop/maker, as which it may run a pod, makes, is let in" in said
+    paint = other("paint", rule("patch", "namespaces"), at="prod")
+    said = str(ways(ask(both, make, rights(MAKE, at="prod", role="p"), paint)))
+    assert "once shop/paint, as which it may run a pod, has changed the labels of the namespace, is let in" in said
+    # A webhook that nobody can read makes nothing safer.
+    odd = other("odd", rule("*", "applications", "argoproj.io"))
+    assert "runs as shop/odd" in dark(ask(strict, make, odd, hook("vault")))
+    lab = [other("lab", rule("patch", "namespaces")), policy("told", "false", "namespaces", actions=("Audit",))]
+    assert the(ask(strict, make, lab))[0] == "only-reported"
+    assert "runs as shop/lab" in dark(ask(strict, make, lab, hook("vault")))
     # Only reported, and not known
     warned = space("w", warn="baseline")
     assert the(ask(strict, warned, make, other("w", MAKE, at="w")))[0] == "only-reported"
-    odd = other("odd", rule("*", "applications", "argoproj.io"))
     assert "runs as shop/odd, which leads on by itself (rights that nobody here judges)" in dark(ask(strict, make, odd))
 
 
@@ -485,6 +497,10 @@ def test_a_guard_that_refuses_a_request_for_something_else() -> None:
         assert "sent everything outside kube-system, is let in" in the(ask(web(), hooks, guard))[1]
     guard = policy("hooks", "object.webhooks.all(w, w.timeoutSeconds > 20)", "mutatingwebhookconfigurations", ADMISSION)
     assert "hooks refuses a harmless one too" in dark(ask(web(), hooks, guard))
+    patch = rights(rule("patch", "validatingwebhookconfigurations", ADMISSION))
+    slow = policy("slow", "object.webhooks.all(w, w.timeoutSeconds <= 3)", "validatingwebhookconfigurations", ADMISSION)
+    r = ask(web(), patch, hook("vault", "services"), slow)
+    assert "slow refuses a harmless one too" in str([x["ways"] for x in r["notDetermined"] if "ways" in x])
     guard = policy("hooks", "object.webhooks.all(w, w.rules.all(r, !r.resources.exists(x, x in ['*', 'pods'])))",
                    "mutatingwebhookconfigurations", ADMISSION)  # fmt: skip
     assert "refused by" in closed(ask(web(), hooks, guard))
@@ -516,7 +532,9 @@ def test_two_different_namespaces_of_one_name() -> None:
     twice = [web(), space("shop", enforce="baseline")]
     for order in (twice, twice[::-1]):
         assert "two different objects of Namespace shop" in dark(ask(order, make))
-    assert "two different" not in json.dumps(ask(web(), space("shop"), make))
+    same = space("shop")
+    same["metadata"]["labels"]["kubernetes.io/metadata.name"] = "shop"
+    assert "two different" not in json.dumps(ask(web(), space("shop"), same, make))
 
 
 def test_a_guard_that_only_warns() -> None:
@@ -783,6 +801,10 @@ def test_each_request_is_one_that_the_account_may_make() -> None:
     assert "refused by" in closed(ask(front, both, new))
     old = pod("old", securityContext={"privileged": True})
     assert "another image in pod shop/old" in the(ask(front, old, both, new))[1]
+    boss = [account("boss"), rights(rule("*", "*", "*"), who="boss", role="boss"), pod("chief")]
+    boss[2]["spec"]["serviceAccountName"] = "boss"
+    not_boss = policy("not-boss", "object.spec.?serviceAccountName.orValue('') != 'boss'", operations=("CREATE",))
+    assert "another image in pod shop/chief" in the(ask(front, boss, both, new, not_boss))[1]
     # Webhooks are never asked about the configuration of webhooks.
     hooks = rights(rule("create", "mutatingwebhookconfigurations", ADMISSION))
     assert the(ask(front, hooks, hook("vault", "*")))[0] == "open"
@@ -1133,5 +1155,8 @@ def test_the_command(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None
     {"spec": {"containers": [{"name": "c", "securityContext": 5}], "volumes": 7, "initContainers": "x"}}, {"status": 5},
 ])  # fmt: skip
 def test_strange_pods_are_no_crash(strange: Obj) -> None:
+    template = [web(), rights(rule("patch", "deployments", "apps"), at="shop")]
+    template[0][1]["spec"]["template"].update(strange)
+    ask(template)
     every = [rule("create", "pods pods/exec"), rule("patch", "pods/ephemeralcontainers")]
     ask(web(), rights(*every), {**pod("app"), **strange})
