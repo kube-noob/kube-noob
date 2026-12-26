@@ -707,3 +707,16 @@ def test_a_text_put_between_the_quotes_of_a_key_is_read_as_json(text: str, their
     assert said == theirs or (theirs == "error" and said == "fail"), said  # an error refuses, and so does "cannot tell"
     plain = _rule(_one("{{ request.object.a == '{{ request.object.a }}' }}", "Equals", True))
     assert _says(plain, a=text) == "fail"
+
+
+def test_a_policy_an_api_server_may_not_check_in_time_is_said_to_be_one() -> None:
+    def notes(many: int) -> list[str]:
+        loops = [{"list": f"request.object.{k}", "pattern": {f"k{i}": "a*|b*|1-5|!c" for i in range(4)}}
+                 for k in ("a", "b")[:many]]  # fmt: skip
+        rule: Obj = {"name": "r", "match": PROBE, "validate": {"message": "no", "foreach": loops}}
+        c = kc.compile_policy(_policy(rule))[0]
+        assert c.objects, c.refused
+        return [n for n in c.notes if "characters of CEL" in n]
+
+    assert "some seconds" in notes(1)[0]
+    assert "34 seconds" in notes(2)[0] and "--dry-run=server" in notes(2)[0]

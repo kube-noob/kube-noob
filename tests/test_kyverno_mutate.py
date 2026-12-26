@@ -677,6 +677,36 @@ def test_a_rule_with_targets_is_read_for_the_object_admitted_against_the_others(
     assert km.existing(rules, _secret("s9"), others) == []
 
 
+def test_an_element_with_a_condition_and_a_name_of_its_own_moves_what_it_finds_to_the_front() -> None:
+    """Kyverno gives each copy of the element the name of what met the condition. One with a name is then not empty,
+    so it is merged, changes nothing, and kustomize puts what it was merged into first. Held to Kyverno 1.19.2."""
+    busybox, first, second = (
+        {"name": n, "image": i} for n, i in (("b", "busybox"), ("c", "nginx:1"), ("d", "nginx:2"))
+    )
+
+    def order(patch: Obj, *there: Obj) -> list[str]:
+        outcome, left = _psm({"spec": {"initContainers": [patch]}}, _pod({"initContainers": list(there)}))
+        assert outcome in {"mutated", "unchanged"} and all(c in there for c in left["spec"]["initContainers"])
+        return [c["name"] for c in left["spec"]["initContainers"]]
+
+    named = {"(image)": "nginx*", "name": "a"}
+    assert order(named, busybox, first, second) == ["c", "d", "b"]
+    assert order({**named, "name": "b"}, busybox, first) == ["c", "b"]
+    assert order(named, busybox) == ["b"]
+    assert order({"(image)": "nginx*"}, busybox, first) == ["b", "c"]  # without a name nothing is left of it
+
+
+def test_a_value_that_holds_a_variable_is_read_also_where_an_anchor_leaves_the_rule_out() -> None:
+    """Kyverno puts the values in before it looks at an anchor, and reads a text again that then holds a variable. One
+    of a field that is not there ends the rule in an error, whatever the anchor says."""
+    overlay = {"metadata": {"labels": {"<(a)": "x", "b": "v-{{ request.object.spec.x }}"}}}
+    for label, value, outcome in [("x", "y", "mutated"), ("q", "y", "unchanged"), ("x", "{{ no }}", "refused"),
+                                  ("q", "{{ request.object.no }}", "refused")]:  # fmt: skip
+        got = _psm(overlay, _pod({"containers": [], "x": value}, labels={"a": label}))
+        assert got[0] == outcome, (label, value, got)
+        assert outcome != "refused" or "cannot tell" in got[1]
+
+
 def test_a_rule_with_targets_too_long_to_read_is_undetermined_and_stops_nothing_after_it() -> None:
     text = "{{ target.data.k%d || 'x' }}-{{ request.object.metadata.name }}"
     labels = {f"l{i}": text % i for i in range(400)}

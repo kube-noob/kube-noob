@@ -2267,7 +2267,13 @@ def _readable(c: Compiled) -> None:
             # Of a rule already written in CEL the words are the policy's own: `policy admit` says what is wrong there.
             if c.how != "cel" or len(text) > MAX_EXPRESSION:
                 storable(text)
-    if total > 60_000:
+    if total > 150_000:
+        # Kubernetes 1.35 gave up on four made-up rules of 210,000 to 309,000 characters on a machine of two cores.
+        c.notes.append(
+            f"{total} characters of CEL: an API server may not have checked them in the 34 seconds it gives a request "
+            "that writes, and then stores nothing; try it with `kubectl create --dry-run=server`, or split the rule"
+        )
+    elif total > 60_000:
         c.notes.append(f"{total} characters of CEL: an API server needs some seconds to check them when it is stored")
 
 

@@ -825,9 +825,17 @@ def _duration(text: Any) -> Duration:
     return Duration(total)
 
 
+#: The times CEL holds, in seconds since 1970: the years 1 to 9999.
+_FIRST_SECOND, _LAST_SECOND = -62135596800, 253402300799
+
+
 def _timestamp(text: Any) -> dt.datetime:
     if isinstance(text, dt.datetime):
         return text
+    if isinstance(text, int) and not isinstance(text, bool | Uint):  # seconds since 1970
+        if not _FIRST_SECOND <= text <= _LAST_SECOND:
+            raise CelError("timestamp overflow")
+        return dt.datetime(1970, 1, 1, tzinfo=dt.UTC) + dt.timedelta(seconds=int(text))
     shape = r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]\d\d:\d\d)"
     if not isinstance(text, str) or not re.fullmatch(shape, text, re.ASCII):
         raise CelError("timestamp: not an RFC 3339 time")
@@ -836,9 +844,12 @@ def _timestamp(text: Any) -> dt.datetime:
         raise Unsupported("a time finer than a microsecond")
     try:
         whole = re.sub(r"(\.[0-9]{6})[0-9]+", r"\1", text.replace("Z", "+00:00"))
-        return dt.datetime.fromisoformat(whole)
+        made = dt.datetime.fromisoformat(whole)
     except ValueError as exc:
         raise CelError(f"timestamp: {exc}") from exc
+    if not _FIRST_SECOND <= _to_int(made) <= _LAST_SECOND:
+        raise CelError("timestamp overflow")
+    return made
 
 
 def _string(v: Any) -> str:
@@ -855,13 +866,15 @@ def _string(v: Any) -> str:
             return v.decode("utf-8")
         except UnicodeDecodeError as exc:
             raise CelError("invalid UTF-8 in bytes") from exc
-    if isinstance(v, Duration):
+    if isinstance(v, Duration):  # its seconds as a float (Go's `Duration.Seconds`), so a long one loses nanoseconds
         whole, part = divmod(abs(v.ns), 10**9)
-        return ("-" if v.ns < 0 else "") + str(whole) + (f".{part:09d}".rstrip("0") if part else "") + "s"
-    if isinstance(v, dt.datetime):
-        utc = v.astimezone(dt.UTC)
-        finer = f".{utc.microsecond:06d}".rstrip("0") if utc.microsecond else ""
-        return f"{utc.replace(microsecond=0, tzinfo=None).isoformat()}{finer}Z"
+        text = format(Decimal(repr(float(whole) + float(part) / 1e9)), "f")
+        return ("-" if v.ns < 0 else "") + (text.rstrip("0").rstrip(".") if "." in text else text) + "s"
+    if isinstance(v, dt.datetime):  # in the zone it was written in
+        away = round((v.utcoffset() or dt.timedelta()).total_seconds() / 60)
+        zone = f"{'-' if away < 0 else '+'}{abs(away) // 60:02d}:{abs(away) % 60:02d}" if away else "Z"
+        finer = f".{v.microsecond:06d}".rstrip("0") if v.microsecond else ""
+        return f"{v.replace(microsecond=0, tzinfo=None).isoformat()}{finer}{zone}"
     raise CelError(f"no such overload: string({type_name(v)})")
 
 
@@ -878,6 +891,8 @@ def _to_int(v: Any) -> int:
         if not re.fullmatch(r"[+-]?[0-9]+", v, re.ASCII) or len(v.lstrip("+-").lstrip("0")) > 19:
             raise CelError(f"type conversion error from 'string' to 'int': {v[:40]!r}")
         return _int(int(v))
+    if isinstance(v, Duration):
+        return v.ns
     if isinstance(v, dt.datetime):
         since = v - dt.datetime(1970, 1, 1, tzinfo=dt.UTC)
         return since.days * 86400 + since.seconds  # the second it is in, as Go's Unix() has it
