@@ -1,9 +1,9 @@
 name: next-kubernetes
 
-# What kube-noob says a change does, held to the Kubernetes that is not out yet (G681): the suites of `ci`, on a node
-# image that is built here from the published binaries of the newest candidate, beta or alpha. It is no part of `ci`,
-# because a pull request is not at fault for what a coming version changes. Red here means: look before that version is
-# out. With no newer version there is nothing to do, and it says so.
+# What kube-noob says a change does, held to the Kubernetes after the newest that `ci` covers (G681): the suites of
+# `ci`, on a node image that is built here from the published binaries of its newest release, candidate, beta or alpha.
+# It is no part of `ci`, because a pull request is not at fault for what a coming version changes. Red here means: look
+# before people upgrade. With no newer version there is nothing to do, and it says so.
 on:
   schedule:
     - cron: "41 3 * * 0"

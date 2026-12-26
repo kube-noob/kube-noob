@@ -4,207 +4,207 @@
 
 kube-noob says what a command will break before it runs, so it has to be right. CI makes the prediction, does the thing on a disposable cluster, and compares what is left. A wrong prediction fails the build, and stays on this page after it is fixed.
 
-**138 different predictions**, each on Kubernetes 1.33, 1.34, 1.35, 1.37: 552 of 552 hold today. The record covers 17 CI runs. Making the same prediction again guards against a regression; it is not evidence that other commands are predicted right.
+**138 different predictions**, each on Kubernetes 1.33, 1.34, 1.35, 1.37, 1.38: 690 of 690 hold today. The record covers 18 CI runs. Making the same prediction again guards against a regression; it is not evidence that other commands are predicted right.
 
-Every week the same predictions are made on the Kubernetes that is not out yet, where there is a candidate, beta or alpha of it: [the latest runs](https://github.com/kube-noob/kube-noob/actions/workflows/next-kubernetes.yml).
+Every week the same predictions are made on the Kubernetes after these, from its first alpha on: [the latest runs](https://github.com/kube-noob/kube-noob/actions/workflows/next-kubernetes.yml).
 
 ## `kube-noob plan`: what a command does
 
-| Prediction | 1.33 | 1.34 | 1.35 | 1.37 |
-|---|---|---|---|---|
-| Scale a Deployment to 0 | right | right | right | right |
-| Scale a Deployment from 3 to 1 | right | right | right | right |
-| Scale a StatefulSet from 2 to 1 | right | right | right | right |
-| Delete one pod of three | right | right | right | right |
-| Delete the only pod behind a Service: it is down until the new one is ready | right | right | right | right |
-| Scale a Deployment from 3 to 5 | right | right | right | right |
-| Restart a Deployment: its Service answers throughout | right | right | right | right |
-| Restart a StatefulSet of 2: its Service answers throughout | right | right | right | right |
-| Delete a Deployment | right | right | right | right |
-| Delete a StatefulSet with volumes | right | right | right | right |
-| Delete a Service | right | right | right | right |
-| Delete a namespace | right | right | right | right |
+| Prediction | 1.33 | 1.34 | 1.35 | 1.37 | 1.38 |
+|---|---|---|---|---|---|
+| Scale a Deployment to 0 | right | right | right | right | right |
+| Scale a Deployment from 3 to 1 | right | right | right | right | right |
+| Scale a StatefulSet from 2 to 1 | right | right | right | right | right |
+| Delete one pod of three | right | right | right | right | right |
+| Delete the only pod behind a Service: it is down until the new one is ready | right | right | right | right | right |
+| Scale a Deployment from 3 to 5 | right | right | right | right | right |
+| Restart a Deployment: its Service answers throughout | right | right | right | right | right |
+| Restart a StatefulSet of 2: its Service answers throughout | right | right | right | right | right |
+| Delete a Deployment | right | right | right | right | right |
+| Delete a StatefulSet with volumes | right | right | right | right | right |
+| Delete a Service | right | right | right | right | right |
+| Delete a namespace | right | right | right | right | right |
 
 ## `kube-noob plan 'kubectl drain ...'`: which pods no other node takes
 
-| Prediction | 1.33 | 1.34 | 1.35 | 1.37 |
-|---|---|---|---|---|
-| The evicted pod has another node to go to | right | right | right | right |
-| Three replicas that must be apart, on three nodes: one waits | right | right | right | right |
-| Three replicas spread over three nodes: one waits, since the drained node still counts | right | right | right | right |
-| The same with `nodeTaintsPolicy: Honor`: none waits | right | right | right | right |
-| A pod tied to the node: it waits and its Service goes dark | right | right | right | right |
-| Every other node has a taint the pod does not tolerate | right | right | right | right |
-| No other node has enough CPU left | right | right | right | right |
-| Four pods and room for two of them | right | right | right | right |
-| A StatefulSet whose volume lives on the node | right | right | right | right |
-| A disruption budget used up by a pod that waits: the drain hangs | right | right | right | right |
+| Prediction | 1.33 | 1.34 | 1.35 | 1.37 | 1.38 |
+|---|---|---|---|---|---|
+| The evicted pod has another node to go to | right | right | right | right | right |
+| Three replicas that must be apart, on three nodes: one waits | right | right | right | right | right |
+| Three replicas spread over three nodes: one waits, since the drained node still counts | right | right | right | right | right |
+| The same with `nodeTaintsPolicy: Honor`: none waits | right | right | right | right | right |
+| A pod tied to the node: it waits and its Service goes dark | right | right | right | right | right |
+| Every other node has a taint the pod does not tolerate | right | right | right | right | right |
+| No other node has enough CPU left | right | right | right | right | right |
+| Four pods and room for two of them | right | right | right | right | right |
+| A StatefulSet whose volume lives on the node | right | right | right | right | right |
+| A disruption budget used up by a pod that waits: the drain hangs | right | right | right | right | right |
 
 ## `kube-noob plan`: what a ResourceQuota refuses
 
-| Prediction | 1.33 | 1.34 | 1.35 | 1.37 |
-|---|---|---|---|---|
-| Scale from 3 to 5 with room for 5 | right | right | right | right |
-| The same with room for 4: one is never made | right | right | right | right |
-| The same with CPU left for one more | right | right | right | right |
-| A full quota that does not count these pods | right | right | right | right |
-| A StatefulSet, and a quota on volume claims with room for one more | right | right | right | right |
-| Restart a Deployment under a full quota: nothing is replaced | right | right | right | right |
-| The same with room for one more pod | right | right | right | right |
-| A full quota, and one pod may be down: the restart gets through | right | right | right | right |
-| The same over the quota: one pod is lost and the restart stops | right | right | right | right |
-| A Deployment that recreates, over the quota: one of three comes back | right | right | right | right |
-| A quota that demands a limit the pods do not have: none comes back | right | right | right | right |
-| The same with a LimitRange that gives one: all come back | right | right | right | right |
-| No room for one more ReplicaSet | right | right | right | right |
-| Restart a StatefulSet over its quota: the last pod is lost | right | right | right | right |
-| Restart a StatefulSet under a full quota: it gets through | right | right | right | right |
-| Delete a pod under a full quota: it comes back | right | right | right | right |
-| Delete a pod over the quota: it does not | right | right | right | right |
-| Cut a quota, then lose a pod | right | right | right | right |
+| Prediction | 1.33 | 1.34 | 1.35 | 1.37 | 1.38 |
+|---|---|---|---|---|---|
+| Scale from 3 to 5 with room for 5 | right | right | right | right | right |
+| The same with room for 4: one is never made | right | right | right | right | right |
+| The same with CPU left for one more | right | right | right | right | right |
+| A full quota that does not count these pods | right | right | right | right | right |
+| A StatefulSet, and a quota on volume claims with room for one more | right | right | right | right | right |
+| Restart a Deployment under a full quota: nothing is replaced | right | right | right | right | right |
+| The same with room for one more pod | right | right | right | right | right |
+| A full quota, and one pod may be down: the restart gets through | right | right | right | right | right |
+| The same over the quota: one pod is lost and the restart stops | right | right | right | right | right |
+| A Deployment that recreates, over the quota: one of three comes back | right | right | right | right | right |
+| A quota that demands a limit the pods do not have: none comes back | right | right | right | right | right |
+| The same with a LimitRange that gives one: all come back | right | right | right | right | right |
+| No room for one more ReplicaSet | right | right | right | right | right |
+| Restart a StatefulSet over its quota: the last pod is lost | right | right | right | right | right |
+| Restart a StatefulSet under a full quota: it gets through | right | right | right | right | right |
+| Delete a pod under a full quota: it comes back | right | right | right | right | right |
+| Delete a pod over the quota: it does not | right | right | right | right | right |
+| Cut a quota, then lose a pod | right | right | right | right | right |
 
 ## `kube-noob plan`: what `kubectl apply`, `patch` and `set image` do
 
-| Prediction | 1.33 | 1.34 | 1.35 | 1.37 |
-|---|---|---|---|---|
-| Apply the file that is applied already | right | right | right | right |
-| Apply another image | right | right | right | right |
-| `kubectl set image` | right | right | right | right |
-| Apply another image under a full quota: nothing is replaced | right | right | right | right |
-| The file no longer names `replicas`: one pod is left | right | right | right | right |
-| A Service whose selector matches nothing: it goes dark | right | right | right | right |
-| Pods with another label: their Service goes dark | right | right | right | right |
-| A container port with another name: its Service goes dark | right | right | right | right |
-| A merge patch that takes a container and a port out | right | right | right | right |
-| The same as a strategic patch: both stay | right | right | right | right |
-| Pods and their Service get another label together: a gap until the first is ready | right | right | right | right |
-| The containers of a pod in another order: a rollout | right | right | right | right |
-| Defaults written out in the file: no rollout | right | right | right | right |
-| An autoscaler with a lower maximum | right | right | right | right |
-| A size above the autoscaler's maximum does not last | right | right | right | right |
+| Prediction | 1.33 | 1.34 | 1.35 | 1.37 | 1.38 |
+|---|---|---|---|---|---|
+| Apply the file that is applied already | right | right | right | right | right |
+| Apply another image | right | right | right | right | right |
+| `kubectl set image` | right | right | right | right | right |
+| Apply another image under a full quota: nothing is replaced | right | right | right | right | right |
+| The file no longer names `replicas`: one pod is left | right | right | right | right | right |
+| A Service whose selector matches nothing: it goes dark | right | right | right | right | right |
+| Pods with another label: their Service goes dark | right | right | right | right | right |
+| A container port with another name: its Service goes dark | right | right | right | right | right |
+| A merge patch that takes a container and a port out | right | right | right | right | right |
+| The same as a strategic patch: both stay | right | right | right | right | right |
+| Pods and their Service get another label together: a gap until the first is ready | right | right | right | right | right |
+| The containers of a pod in another order: a rollout | right | right | right | right | right |
+| Defaults written out in the file: no rollout | right | right | right | right | right |
+| An autoscaler with a lower maximum | right | right | right | right | right |
+| A size above the autoscaler's maximum does not last | right | right | right | right | right |
 
 ## `kube-noob plan`: which connections a changed NetworkPolicy stops
 
-| Prediction | 1.33 | 1.34 | 1.35 | 1.37 |
-|---|---|---|---|---|
-| A policy that forgets a client whose own settings name the Service | right | right | right | right |
-| A policy with no rule: nobody reaches the Service | right | right | right | right |
-| An egress policy that forgets DNS | right | right | right | right |
-| The same with DNS: only other addresses are cut | right | right | right | right |
-| Delete the policy that let a client past a default deny | right | right | right | right |
-| Delete the only policy: everything is open | right | right | right | right |
-| One more client in a rule: that one gets in and nothing stops | right | right | right | right |
-| A rule for other namespaces is taken out | right | right | right | right |
-| Egress rules that the policyTypes of the live policy leave out: nothing changes | right | right | right | right |
-| A rule with the port of the Service and not of the pod: nobody gets in | right | right | right | right |
-| A merge patch that replaces the rules | right | right | right | right |
-| Pods of one workload may no longer reach each other | right | right | right | right |
-| A rule with the name of the pod's port: everybody gets in | right | right | right | right |
-| A range of ports that ends earlier | right | right | right | right |
-| The same for one address outside the cluster | right | right | right | right |
-| An exception in a range of addresses | right | right | right | right |
+| Prediction | 1.33 | 1.34 | 1.35 | 1.37 | 1.38 |
+|---|---|---|---|---|---|
+| A policy that forgets a client whose own settings name the Service | right | right | right | right | right |
+| A policy with no rule: nobody reaches the Service | right | right | right | right | right |
+| An egress policy that forgets DNS | right | right | right | right | right |
+| The same with DNS: only other addresses are cut | right | right | right | right | right |
+| Delete the policy that let a client past a default deny | right | right | right | right | right |
+| Delete the only policy: everything is open | right | right | right | right | right |
+| One more client in a rule: that one gets in and nothing stops | right | right | right | right | right |
+| A rule for other namespaces is taken out | right | right | right | right | right |
+| Egress rules that the policyTypes of the live policy leave out: nothing changes | right | right | right | right | right |
+| A rule with the port of the Service and not of the pod: nobody gets in | right | right | right | right | right |
+| A merge patch that replaces the rules | right | right | right | right | right |
+| Pods of one workload may no longer reach each other | right | right | right | right | right |
+| A rule with the name of the pod's port: everybody gets in | right | right | right | right | right |
+| A range of ports that ends earlier | right | right | right | right | right |
+| The same for one address outside the cluster | right | right | right | right | right |
+| An exception in a range of addresses | right | right | right | right | right |
 
 ## `kube-noob plan`: a StatefulSet with a crashing pod
 
-| Prediction | 1.33 | 1.34 | 1.35 | 1.37 |
-|---|---|---|---|---|
-| Apply a fixed template: the crashing pod never gets it, until it is deleted | right | right | right | right |
-| Restart it: no pod is replaced | right | right | right | right |
-| Scale it up: no pod is added | right | right | right | right |
-| Scale it down past the crashing pod: that works | right | right | right | right |
-| The same fix with Parallel: it depends on the Kubernetes version, and plan says so | right | right | right | right |
+| Prediction | 1.33 | 1.34 | 1.35 | 1.37 | 1.38 |
+|---|---|---|---|---|---|
+| Apply a fixed template: the crashing pod never gets it, until it is deleted | right | right | right | right | right |
+| Restart it: no pod is replaced | right | right | right | right | right |
+| Scale it up: no pod is added | right | right | right | right | right |
+| Scale it down past the crashing pod: that works | right | right | right | right | right |
+| The same fix with Parallel: it depends on the Kubernetes version, and plan says so | right | right | right | right | right |
 
 ## `kube-noob plan`: what Pod Security refuses
 
-| Prediction | 1.33 | 1.34 | 1.35 | 1.37 |
-|---|---|---|---|---|
-| Label a namespace with a level its pods do not meet, then lose a pod: it does not come back | right | right | right | right |
-| The same with pods that meet it: it comes back | right | right | right | right |
-| Restart a Deployment the level refuses: nothing is replaced | right | right | right | right |
-| The same with pods that meet it | right | right | right | right |
-| Restart a StatefulSet the level refuses: the last pod is lost | right | right | right | right |
-| Scale up a Deployment the level refuses: no pod is added | right | right | right | right |
-| Apply a privileged template: nothing is replaced | right | right | right | right |
-| Apply a stricter level and a template that meets it together | right | right | right | right |
-| Give a ReplicaSet a template the level refuses, then lose a pod | right | right | right | right |
-| The same with a StatefulSet that updates OnDelete | right | right | right | right |
-| Delete a pod of a Job the level refuses: no other takes its place | right | right | right | right |
-| The same with a Job that meets it | right | right | right | right |
-| Scale up a StatefulSet with a partition and a new template the level refuses: no pod is added | right | right | right | right |
-| Apply a new DaemonSet the level refuses: it gets no pod | right | right | right | right |
+| Prediction | 1.33 | 1.34 | 1.35 | 1.37 | 1.38 |
+|---|---|---|---|---|---|
+| Label a namespace with a level its pods do not meet, then lose a pod: it does not come back | right | right | right | right | right |
+| The same with pods that meet it: it comes back | right | right | right | right | right |
+| Restart a Deployment the level refuses: nothing is replaced | right | right | right | right | right |
+| The same with pods that meet it | right | right | right | right | right |
+| Restart a StatefulSet the level refuses: the last pod is lost | right | right | right | right | right |
+| Scale up a Deployment the level refuses: no pod is added | right | right | right | right | right |
+| Apply a privileged template: nothing is replaced | right | right | right | right | right |
+| Apply a stricter level and a template that meets it together | right | right | right | right | right |
+| Give a ReplicaSet a template the level refuses, then lose a pod | right | right | right | right | right |
+| The same with a StatefulSet that updates OnDelete | right | right | right | right | right |
+| Delete a pod of a Job the level refuses: no other takes its place | right | right | right | right | right |
+| The same with a Job that meets it | right | right | right | right | right |
+| Scale up a StatefulSet with a partition and a new template the level refuses: no pod is added | right | right | right | right | right |
+| Apply a new DaemonSet the level refuses: it gets no pod | right | right | right | right | right |
 
 ## `kube-noob plan`: what `kubectl apply` takes back
 
-| Prediction | 1.33 | 1.34 | 1.35 | 1.37 |
-|---|---|---|---|---|
-| Apply a file again after a memory limit was raised by hand: the limit goes back | right | right | right | right |
-| The same after `kubectl set image` | right | right | right | right |
-| The same after a probe was taken out: it comes back | right | right | right | right |
-| The same after an annotation was changed | right | right | right | right |
-| Change one line of the file after a scale by hand: the number goes back as well | right | right | right | right |
-| Apply a file again after a container was added: it stays | right | right | right | right |
-| The same after a label was added: it stays | right | right | right | right |
-| Apply a file again when nobody changed anything | right | right | right | right |
+| Prediction | 1.33 | 1.34 | 1.35 | 1.37 | 1.38 |
+|---|---|---|---|---|---|
+| Apply a file again after a memory limit was raised by hand: the limit goes back | right | right | right | right | right |
+| The same after `kubectl set image` | right | right | right | right | right |
+| The same after a probe was taken out: it comes back | right | right | right | right | right |
+| The same after an annotation was changed | right | right | right | right | right |
+| Change one line of the file after a scale by hand: the number goes back as well | right | right | right | right | right |
+| Apply a file again after a container was added: it stays | right | right | right | right | right |
+| The same after a label was added: it stays | right | right | right | right | right |
+| Apply a file again when nobody changed anything | right | right | right | right | right |
 
 ## `kube-noob plan`: who loses and gains access by a change to RBAC
 
-| Prediction | 1.33 | 1.34 | 1.35 | 1.37 |
-|---|---|---|---|---|
-| Delete a binding: the account of a running pod loses exactly these rights | right | right | right | right |
-| The same where another binding gives all of it: nothing is lost | right | right | right | right |
-| Delete a Role: everybody bound to it loses its rights | right | right | right | right |
-| Apply a Role with other rules: some rights go and some come | right | right | right | right |
-| Delete a binding to a group of ServiceAccounts | right | right | right | right |
-| Delete a ClusterRoleBinding: a binding in one namespace still gives some of it | right | right | right | right |
-| Delete a ClusterRole that another collects by its label | right | right | right | right |
-| Apply a binding with another role: the API server refuses it | right | right | right | right |
-| Bind an account to cluster-admin | right | right | right | right |
-| Delete a ServiceAccount: the token of its running pod ends | right | right | right | right |
+| Prediction | 1.33 | 1.34 | 1.35 | 1.37 | 1.38 |
+|---|---|---|---|---|---|
+| Delete a binding: the account of a running pod loses exactly these rights | right | right | right | right | right |
+| The same where another binding gives all of it: nothing is lost | right | right | right | right | right |
+| Delete a Role: everybody bound to it loses its rights | right | right | right | right | right |
+| Apply a Role with other rules: some rights go and some come | right | right | right | right | right |
+| Delete a binding to a group of ServiceAccounts | right | right | right | right | right |
+| Delete a ClusterRoleBinding: a binding in one namespace still gives some of it | right | right | right | right | right |
+| Delete a ClusterRole that another collects by its label | right | right | right | right | right |
+| Apply a binding with another role: the API server refuses it | right | right | right | right | right |
+| Bind an account to cluster-admin | right | right | right | right | right |
+| Delete a ServiceAccount: the token of its running pod ends | right | right | right | right | right |
 
 ## `kube-noob plan`: whom new pods push out
 
-| Prediction | 1.33 | 1.34 | 1.35 | 1.37 |
-|---|---|---|---|---|
-| A new pod of a higher priority, and room for it: nobody goes | right | right | right | right |
-| A new pod of a lower priority and no room: it waits | right | right | right | right |
-| A higher priority whose class never preempts: it waits | right | right | right | right |
-| A higher priority and no room: pods of a lower one are evicted | right | right | right | right |
-| No class named, and a default one that is younger than what runs: the same | right | right | right | right |
-| Two pods that must be on two nodes and one node: the second waits, whoever is there | right | right | right | right |
-| Two pods a topology spread keeps apart, and one node: the same | right | right | right | right |
+| Prediction | 1.33 | 1.34 | 1.35 | 1.37 | 1.38 |
+|---|---|---|---|---|---|
+| A new pod of a higher priority, and room for it: nobody goes | right | right | right | right | right |
+| A new pod of a lower priority and no room: it waits | right | right | right | right | right |
+| A higher priority whose class never preempts: it waits | right | right | right | right | right |
+| A higher priority and no room: pods of a lower one are evicted | right | right | right | right | right |
+| No class named, and a default one that is younger than what runs: the same | right | right | right | right | right |
+| Two pods that must be on two nodes and one node: the second waits, whoever is there | right | right | right | right | right |
+| Two pods a topology spread keeps apart, and one node: the same | right | right | right | right | right |
 
 ## `kube-noob rehearse`: what an upgrade of every node does
 
-| Prediction | 1.33 | 1.34 | 1.35 | 1.37 |
-|---|---|---|---|---|
-| Three copies with a budget: every node drains and the Service answers throughout | right | right | right | right |
-| Three copies that must be apart, on three nodes: one waits while each node is away | right | right | right | right |
-| Two copies on one node with a budget: they leave one after the other | right | right | right | right |
-| A StatefulSet whose volume lives on a node: dark until that node is back | right | right | right | right |
-| A pod that nothing recreates: it is lost | right | right | right | right |
-| One copy, and a budget that wants one: the rollout stops at its node | right | right | right | right |
-| A copy that is not ready uses the budget up: the rollout stops at the other's node | right | right | right | right |
-| A budget over pods whose owner has no scale: it lets none go | right | right | right | right |
+| Prediction | 1.33 | 1.34 | 1.35 | 1.37 | 1.38 |
+|---|---|---|---|---|---|
+| Three copies with a budget: every node drains and the Service answers throughout | right | right | right | right | right |
+| Three copies that must be apart, on three nodes: one waits while each node is away | right | right | right | right | right |
+| Two copies on one node with a budget: they leave one after the other | right | right | right | right | right |
+| A StatefulSet whose volume lives on a node: dark until that node is back | right | right | right | right | right |
+| A pod that nothing recreates: it is lost | right | right | right | right | right |
+| One copy, and a budget that wants one: the rollout stops at its node | right | right | right | right | right |
+| A copy that is not ready uses the budget up: the rollout stops at the other's node | right | right | right | right | right |
+| A budget over pods whose owner has no scale: it lets none go | right | right | right | right | right |
 
 ## `kube-noob policy outage`: what a webhook that is down does
 
-| Prediction | 1.33 | 1.34 | 1.35 | 1.37 |
-|---|---|---|---|---|
-| A webhook limited by a namespace label | right | right | right | right |
-| A webhook limited by a namespace name | right | right | right | right |
-| A webhook limited by an object label | right | right | right | right |
-| A webhook for every resource | right | right | right | right |
-| A rule for `pods/*`, which covers pods too | right | right | right | right |
-| A rule for one subresource | right | right | right | right |
-| A webhook for another operation | right | right | right | right |
-| A cluster-scoped object, whatever the namespace selector | right | right | right | right |
-| A rule whose scope leaves cluster-scoped objects out | right | right | right | right |
-| A Namespace, matched on its own labels | right | right | right | right |
-| A webhook that fails open | right | right | right | right |
-| A deleted pod comes back when no webhook is down | right | right | right | right |
-| It does not when creating pods is refused | right | right | right | right |
-| It does not when binding pods to nodes is refused | right | right | right | right |
-| It does not when reporting pods ready is refused | right | right | right | right |
+| Prediction | 1.33 | 1.34 | 1.35 | 1.37 | 1.38 |
+|---|---|---|---|---|---|
+| A webhook limited by a namespace label | right | right | right | right | right |
+| A webhook limited by a namespace name | right | right | right | right | right |
+| A webhook limited by an object label | right | right | right | right | right |
+| A webhook for every resource | right | right | right | right | right |
+| A rule for `pods/*`, which covers pods too | right | right | right | right | right |
+| A rule for one subresource | right | right | right | right | right |
+| A webhook for another operation | right | right | right | right | right |
+| A cluster-scoped object, whatever the namespace selector | right | right | right | right | right |
+| A rule whose scope leaves cluster-scoped objects out | right | right | right | right | right |
+| A Namespace, matched on its own labels | right | right | right | right | right |
+| A webhook that fails open | right | right | right | right | right |
+| A deleted pod comes back when no webhook is down | right | right | right | right | right |
+| It does not when creating pods is refused | right | right | right | right | right |
+| It does not when binding pods to nodes is refused | right | right | right | right | right |
+| It does not when reporting pods ready is refused | right | right | right | right | right |
 
 ## Every miss
 

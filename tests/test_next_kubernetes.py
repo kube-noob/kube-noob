@@ -74,3 +74,15 @@ def test_a_suite_that_breaks_is_no_prediction_that_held(monkeypatch: pytest.Monk
         monkeypatch.setattr(nk, "suites", lambda _, only=only: only)
         monkeypatch.setattr("sys.argv", ["x", "--run", "predict-kind", "--image", "img"])
         assert nk.main() == code
+
+
+def test_a_version_that_is_out_counts_for_the_accuracy_page_and_a_candidate_does_not() -> None:
+    spec = importlib.util.spec_from_file_location("accuracy_doc", ROOT / "scripts" / "accuracy_doc.py")
+    assert spec and spec.loader
+    doc = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(doc)
+    named = {"predict-kind on v1.38.0": "1.38", "change-kind on v1.39.0-rc.0": None, "hold on v1.38.0": None,
+             "predict-kind (OpenShift next, Kubernetes 1.37)": "1.37", "record (1.37, v0.33.0)": None}  # fmt: skip
+    for name, version in named.items():
+        m = doc._JOB.search(name)
+        assert (m and m.group(1)) == version, name

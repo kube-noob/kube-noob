@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Hold kube-noob's predictions to the Kubernetes that is not out yet (G681).
+"""Hold kube-noob's predictions to the Kubernetes after the newest that CI covers, also before it is out (G681).
 
 CI predicts what a change does, does it on real clusters of every supported version, and compares. This runs the same
-suites on a release candidate or a beta of the version after them, so that what will be answered wrong there is known
+suites on the version after them, from its first alpha on, so that what will be answered wrong there is known
 before anybody runs it. The suites and the versions are read from .github/workflows/ci.yml: there is one list.
 
 Usage: python scripts/next_kubernetes.py --versions                       (needs dl.k8s.io; prints a JSON list)
