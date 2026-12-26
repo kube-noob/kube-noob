@@ -867,6 +867,8 @@ def report(files: Sequence[tuple[str, Sequence[Document]]], t: Trail, only: set[
         opened.append({"what": f"{_some(roles.wrong)}: the binding or its role holds something that the API "
                        "server would not take, and is not looked at"})  # fmt: skip
     short = _short(t.log, least)
+    if t.log.unread and not short:
+        short = f"{t.log.unread} lines of the audit log cannot be read, and may hold what it used"
     named = {a for a in roles.by if a.kind == "ServiceAccount"}
     left = sorted((a for a in named if a not in only and _PLATFORM.fullmatch(a.space)), key=str)
     rows: list[Obj] = []

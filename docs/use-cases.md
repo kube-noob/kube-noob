@@ -2352,8 +2352,8 @@ ssh cp1 sudo tail -n 0 -F /var/log/kubernetes/audit.log | kube-noob posture dete
   of the others. Beyond 20 accounts and deeds at once, the rest of that rule is told together. Another rule that fires is
   told at once all the same, so noise does not hide it.
 - It goes over to the new file when the API server starts one, and reads those that came and went meanwhile. A log that is
-  emptied in its place can lose what was written just before, and a file that was packed or deleted before it was read is
-  lost to it. Both are said.
+  emptied in its place can lose what was written just before, and a file that was deleted before it was read is lost to it.
+  Both are said.
 - The address is the one that the API server saw. A client can name others before it, and JSON has them under `claimed`.
 - A client can choose the number of its request (`Audit-ID`) and send a body that is too deep to be read. Neither hides the
   request: it is told apart by who, what and when, and judged by the rest of the event.

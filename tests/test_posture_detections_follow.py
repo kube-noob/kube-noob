@@ -4,6 +4,7 @@ scripts/follow_kind_test.py holds it to the log of a real API server; here the c
 
 from __future__ import annotations
 
+import gzip
 import json
 import os
 import signal
@@ -451,6 +452,7 @@ def test_a_body_that_nobody_can_read_hides_no_request(bad: str) -> None:
     assert "A container added to a running pod" in [x["title"] for x in of(said, "fired", "x") + said if "title" in x]
     [x] = of(said, "unread")
     assert "pods/ephemeralcontainers shop/web" in x["what"][0] and f.events == 1
+    assert f.end() == 1
     # inside what a shipper puts around it, too
     g, more = one(clock)
     g.line(json.dumps({"log": deep(clock, bad)}))
@@ -645,6 +647,69 @@ def test_files_that_came_and_went_between_two_looks_are_read(tmp_path: Path) -> 
     assert ended(p)[0]["events"] == 3
 
 
+@pytest.mark.parametrize("gone", [False, True])
+def test_a_file_that_is_packed_after_it_was_read_is_no_loss(tmp_path: Path, gone: bool) -> None:
+    """The API server packs a full file at once with --audit-log-compress, and takes the plain one away then."""
+    log = tmp_path / "audit.log"
+    log.write_text(live(0, "old"))
+    p = noob("--log", str(log))
+    told(p, "begin")
+    for n in range(3):
+        with log.open("a") as f:
+            f.write(live(n, f"u{n}"))
+        assert told(p, "fired")["user"] == f"u{n}"
+        p.send_signal(signal.SIGSTOP)
+        full = tmp_path / f"audit-2026-12-26T0{n}.log"
+        os.rename(log, full)
+        (tmp_path / f"{full.name}.gz").write_bytes(gzip.compress(full.read_bytes()) if gone else b"\x1f\x8bhalf")
+        if gone:
+            full.unlink()
+        log.touch()
+        p.send_signal(signal.SIGCONT)
+        told(p, "changed")
+    p.send_signal(signal.SIGTERM)
+    end, _ = ended(p)
+    assert (end["events"], end["unread"]) == (3, 0)
+
+
+def test_a_packed_file_that_was_not_read_before_is_read(tmp_path: Path) -> None:
+    log = tmp_path / "audit.log"
+    log.touch()
+    p = noob("--log", str(log))
+    told(p, "begin")
+    p.send_signal(signal.SIGSTOP)
+    log.write_text(live(1, "first"))
+    os.rename(log, tmp_path / "audit-1.log")
+    time.sleep(0.02)
+    (tmp_path / "audit-2.log.gz").write_bytes(gzip.compress(live(2, "second").encode()))
+    log.write_text(live(3, "third"))
+    p.send_signal(signal.SIGCONT)
+    assert [told(p, "fired")["user"] for _ in range(3)] == ["first", "second", "third"]
+    p.send_signal(signal.SIGTERM)
+    assert ended(p)[0]["unread"] == 0
+
+
+def test_a_file_that_cannot_be_read_does_not_end_it(tmp_path: Path) -> None:
+    log = tmp_path / "audit.log"
+    log.touch()
+    p = noob("--log", str(log))
+    told(p, "begin")
+    p.send_signal(signal.SIGSTOP)
+    os.rename(log, tmp_path / "audit-1.log")
+    time.sleep(0.02)
+    (tmp_path / "audit-2.log.gz").write_bytes(gzip.compress(live(2, "second").encode() * 50)[:-30])
+    (tmp_path / "audit-3.log.zst").write_bytes(b"x")
+    log.touch()
+    p.send_signal(signal.SIGCONT)
+    assert told(p, "broken")
+    with log.open("a") as f:
+        f.write(live(3, "third"))
+    while told(p, "fired")["user"] != "third":
+        pass
+    p.send_signal(signal.SIGTERM)
+    assert ended(p)[1] == 1
+
+
 @pytest.mark.parametrize("packed", [True, False])
 def test_a_file_that_cannot_be_read_any_more_is_said(tmp_path: Path, packed: bool) -> None:
     log = tmp_path / "audit.log"
@@ -654,12 +719,12 @@ def test_a_file_that_cannot_be_read_any_more_is_said(tmp_path: Path, packed: boo
     p.send_signal(signal.SIGSTOP)
     if packed:
         os.rename(log, tmp_path / "audit-1.log")
-        (tmp_path / "audit-2.log.gz").write_bytes(b"x")
+        (tmp_path / "audit-2.log.zst").write_bytes(b"x")
     else:
         log.unlink()
     log.write_text("")
     p.send_signal(signal.SIGCONT)
-    assert ("packed" if packed else "gone") in told(p, "broken")["what"]
+    assert ("packed" if packed else "deleted") in told(p, "broken")["what"]
     p.send_signal(signal.SIGTERM)
     assert ended(p)[1] == 5
 
@@ -696,3 +761,85 @@ def test_a_log_at_rest_says_what_such_a_body_belongs_to(tmp_path: Path, capsys: 
     assert cli.main(["posture", "detections", "--log", str(log)]) == 1
     out = capsys.readouterr().out
     assert "A container added to a running pod" in out and "1 line of the log cannot be read" in out
+
+
+def test_a_key_that_is_given_twice_hides_nothing_in_what_a_shipper_wraps() -> None:
+    clock = Time()
+    f, said = one(clock)
+    line = deep(clock, '1, "z": 2')
+    f.line(json.dumps({"message": line}))
+    assert "A container added to a running pod" in [x.get("title") for x in said] and f.unread == 1
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '{"a": "' + '\\"x' * 100_000,  # cut inside of a text that is full of quotes
+        '{"requestObject": ' + "[" * 1_000_000,
+        '{"requestObject": ' + "[" * 1_000_000 + "]" * 1_000_000 + "}",
+        '{"requestObject": "' + "\\" * 1_000_001,
+    ],
+)
+def test_no_line_takes_long(text: str) -> None:
+    """Each is some milliseconds. One that is tried from every quote anew would take hours, and end the run."""
+    assert (accounts.without_objects(text) is None) != text.endswith("}")
+
+
+def test_the_rest_of_an_event_is_what_a_json_reader_finds() -> None:
+    from random import Random
+
+    r = Random(686)
+    pieces = ['"', "\\", "{", "}", "[", "]", ":", ",", "a", '"verb":"x"', "\n", "\u0416"]
+
+    def value(level: int) -> Any:
+        kind = r.randrange(5 if level < 6 else 3)
+        text = "".join(r.choice(pieces) for _ in range(r.randrange(8)))
+        if kind == 3:
+            return [value(level + 1) for _ in range(r.randrange(4))]
+        return {text + str(n): value(level + 1) for n in range(r.randrange(4))} if kind == 4 else (
+            r.choice([1, None, True, -1.5]) if kind == 0 else text)  # fmt: skip
+
+    for n in range(2000):
+        event = {"verb": "get", "auditID": value(6), "requestObject": "BODY", "user": value(3), "z": value(2)}
+        nest = r.randrange(65, 200)
+        body = '{"k": ' * nest + json.dumps(value(0)) + "}" * nest
+        text = json.dumps(event, indent=n % 3 or None, ensure_ascii=bool(n % 2)).replace('"BODY"', body, 1)
+        got = accounts.without_objects(text)
+        assert got and got.pop("annotations") and got == {k: v for k, v in event.items() if k != "requestObject"}
+
+
+def test_a_log_without_answers_is_no_pass() -> None:
+    clock = Time()
+    f, said = one(clock)
+    for n in range(3):
+        f.line(event(clock, n, stage="RequestReceived", responseStatus=None))
+    assert f.end() == 5 and len(of(said, "part")) == 1
+    f, said = one(clock, silence=0)
+    clean = {"verb": "get", "userAgent": "kubelet/v1", "objectRef": {"resource": "pods", "name": "a", "namespace": "b"}}
+    for stage in ("RequestReceived", "ResponseComplete"):
+        f.line(event(clock, 1, stage=stage, **clean, **user("system:node:a")))
+    clock.at += 500
+    f.tick()
+    assert not of(said, "part") and f.end() == 0
+
+
+def test_a_field_that_a_shipper_adds_is_no_dead_rule() -> None:
+    clock = Time()
+    f, _ = one(clock, PRIVILEGED.replace("requestObject.spec.hostPID: true", "cluster: prod"))
+    assert follow.not_run(f.held)
+    f.line(event(clock, 1, cluster="test"))
+    assert f.end() == 0
+
+
+def test_a_redirected_file_is_read_to_its_end_when_it_is_ended(tmp_path: Path) -> None:
+    log = tmp_path / "a.log"
+    clock = Time()
+    quiet = event(clock, 1, verb="get", objectRef={"resource": "pods", "namespace": "a", "name": "b"},
+                  userAgent="kubelet/v1", **user("system:node:a")) + "\n"  # fmt: skip
+    log.write_text(quiet * 20_000 + live(2, "last"))
+    with log.open() as f:
+        p = noob("--log", "-", stdin=f)
+        told(p, "begin")
+        p.send_signal(signal.SIGTERM)
+        end, code = ended(p)
+    assert (end["events"], code) == (20_001, 1) and not end["unread"]

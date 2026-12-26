@@ -10662,7 +10662,7 @@ def _posture_detections(a: argparse.Namespace, fmt: str) -> int:
     if a.follow:
         asked = detections._Names(names)
         held = detections.rules(files, asked)[0]
-        return _follow(a, held, set(names) - asked.used)
+        return _follow(a, held, names, set(names) - asked.used)
     if a.log:
         report = detections.on_a_log(files, names, (line for f in a.log for line in _lines(f)), a.accept)
     else:
@@ -10704,7 +10704,7 @@ def _withdrawn(a: argparse.Namespace, fmt: str) -> int:
     return withdrawn.exit_code(report)
 
 
-def _follow(a: argparse.Namespace, held: Any, unused: set[str]) -> int:
+def _follow(a: argparse.Namespace, held: Any, given: dict[str, str], unused: set[str]) -> int:
     """`kube-noob posture detections --follow` (G686)."""
     import io
     import time
@@ -10727,7 +10727,7 @@ def _follow(a: argparse.Namespace, held: Any, unused: set[str]) -> int:
         out.reconfigure(errors="backslashreplace")  # a name that the terminal cannot show ends nothing
     ending = follow.Ending()
     first = follow.begin(held, source, unused)
-    follower = follow.Follower(held, say, time.monotonic, wall, a.again, a.silence)
+    follower = follow.Follower(held, say, time.monotonic, wall, a.again, a.silence, given)
     follower.say(first)
     return follow.run(follower, source, ending)
 

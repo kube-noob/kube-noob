@@ -441,7 +441,7 @@ def test_an_event_that_was_too_large_for_the_log() -> None:
     for level in ("Request", "RequestResponse"):
         cut = {**kept, "level": level, "annotations": {"audit.k8s.io/truncated": "true"}}
         r = on(asks, cut)
-        assert r["verdict"] == "not-determined" and "which was too large" in r["notDetermined"][0]["what"], level
+        assert r["verdict"] == "not-determined" and "it was too large" in r["notDetermined"][0]["what"], level
         assert on([rule({"responseObject.kind": "Pod"})], cut)["verdict"] == "not-determined"
         assert on(asks, {**cut, "annotations": {"audit.k8s.io/truncated": "false"}})["verdict"] == "ok"
         assert on(asks, {**cut, "requestObject": EVENT["requestObject"]})["verdict"] == "at-risk"
@@ -599,7 +599,8 @@ def test_the_command(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None
     log = tmp_path / "out" / "all-secrets.jsonl"
     assert cli.main(["--format", "json", *line, "-r", str(OURS), "--log", str(log)]) == 1
     assert "Secrets of every namespace" in str(json.loads(capsys.readouterr().out)["findings"])
-    for wrong in (["--log", str(log)], ["--export", str(tmp_path / "out")], ["-r", str(OURS), "--map", "x"],
+    for wrong in (["--map", "a=b"], ["--accept", "x"], ["--export", str(tmp_path / "out")],
+                  ["-r", str(OURS), "--map", "x"],
                   ["-r", str(OURS), "--export", "y"], ["-r", str(OURS), "--map", "a.=b"],
                   ["-r", str(OURS), "--map", "a="], ["-r", str(OURS), "--map", "a=b."]):  # fmt: skip
         assert cli.main([*line, *wrong]) == 2

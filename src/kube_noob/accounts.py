@@ -84,41 +84,63 @@ class _Log:
         return out
 
 
-_TOKEN = re.compile(r'"[^"\\]*(?:\\.[^"\\]*)*"|[{}\[\],:]')
+_STRING = r'"[^"\\]*+(?:\\.[^"\\]*+)*+"'
+#: What parts an object, and what is a level further down: runs of brackets are one step, since whoever sends a body
+#: chooses how many it has. A quote alone is one that nothing closes, and is tried once.
+_PARTS = re.compile(rf'{_STRING}|[{{}}\[\],:"]', re.DOTALL)
+_DEEP = re.compile(rf'{_STRING}|[{{\[]++|[}}\]]++|"', re.DOTALL)
+_BODIES = ('"requestObject"', '"responseObject"')
+
+
+def _members(text: str) -> dict[str, str] | None:
+    """The members of the object that a text is, by their names as they are written, each as its text."""
+    parts: dict[str, str] = {}
+    depth, key, start, at = 0, "", -1, 0
+    while m := (_PARTS if depth < 2 else _DEEP).search(text, at):
+        t, at = m[0], m.end()
+        if t == '"':
+            return None  # cut inside of a text
+        if t[0] in "{[":
+            depth += len(t)
+        elif t[0] in "}]":
+            down = min(len(t), depth - 1) or 1  # one after the other where the outermost ends
+            at = m.start() + down
+            if depth == 1:
+                if start >= 0:
+                    if key in parts:
+                        return None
+                    parts[key] = text[start : m.start()]
+                return parts if not text[at:].strip() else None
+            depth -= down
+        elif depth == 1:
+            if t == "," and start >= 0:
+                if key in parts:
+                    return None
+                parts[key], start = text[start : m.start()], -1
+            elif t == ":" and start < 0:
+                start = at
+            elif start < 0:
+                key = t
+    return None
 
 
 def without_objects(text: str) -> Obj | None:
     """An event without the objects that make it unreadable. The API server writes the body of a patch as it was
-    sent, so whoever sends one can nest it deeper than anybody reads, or give a number of ten thousand digits. What he
-    did, to what and as whom is in the rest."""
-    parts: dict[str, str] = {}
-    depth, key, start, end = 0, "", -1, -1
-    for m in _TOKEN.finditer(text):
-        t = m[0]
-        if t in "{[":
-            depth += 1
-        elif depth == 1 and t in "}," and start >= 0:
-            if key in parts:
-                return None
-            parts[key], start = text[start : m.start()], -1
-        elif depth == 1 and t == ":":
-            start = m.end()
-        elif depth == 1 and start < 0 and t[0] == '"':
-            key = t
-        if t in "}]":
-            depth -= 1
-            if not depth:
-                end = m.end()
-                break
-    if end < 0 or text[end:].strip() or not text.startswith("{"):
+    sent, so whoever sends one can nest it deeper than anybody reads, name a key twice, or give a number of ten
+    thousand digits. What he did, to what and as whom is in the rest."""
+    parts = _members(text) if text.startswith("{") else None
+    if parts is None:
         return None
     event: Obj = {}
     bad = False
     for name, raw in parts.items():
+        body = name in _BODIES
         try:
-            event[str(sanitize.loads_bounded(name))] = sanitize.loads_bounded(raw)
+            event[str(sanitize.loads_bounded(name))] = sanitize.loads_bounded(
+                raw, object_pairs_hook=sanitize.unique_keys if body else None
+            )
         except (ValueError, RecursionError):
-            if name not in ('"requestObject"', '"responseObject"'):
+            if not body:
                 return None
             bad = True
     notes = event.get("annotations")

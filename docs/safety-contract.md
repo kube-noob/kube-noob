@@ -301,7 +301,8 @@ kube-noob calls no model, but the model that calls kube-noob reads its results, 
 
 Where it is applied (found in the code):
 
-- `kube_noob/accounts.py` `read_log` calls `sanitize.loads_bounded`
+- `kube_noob/accounts.py` `events` calls `sanitize.loads_bounded`
+- `kube_noob/accounts.py` `without_objects` calls `sanitize.loads_bounded`
 - `kube_noob/admission.py` `_uid_of` calls `sanitize.loads_bounded`
 - `kube_noob/admission.py` `review_bytes` calls `sanitize.loads_bounded`
 - `kube_noob/alert_report.py` `_str` calls `sanitize.clean`
@@ -376,7 +377,7 @@ Where it is applied (found in the code):
 - `kube_noob/evals/problems.py` `parse` calls `sanitize.safe_load_bounded`
 - `kube_noob/firstseen.py` `_load` calls `sanitize.loads_bounded`
 - `kube_noob/firstseen.py` `report` calls `sanitize.visible`
-- `kube_noob/follow.py` `Follower.line` calls `sanitize.loads_bounded`
+- `kube_noob/follow.py` `text` calls `sanitize.defuse_service_messages`
 - `kube_noob/follow.py` `text` calls `sanitize.visible`
 - `kube_noob/gate.py` `_annotation_data` calls `sanitize.defuse_service_messages`
 - `kube_noob/gate.py` `_annotation_data` calls `sanitize.visible_lines`

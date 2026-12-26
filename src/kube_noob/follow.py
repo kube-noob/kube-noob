@@ -17,6 +17,7 @@ What the client chooses is never trusted to tell two requests apart: the number 
 from __future__ import annotations
 
 import contextlib
+import gzip
 import hashlib
 import json
 import os
@@ -24,11 +25,13 @@ import queue
 import re
 import select
 import signal
+import stat
 import sys
 import threading
 import time
+import zlib
 from collections import OrderedDict
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -70,8 +73,13 @@ class Follower:
     """Holds the rules to one line after the other. ``clock`` counts seconds, and ``wall`` says what time it is."""
 
     def __init__(self, held: Sequence[sigma.Rule], say: Callable[[Obj], None], clock: Callable[[], float],
-                 wall: Callable[[], datetime], window: float = 300, silence: float = 300) -> None:  # fmt: skip
-        self.held = held
+                 wall: Callable[[], datetime], window: float = 300, silence: float = 300,
+                 given: Mapping[str, str] | None = None) -> None:  # fmt: skip
+        self.held, self.given = held, given or {}
+        self.there: set[str] = set()  # the fields that the events have, since a shipper can add some
+        #: Requests of which only the first line came, and when
+        self.waits: OrderedDict[bytes, float] = OrderedDict()
+        self.answers = 0
         self.rules = [r for r in held if not r.unread]
         #: The first line about a request holds neither its object nor its answer, and another one follows it
         self.early = {r.name for r in held if '"stage' in json.dumps(r.detection, default=str)}
@@ -105,7 +113,10 @@ class Follower:
                 one = sigma._shown(item)
                 self.not_read(f"the object of {_short(one['user'], 200)} {one['verb']} {_short(one['what'], 200)}")
             self.events += 1
+            if len(self.there) < 1000:
+                self.there.update(item)
             self.hear(item)
+            self.pair(item)
             self.judge(item)
         for note in notes - self.notes:
             self.notes.add(note)
@@ -147,6 +158,25 @@ class Follower:
             self.late = False
             self.say({"kind": "caught-up"})
 
+    def pair(self, item: Obj) -> None:
+        """A request is judged by the line that has its answer. A policy that leaves those out leaves nothing to
+        judge."""
+        same = _digest(json.dumps([sigma._shown(item), sigma._plain(item.get("requestURI"))]))
+        if item.get("stage") == "RequestReceived":
+            self.waits[same] = self.clock()
+            if len(self.waits) > 10_000:
+                self.waits.popitem(last=False)
+        else:
+            self.answers += 1
+            self.waits.pop(same, None)
+
+    def unanswered(self, now: float) -> None:
+        first = next(iter(self.waits.values()), now)
+        if "unanswered" not in self.notes and (now - first > 2 * _LATE or (self.waits and not self.answers)):
+            self.notes.add("unanswered")
+            self.say({"kind": "part", "what": "the log has requests without what became of them, which are not judged: "
+                      "the audit policy leaves out the stage ResponseComplete"})  # fmt: skip
+
     def judge(self, item: Obj) -> None:
         line = sigma._Line(item)
         early = item.get("stage") == "RequestReceived"
@@ -167,7 +197,7 @@ class Follower:
         one = sigma._shown(item)
         same = (kind, r.name, one["auditID"], one["user"], one["actingAs"], one["verb"], one["time"],
                 sigma._plain(item.get("requestURI")))  # fmt: skip
-        once = hashlib.blake2b(json.dumps(same).encode("utf-8", "replace"), digest_size=16).digest()
+        once = _digest(json.dumps(same))
         if once in self.seen:  # an exec is written when it starts and when it ends
             return
         self.seen[once] = None
@@ -204,12 +234,12 @@ class Follower:
             return
         held.count += 1
         held.event = event
-        name = what if len(key) > 3 else f"{_who(event)} {event['verb']} {what}{_answer(code)}"
+        name = _named(what) if len(key) > 3 else f"{_who(event)} {event['verb']} {_named(what)}{_answer(code)}"
         name = _short(name, 300)
         if len(held.names) < _NAMES:
             held.names[name] = None
         elif name not in held.names and len(held.others) < _OTHERS:
-            held.others.add(hashlib.blake2b(name.encode("utf-8", "replace"), digest_size=16).digest())
+            held.others.add(_digest(name))
 
     # what time brings
 
@@ -219,6 +249,8 @@ class Follower:
             self.told_again(key)
         if self.unread_more and now - self.unread_told >= self.window:
             self.tell_unread()
+        if self.waits and now - next(iter(self.waits.values())) > 2 * _LATE:
+            self.unanswered(now)
         if self.silence and not self.silent and now - self.heard >= self.silence:
             self.silent = self.was_silent = True
             self.say({"kind": "silent", "for": round(now - self.heard)})
@@ -240,20 +272,23 @@ class Follower:
         for key in list(self.again):
             self.told_again(key)
         self.tell_unread()
+        self.unanswered(self.clock())
         self.say({"kind": "end", "events": self.events, "unread": self.unread, "fired": self._each(self.fired),
                   "blind": self._each(self.blind), "late": self.late, "silent": self.was_silent})  # fmt: skip
         if self.fired:
             return 1
         known = not (self.unread or self.blind or self.late or self.was_silent or self.notes)
-        return 0 if known and self.events and not not_run(self.held) else 5
+        dead = any(r.unread or sigma._dead(r, self.given, self.there) for r in self.held)
+        return 0 if known and self.events and not dead else 5
 
     def _each(self, counts: dict[str, int]) -> list[Obj]:
         return [{"rule": r.name, "title": r.title, "count": counts[r.name]} for r in self.rules if r.name in counts]
 
 
 def not_run(held: Iterable[sigma.Rule]) -> list[str]:
-    return [f"{r.title}: {r.unread}" for r in held if r.unread] + [
-        f"{r.title} can never fire: {'; '.join(r.dead[:3])}" for r in held if not r.unread and r.dead]  # fmt: skip
+    out = [f"{r.title}: {r.unread}" for r in held if r.unread]
+    return out + [f"{r.title} can never fire, unless your log has more fields: {'; '.join(r.dead[:3])}"
+                  for r in held if not r.unread and r.dead]  # fmt: skip
 
 
 # ------------------------------------------------------------------------------------------------- where it is read
@@ -269,6 +304,7 @@ class Source:
         self.stop, self.quit = threading.Event(), threading.Event()
         self.at = self.left = 0
         self.past: set[tuple[int, int, int]] = set()
+        self.names: set[str] = set()
         if path != "-":
             where = Path(path)
             if not where.is_file():
@@ -279,7 +315,8 @@ class Source:
                 raise ConfigError(f"{path} cannot be read: {exc.strerror}") from exc
             self.at = _line_start(self.fd)
             self.mark = os.pread(self.fd, min(_MARK, self.at), self.at - min(_MARK, self.at))
-            self.past = {_mark(s) for _, s in self._others()}
+            with contextlib.suppress(OSError):  # who may read the log and not its folder is told when it changes
+                self.past = {_mark(s) for _, s in self._others()}
         self.thread = threading.Thread(target=self._pipe if path == "-" else self._file, daemon=True)
 
     def start(self) -> None:
@@ -316,9 +353,11 @@ class Source:
         part, after = bytearray(), 0
         try:
             number = sys.stdin.fileno()
-            while not self.quit.is_set() and after < 1 << 20:  # no pipe holds more
+            file = stat.S_ISREG(os.fstat(number).st_mode)
+            while not self.quit.is_set() and (file or after < 1 << 20):  # no pipe holds more, unless root says so
                 if not select.select([number], [], [], self.poll)[0]:
                     if self.stop.is_set():
+                        part.clear()
                         break
                     continue
                 piece = os.read(number, 1 << 20)
@@ -326,6 +365,8 @@ class Source:
                     break
                 after += len(piece) if self.stop.is_set() else 0
                 self.lines(part, piece)
+            else:
+                part.clear()  # it was ended in the middle of a line that is being written
         except (OSError, ValueError) as exc:
             self.put(("broken", f"the log cannot be read any more: {exc}"))
         self.rest(part)
@@ -366,10 +407,13 @@ class Source:
                 mark = piece[-_MARK:]
             mine = os.fstat(fd)
             if there is not None and (there.st_ino, there.st_dev) != (mine.st_ino, mine.st_dev):
+                new = -1
                 try:
                     new = os.open(self.path, os.O_RDONLY)
-                    between, lost = self._between(mine, os.fstat(new))
+                    between, lost = self._between(mine, os.fstat(new), os.pread(fd, _MARK, 0))
                 except OSError as exc:
+                    if new >= 0:
+                        os.close(new)
                     if not told:
                         self.put(("broken", f"the new file cannot be read: {exc.strerror}"))
                     told = True
@@ -382,8 +426,8 @@ class Source:
                     os.close(fd)
                     self.past.add(_mark(mine))
                     self.put(("changed", "the log goes on in a new file"))
-                    for name in between:
-                        self._whole(name)
+                    for held in between:
+                        self._whole(held)
                     for what in lost:
                         self.put(("broken", what))
                     fd, at, mark = new, 0, b""
@@ -393,30 +437,51 @@ class Source:
             self.stop.wait(self.poll)
         if self.quit.is_set():
             self.left += os.fstat(fd).st_size > at
-        self.rest(part)
         os.close(fd)
 
-    def _between(self, old: os.stat_result, new: os.stat_result) -> tuple[list[Path] | None, list[str]]:
-        """The files that were begun and filled since the last look, in their order, and what cannot be read of them.
-        None where the log changed once more meanwhile."""
-        found, lost, gone = [], [], True
-        around = list(self._others())
+    def _between(self, old: os.stat_result, new: os.stat_result, head: bytes) -> tuple[list[Any] | None, list[str]]:
+        """The files that were begun and filled since the last look, open and in their order, and what is lost. None
+        where the log changed once more meanwhile. ``head`` is how the file that was just read to its end begins."""
+        found: list[tuple[int, str, Any]] = []
+        lost, packed = [], False
+        try:
+            around = list(self._others())
+        except OSError as exc:
+            around = []
+            lost.append(f"its folder cannot be listed ({exc.strerror}), so a file that came and went is not seen")
         now = os.stat(self.path)
         if (now.st_ino, now.st_dev) != (new.st_ino, new.st_dev):
             return None, []
+        plain = {x.name for x, _ in around}
+        self.names |= {x.name for x, s in around if (s.st_ino, s.st_dev) == (old.st_ino, old.st_dev)}
         for x, s in around:
-            if (s.st_ino, s.st_dev) == (old.st_ino, old.st_dev):
-                gone = False
-            elif ((s.st_ino, s.st_dev) != (new.st_ino, new.st_dev) and s.st_mtime_ns >= old.st_mtime_ns
-                  and _mark(s) not in self.past):  # fmt: skip
-                if x.suffix in (".gz", ".zst", ".bz2", ".xz"):
-                    lost.append(f"{x.name} was filled and packed before it was read: give it to --log without --follow")
+            if (s.st_ino, s.st_dev) in ((old.st_ino, old.st_dev), (new.st_ino, new.st_dev)):
+                continue
+            if s.st_mtime_ns < old.st_mtime_ns or _mark(s) in self.past:
+                continue
+            is_packed = x.suffix in (".gz", ".zst", ".bz2", ".xz")
+            if is_packed and x.stem in plain | self.names:
+                continue  # its plain file is read, or was
+            try:
+                if x.suffix == ".gz":
+                    with gzip.open(x) as f:
+                        if f.read(_MARK) == head:
+                            packed = True
+                            self.names.add(x.stem)
+                            continue
+                    found.append((s.st_mtime_ns, x.name, gzip.open(x)))  # noqa: SIM115 -- `_whole` closes it
+                    self.names.add(x.stem)
+                elif is_packed:
+                    raise OSError("this reads no such file")
                 else:
-                    found.append((s.st_mtime_ns, x))
-                self.past.add(_mark(s))
-        if gone and not found and not lost:
-            lost.append("the old file is gone, and another one may have come and gone after it")
-        return [x for _, x in sorted(found)], lost
+                    found.append((s.st_mtime_ns, x.name, x.open("rb")))
+                    self.names.add(x.name)
+            except (OSError, EOFError, zlib.error) as exc:
+                lost.append(f"{x.name} was filled and is gone or packed before it was read: {exc}")
+            self.past.add(_mark(s))
+        if not old.st_nlink and not packed:
+            lost.append("the old file was deleted, and another one may have come and gone after it")
+        return [f for _, _, f in sorted(found, key=lambda x: x[:2])], lost
 
     def _others(self) -> Iterable[tuple[Path, os.stat_result]]:
         """The files that were this log once, as the API server and logrotate name them."""
@@ -427,13 +492,21 @@ class Source:
                 with contextlib.suppress(OSError):  # an old one that is taken away
                     yield x, x.stat()
 
-    def _whole(self, name: Path) -> None:
+    def _whole(self, f: Any) -> None:
         part = bytearray()
-        with name.open("rb") as f:
+        try:
             while not self.quit.is_set() and (piece := f.read(1 << 20)):
                 self.lines(part, piece)
             self.left += bool(self.quit.is_set() and f.read(1))
+        except (OSError, EOFError, zlib.error) as exc:
+            self.put(("broken", f"a file of the log cannot be read to its end: {exc}"))
+        finally:
+            f.close()
         self.rest(part)
+
+
+def _digest(text: str) -> bytes:
+    return hashlib.sha256(text.encode("utf-8", "replace")).digest()[:16]
 
 
 def _mark(s: os.stat_result) -> tuple[int, int, int]:
@@ -543,7 +616,7 @@ def text(x: Obj) -> str:
 
 def _quoted(name: str) -> str:
     """A name that could pass for more of the line is told apart from it."""
-    return json.dumps(name, ensure_ascii=False) if re.search(r'[\s"]', name) else name
+    return json.dumps(name, ensure_ascii=False) if re.search(r'[\s",]', name) else name
 
 
 def _who(x: Obj) -> str:
@@ -554,9 +627,13 @@ def _answer(code: int | None) -> str:
     return f", refused with {code}" if code is not None and code >= _REFUSED else ""
 
 
+def _named(what: str) -> str:
+    of, _, name = what.partition(" ")
+    return f"{of} {_quoted(name)}" if name else of
+
+
 def _deed(x: Obj) -> str:
-    of, _, name = x["what"].partition(" ")
-    what = _short(f"{of} {_quoted(name)}" if name else of, 300)
+    what = _short(_named(x["what"]), 300)
     return f"{_who(x)} {x['verb']} {what}" + (f" from {x['from']}" if x["from"] else "") + _answer(x["code"])
 
 

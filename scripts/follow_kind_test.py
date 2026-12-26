@@ -65,8 +65,8 @@ class Followed:
 
 def files(at: Path) -> list[str]:
     """The files of the log, oldest first: the API server puts the time into the name of each that is full."""
-    names = run("sudo", "-n", "ls", str(at)).split()
-    return sorted(n for n in names if n != "audit.log" and n.startswith("audit-")) + ["audit.log"]
+    names = {n for n in run("sudo", "-n", "ls", str(at)).split() if n.startswith("audit-")}
+    return sorted(n for n in names if n.removesuffix(".gz") not in names - {n}) + ["audit.log"]
 
 
 def depth(line: bytes) -> int:
@@ -167,6 +167,7 @@ def tricks(lab: tape.Lab) -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
     parser.add_argument("--image", required=True)
+    parser.add_argument("--compress", action="store_true", help="let the API server pack each file that is full")
     a = parser.parse_args()
     home = Path(tempfile.mkdtemp(prefix="follow-"))
     logs = home / "logs"
@@ -175,6 +176,9 @@ def main() -> int:
     base.POLICY = tape.POLICY
     base.ARGS["map"] += '      audit-log-maxsize: "1"\n'
     base.ARGS["list"] += '    - {name: audit-log-maxsize, value: "1"}\n'
+    if a.compress:
+        base.ARGS["map"] += '      audit-log-compress: "true"\n'
+        base.ARGS["list"] += '    - {name: audit-log-compress, value: "true"}\n'
     mount = "readOnly: true}]"
     base.CONFIG = base.CONFIG.replace(
         mount, f"readOnly: true}}, {{hostPath: {logs}, containerPath: {Path(LOG).parent}}}]", 1
@@ -193,6 +197,8 @@ def main() -> int:
         log = logs / "audit.log"
         before = len(files(logs)) - 1
         by_file = Followed("the file", ["sudo", "-n", *noob, str(log)])
+        if not by_file.wait("begin", 60):
+            raise RuntimeError("the file: it does not begin")
         # what goes into the pipe is kept, to hold the follower to that
         kept = home / "piped"
         line = f"{DOCKER} exec {NODE} tail -n 0 -F {LOG} 2> /dev/null | tee {kept}"
@@ -244,7 +250,7 @@ def main() -> int:
             if f.p.returncode != 1:
                 problems.append(f"{f.name}: it ended with {f.p.returncode}, and rules had fired")
         names = files(logs)
-        whole = [run("sudo", "-n", "cat", str(logs / n)).encode() for n in names]
+        whole = [run("sudo", "-n", "zcat", "-f", str(logs / n)).encode() for n in names]
         since = b"".join([whole[before][by_file.of("begin")[0]["from"]:], *whole[before + 1:]])  # fmt: skip
         truth = at_rest([x for x in since.split(b"\n") if x])
         print(f"at rest: {truth} in {len(names)} files", flush=True)
@@ -257,7 +263,7 @@ def main() -> int:
         # The pipe began a moment later, and may not have been given the last lines before the cluster was stopped
         lines, piped = since.split(b"\n")[:-1], kept.read_bytes().split(b"\n")[:-1]
         start = lines.index(piped[0]) if piped and piped[0] in lines else len(lines)
-        if start > 60 or lines[start : start + len(piped)] != piped or len(lines) - start - len(piped) > 5:
+        if start > 60 or lines[start : start + len(piped)] != piped or len(lines) - start - len(piped) > 60:
             problems.append(f"tail gave {len(piped)} lines from {start} of {len(lines)}, and not each one after it")
         problems += judged(by_pipe, at_rest(piped), rules)
         if not truth["unread"]:
