@@ -1,0 +1,72 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 940 533" width="940" height="533" role="img" aria-labelledby="t d">
+<title id="t">kube-noob stops a namespace from being deleted</title>
+<desc id="d"># Your coding agent wants to tidy up. It is about to run:; kubectl delete ns shop; # kube-noob is asked first. It decides by rules, offline, and never runs the command.; kube-noob verify --command 'kubectl delete ns shop'; kube-noob verify: not-determined; not determined: «kubectl delete ns shop»: deletes objects; verify reads no cluster, so what; that changes is not known; # Not sure is never a yes: the hook asks you before it runs. What would it take down?; kube-noob plan -f cluster.yaml --complete 'kubectl delete ns shop'; kube-noob plan: deny; breaks:; - Service shop/web is deleted while 3 pods answer on it; - Service shop/db is deleted while 1 pod answers on it; - Ingress shop/web (shop.example.com) sends traffic to web; stops:; - namespace shop loses 4 running pods in 2 workloads; deletes:; - namespace shop and everything in it</desc>
+<style>
+text{font:15px ui-monospace,SFMono-Regular,Menlo,Consolas,'Liberation Mono',monospace;white-space:pre}
+.l{opacity:0;animation:show 20s linear infinite both}
+@media (prefers-reduced-motion:reduce){.l{animation:none!important;opacity:1}}
+@keyframes l0{0%,1.50%{opacity:0}1.90%,98%{opacity:1}100%{opacity:0}}
+.l0{animation-name:l0}
+@keyframes l1{0%,6.00%{opacity:0}6.40%,98%{opacity:1}100%{opacity:0}}
+.l1{animation-name:l1}
+@keyframes l2{0%,15.00%{opacity:0}15.40%,98%{opacity:1}100%{opacity:0}}
+.l2{animation-name:l2}
+@keyframes l3{0%,21.00%{opacity:0}21.40%,98%{opacity:1}100%{opacity:0}}
+.l3{animation-name:l3}
+@keyframes l4{0%,27.00%{opacity:0}27.40%,98%{opacity:1}100%{opacity:0}}
+.l4{animation-name:l4}
+@keyframes l5{0%,28.50%{opacity:0}28.90%,98%{opacity:1}100%{opacity:0}}
+.l5{animation-name:l5}
+@keyframes l6{0%,29.00%{opacity:0}29.40%,98%{opacity:1}100%{opacity:0}}
+.l6{animation-name:l6}
+@keyframes l7{0%,40.00%{opacity:0}40.40%,98%{opacity:1}100%{opacity:0}}
+.l7{animation-name:l7}
+@keyframes l8{0%,44.50%{opacity:0}44.90%,98%{opacity:1}100%{opacity:0}}
+.l8{animation-name:l8}
+@keyframes l9{0%,52.00%{opacity:0}52.40%,98%{opacity:1}100%{opacity:0}}
+.l9{animation-name:l9}
+@keyframes l10{0%,53.75%{opacity:0}54.15%,98%{opacity:1}100%{opacity:0}}
+.l10{animation-name:l10}
+@keyframes l11{0%,55.50%{opacity:0}55.90%,98%{opacity:1}100%{opacity:0}}
+.l11{animation-name:l11}
+@keyframes l12{0%,57.25%{opacity:0}57.65%,98%{opacity:1}100%{opacity:0}}
+.l12{animation-name:l12}
+@keyframes l13{0%,59.00%{opacity:0}59.40%,98%{opacity:1}100%{opacity:0}}
+.l13{animation-name:l13}
+@keyframes l14{0%,60.75%{opacity:0}61.15%,98%{opacity:1}100%{opacity:0}}
+.l14{animation-name:l14}
+@keyframes l15{0%,62.50%{opacity:0}62.90%,98%{opacity:1}100%{opacity:0}}
+.l15{animation-name:l15}
+@keyframes l16{0%,64.25%{opacity:0}64.65%,98%{opacity:1}100%{opacity:0}}
+.l16{animation-name:l16}
+@keyframes l17{0%,66.00%{opacity:0}66.40%,98%{opacity:1}100%{opacity:0}}
+.l17{animation-name:l17}
+@keyframes l18{0%,67.75%{opacity:0}68.15%,98%{opacity:1}100%{opacity:0}}
+.l18{animation-name:l18}
+</style>
+<rect width="940" height="533" rx="12" fill="#081626"/>
+<rect width="940" height="40" rx="12" fill="#0D2036"/>
+<circle cx="24" cy="20" r="6" fill="#F87171"/>
+<circle cx="44" cy="20" r="6" fill="#FBBF24"/>
+<circle cx="64" cy="20" r="6" fill="#43E97B"/>
+<text x="470" y="25" text-anchor="middle" fill="#93A3B8">an example cluster: one website and its database</text>
+<text class="l l0" x="28" y="74" fill="#93A3B8"># Your coding agent wants to tidy up. It is about to run:</text>
+<text class="l l1" x="28" y="97" fill="#E8EEF7"><tspan fill="#43E97B">$ </tspan>kubectl delete ns shop</text>
+<text class="l l2" x="28" y="120" fill="#93A3B8"># kube-noob is asked first. It decides by rules, offline, and never runs the command.</text>
+<text class="l l3" x="28" y="143" fill="#E8EEF7"><tspan fill="#43E97B">$ </tspan>kube-noob verify --command 'kubectl delete ns shop'</text>
+<text class="l l4" x="28" y="166" fill="#FBBF24">kube-noob verify: not-determined</text>
+<text class="l l5" x="28" y="189" fill="#FBBF24">  not determined: «kubectl delete ns shop»: deletes objects; verify reads no cluster, so what</text>
+<text class="l l6" x="28" y="212" fill="#FBBF24">    that changes is not known</text>
+<text class="l l7" x="28" y="235" fill="#93A3B8"># Not sure is never a yes: the hook asks you before it runs. What would it take down?</text>
+<text class="l l8" x="28" y="258" fill="#E8EEF7"><tspan fill="#43E97B">$ </tspan>kube-noob plan -f cluster.yaml --complete 'kubectl delete ns shop'</text>
+<text class="l l9" x="28" y="281" fill="#FECACA">kube-noob plan: deny</text>
+<text class="l l10" x="28" y="304" fill="#FECACA">breaks:</text>
+<text class="l l11" x="28" y="327" fill="#FECACA">  - Service shop/web is deleted while 3 pods answer on it</text>
+<text class="l l12" x="28" y="350" fill="#FECACA">  - Service shop/db is deleted while 1 pod answers on it</text>
+<text class="l l13" x="28" y="373" fill="#FECACA">  - Ingress shop/web (shop.example.com) sends traffic to web</text>
+<text class="l l14" x="28" y="396" fill="#FECACA">stops:</text>
+<text class="l l15" x="28" y="419" fill="#FECACA">  - namespace shop loses 4 running pods in 2 workloads</text>
+<text class="l l16" x="28" y="442" fill="#FECACA">deletes:</text>
+<text class="l l17" x="28" y="465" fill="#FECACA">  - namespace shop and everything in it</text>
+<text class="l l18" x="28" y="488" fill="#FECACA">  ...</text>
+</svg>

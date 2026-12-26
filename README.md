@@ -14,6 +14,10 @@
 **No AI inside. Works with yours.** Before your coding agent changes a Kubernetes or OpenShift cluster, kube-noob
 answers allow, deny or "I can't tell". It decides by rules, offline, and never runs the command.
 
+<p align="center">
+  <img src="https://raw.githubusercontent.com/kube-noob/kube-noob/main/docs/brand/readme-recording.svg" alt="An agent is about to run kubectl delete ns shop. kube-noob verify is not sure, so the hook asks. kube-noob plan says deny: 2 Services, an Ingress and 4 running pods would go." width="820">
+</p>
+
 ```bash
 kube-noob hook install --write
 kube-noob verify --command 'kubectl delete ns shop'
