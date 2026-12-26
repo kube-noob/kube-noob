@@ -99,6 +99,11 @@ class Alert:
     touched: str = ""
     #: When its container was started
     start: datetime | None = None
+    #: When its pod was made, the one of that name that was there then. Who made that himself, and who made it so: he,
+    #: or whoever made its workload or changed it before that
+    born: datetime | None = None
+    own: Entry | None = None
+    made: Entry | None = None
 
 
 @dataclass
@@ -224,17 +229,18 @@ def read(lines: Iterable[str]) -> Alerts:
         if a.pod is None and (b := where.get(a.container)):
             a.pod, a.workload = b.pod, b.workload
     out.held.sort(key=lambda a: (a.at is None, a.at.timestamp() if a.at else 0.0))
-    groups: dict[tuple[str, str], tuple[Alert, set[str]]] = {}
+    groups: dict[tuple[str, str], tuple[Alert, set[tuple[str, str]]]] = {}
     for a in out.held:  # Falco gives a process no number: two rules on one line at one time tell of one process
         if a.top or a.entry is None or a.at is None:
             continue
-        first, rules = groups.get((a.container, a.line), (a, {a.rule}))
-        if first is a or a.rule in rules or not first.at or a.at - first.at > _BEFORE:
-            groups[a.container, a.line] = a, {a.rule}
+        told = a.rule, a.touched
+        first, seen = groups.get((a.container, a.line), (a, {told}))
+        if first is a or told in seen or not first.at or a.at - first.at > _BEFORE:
+            groups[a.container, a.line] = a, {told}
             a.top, a.began = f"{a.container} {a.line} {a.at} {len(out.put)}", a.at
             out.put.append(a)
         else:
-            rules.add(a.rule)
+            seen.add(told)
             a.top, a.began = first.top, first.began
     return out
 
@@ -309,6 +315,8 @@ class Entry:
     #: When it ended, of what lasts, and whether the log has no end of it
     end: datetime | None = None
     open: bool = False
+    #: The Secrets that hold the token, of the old kind
+    secrets: tuple[str, ...] = ()
 
     @property
     def login(self) -> leftbehind.Login:
@@ -335,9 +343,8 @@ class Log:
     """What the audit log says of pods."""
 
     went: list[Entry] = field(default_factory=list)
-    #: When each pod was made, and by whom if it was somebody and no controller
-    born: dict[Pod, datetime] = field(default_factory=dict)
-    maker: dict[Pod, Entry] = field(default_factory=dict)
+    #: When each pod was made, once or again under its name, and by whom if it was somebody and no controller
+    born: dict[Pod, list[tuple[datetime, Entry | None]]] = field(default_factory=lambda: defaultdict(list))
     #: Who made the workloads of that name or changed what their pods are, by the time
     workloads: dict[Pod, list[Entry]] = field(default_factory=lambda: defaultdict(list))
     #: The pods whose token was used for something that leads on, and since when
@@ -355,7 +362,8 @@ def _asked(e: runtime.Event, item: Obj, when: datetime, pod: Pod, what: str, nam
     ns = who.removeprefix(_ACCOUNT).partition(":")[0]
     return Entry(when, pod, _command(" ".join(v for k, v in query if k == "command")), who, e.source,
                  leftbehind._token(item), (ns, e.token[1]) if e.token[1] and who.startswith(_ACCOUNT) else None, what,
-                 frozenset([*names, *(v for k, v in query if k == "container")]))  # fmt: skip
+                 frozenset([*names, *(v for k, v in query if k == "container")]), secrets=tuple(sorted(
+                     {f"{ns}/{x}" for n in leftbehind._OLD if (x := leftbehind._notes(item).get(n))})))  # fmt: skip
 
 
 def _by_controller(who: str, item: Obj) -> bool:
@@ -381,6 +389,7 @@ def read_log(lines: Iterable[str]) -> Log:
     """One look at the audit log, which keeps what the rest needs: most of a log is reads that lead nowhere."""
     out = Log()
     seen: dict[tuple[str, str], Entry] = {}
+    binds: dict[Pod, list[tuple[datetime, Entry | None]]] = defaultdict(list)
     leads = False
 
     def each(e: runtime.Event, item: Obj) -> None:
@@ -410,9 +419,8 @@ def read_log(lines: Iterable[str]) -> Log:
                 out.workloads[pod].append(_asked(e, item, when, pod, "made" if new else "changed"))
         elif (e.group, e.resource) == ("", "pods") and name:
             if e.verb == "create" and e.sub in ("", "binding"):
-                out.born[pod] = min(when, out.born.get(pod, when))
-                if not e.sub and not _by_controller(who, item):
-                    out.maker.setdefault(pod, _asked(e, item, when, pod, "made"))
+                mine = not e.sub and not _by_controller(who, item)
+                (binds if e.sub else out.born)[pod].append((when, _asked(e, item, when, pod, "made") if mine else None))
             if e.sub in _CONNECTS and (e.sub != "ephemeralcontainers" or writes):
                 held = leftbehind._dicts(leftbehind._at(item, "requestObject", "spec", "ephemeralContainers"))
                 names = [str(c["name"]) for c in held if isinstance(c.get("name"), str)]
@@ -432,6 +440,10 @@ def read_log(lines: Iterable[str]) -> Log:
 
     out.held = accounts.read_log(told(), each)
     out.went = sorted(seen.values(), key=lambda x: x.at)
+    for pod, times in binds.items():  # one that was made without a name has it when it gets its node
+        out.born[pod] += [x for x in times if not any(abs(x[0] - y[0]) <= _POD_START for y in out.born[pod])]
+    for held in out.born.values():
+        held.sort(key=lambda x: x[0])
     return out
 
 
@@ -450,6 +462,8 @@ class Incident:
     went: list[Entry] = field(default_factory=list)
     #: Who made the pod or its workload, where the log has that
     made: Entry | None = None
+    #: Whether more processes began than there are requests for them, or two asked for the same
+    unclear: bool = False
     #: Why others are in it
     joined: list[str] = field(default_factory=list)
     maybe: list[str] = field(default_factory=list)
@@ -494,20 +508,38 @@ def _name(pod: Pod | None) -> str:
     return "/".join(x for x in pod if x) if pod else "no pod that it names"
 
 
-def _workload(a: Alert, log: Log) -> str:
+def _workload(a: Alert) -> str:
     """What a pod is one of. A pod that somebody made himself is one of nothing, whatever he calls it."""
     if a.pod is None:
         return f"node {a.node}" if a.node else a.container[:12] or "nothing that it names"
     of, _, name = a.workload.partition(" ")
-    if a.pod in log.maker or of == "Pod":
+    if a.own or of == "Pod":
         return _name(a.pod)
     return f"{a.pod[0]}/{name or re.sub(r'-[0-9]{8,}$', '', _ENDS.sub('', a.pod[1]))}"
 
 
-def _signature(a: Alert, log: Log) -> tuple[str, ...]:
+def _signature(a: Alert) -> tuple[str, ...]:
     """What a program does, so that the same can be told from something new."""
-    kind = "Pod" if a.pod in log.maker else a.workload.partition(" ")[0]
-    return (_workload(a, log), kind, a.name, a.image, a.rule, a.line, " ".join(a.entry or ()), a.touched)
+    kind = "Pod" if a.own else a.workload.partition(" ")[0]
+    return (_workload(a), kind, a.name, a.image, a.rule, a.line, " ".join(a.entry or ()), a.touched)
+
+
+def _origins(alerts: Iterable[Alert], log: Log) -> None:
+    """Which pod of its name each alert is of, and who made it so. A StatefulSet uses its names again and again."""
+    known: dict[tuple[Any, ...], tuple[datetime | None, Entry | None, Entry | None]] = {}
+    for a in alerts:
+        when = a.start or a.at
+        if a.pod is None or when is None:
+            continue
+        lives = log.born.get(a.pod, [])
+        n = bisect.bisect_right(lives, when + _BEFORE, key=lambda x: x[0])
+        key = a.pod, n, a.workload, None if n else when
+        if key not in known:
+            born, a.own = lives[n - 1] if n else (None, None)
+            held = log.workloads.get((a.pod[0], _workload(a).partition("/")[2]), []) if a.own is None else []
+            by = [e for e in held if e.at <= (born or when) + _BEFORE]
+            known[key] = born, a.own, a.own or max(by, key=lambda e: e.at, default=None)
+        a.born, a.own, a.made = known[key]
 
 
 def _matches(a: Alert, e: Entry) -> bool:
@@ -582,47 +614,31 @@ def _whose(
     return out, unclear
 
 
-def _habits(alerts: Sequence[Alert], log: Log, into: _Into) -> set[tuple[str, ...]]:
+def _habits(alerts: Sequence[Alert], into: _Into) -> set[tuple[str, ...]]:
     """What programs do since they were started: in every container that does it, it began right after its start and
     before anybody was in there."""
-    first: dict[tuple[tuple[str, ...], Pod | None, str], Alert] = {}
+    first: dict[tuple[tuple[str, ...], Pod | None, str, datetime | None], Alert] = {}
     for a in alerts:
         if a.entered is False and a.pod and a.at:  # a sensor that does not say it may tell of a command
-            first.setdefault((_signature(a, log), a.pod, a.container), a)
+            first.setdefault((_signature(a), a.pod, a.container, a.born), a)
     out: dict[tuple[str, ...], bool] = {}
-    for (what, pod, _), a in first.items():
-        start, longest = (a.start, _START) if a.start else (log.born.get(pod or ("", "")), _POD_START)
+    for (what, pod, _, _), a in first.items():
+        start, longest = (a.start, _START) if a.start else (a.born, _POD_START)
         soon = a.at is not None and start is not None and -_BEFORE <= a.at - start <= longest
         alone = soon and not into.between(pod, start and start - _BEFORE, a.at)
         out[what] = out.get(what, True) and bool(alone)
     return {what for what, so in out.items() if so}
 
 
-def _made(a: Alert, log: Log) -> Entry | None:
-    """Who made the pod of an alert, or its workload as it was when that pod was made."""
-    if a.pod is None or a.pod in log.maker:
-        return log.maker.get(a.pod) if a.pod else None
-    held = log.workloads.get((a.pod[0], _workload(a, log).partition("/")[2]), [])
-    born = log.born.get(a.pod) or a.start or a.at
-    return max((e for e in held if born is None or e.at <= born + _BEFORE), key=lambda e: e.at, default=None)
-
-
 def _by_way_in(alerts: Alerts, log: Log) -> list[Incident]:
+    _origins(alerts.held, log)
     into, nodes = _Into(log.went), _Into(e for e in log.went if e.what == "node")
-    (whose, unclear), habits = _whose(alerts.put, into), _habits(alerts.held, log, into)
+    (whose, unclear), habits = _whose(alerts.put, into), _habits(alerts.held, into)
     boxes: dict[tuple[Pod, str], dict[leftbehind.Login, Entry]] = defaultdict(dict)
     for e in log.went:
         if e.what == "ephemeralcontainers":
             for name in e.names:
                 boxes[e.pod, name][e.login] = e
-    makers: dict[tuple[Any, ...], Entry | None] = {}
-
-    def maker(a: Alert) -> Entry | None:
-        key = a.pod, a.workload, a.start or (None if a.pod in log.born else a.at)
-        if key not in makers:
-            makers[key] = _made(a, log)
-        return makers[key]
-
     held: dict[tuple[Any, ...], Incident] = {}
     for n, a in enumerate(alerts.held):
         if not n % 1024:
@@ -631,24 +647,25 @@ def _by_way_in(alerts: Alerts, log: Log) -> list[Incident]:
         box = boxes.get((a.pod, a.name), {}) if a.pod and a.name else {}
         if by is None and len(box) == 1 and a.entered is not True:  # a container that he put there
             by = next(iter(box.values()))
-        what, made = _signature(a, log), maker(a)
+        what, made = _signature(a), a.made and (a.made.user, a.made.source)
         if by is not None:
             one = held.setdefault(("login", by.login), Incident("login", [], a.pod))
             if by not in one.went:
                 one.went.append(by)
         elif what in habits and not box:
-            one = held.setdefault(("habit", what[:2], made and made.user), Incident("habit", [], a.pod))
+            one = held.setdefault(("habit", what[:2], made), Incident("habit", [], a.pod))
         else:
             kind = (
                 "entered" if a.entered or (a.pod, a.top) in unclear else "inside" if a.entered is False else "unknown"
             )
-            one = held.setdefault((kind, a.pod or a.node or a.container), Incident(kind, [], a.pod))
+            one = held.setdefault((kind, a.pod or a.node or a.container, made), Incident(kind, [], a.pod))
+            one.unclear = one.unclear or (a.pod, a.top) in unclear
             for x in [*box.values(), *into.near(one, a.pod, a.at), *nodes.near(one, ("", a.node), a.at)]:
                 if kind != "inside" or x.what != "exec":  # a command in a pod is no part of its program
                     one.was_there(x)
         one.alerts.append(a)
         if by is None and one.made is None:
-            one.made = made
+            one.made = a.made
     return list(held.values())
 
 
@@ -671,14 +688,17 @@ def _trail(i: Incident, log: Log) -> leftbehind.Trail | None:
     return leftbehind.follow(who, lambda: log.lines, since)
 
 
-def _his(t: leftbehind.Trail, e: Entry) -> tuple[leftbehind.Login, leftbehind._Got] | None:
-    """The login of a trail with which somebody went into a pod."""
+def _his(t: leftbehind.Trail, e: Entry, slack: timedelta = _BEFORE) -> tuple[leftbehind.Login, leftbehind._Got] | None:
+    """The login of a trail with which something was asked for."""
     asked = [e.login, leftbehind.Login("user", e.user, e.source), leftbehind.Login("user", e.user)]
     if e.of:
         asked += [leftbehind.Login("pod", _name(e.of)), *leftbehind._Names(t.logins).of(*e.of)]
+    for secret in e.secrets:
+        ns = secret.partition("/")[0]
+        asked += [leftbehind.Login("secret", secret), leftbehind.Login("secrets", ns), leftbehind.Login("secrets", "*")]
     for login in asked:
         for got in t.logins.get(login, ()):
-            if got.since is None or e.at >= got.since - _BEFORE:
+            if got.since is None or e.at >= got.since - slack:
                 return login, got
     return None
 
@@ -708,15 +728,16 @@ def _reaches(t: leftbehind.Trail, root: Incident, one: Incident, log: Log) -> tu
             return f"{_name(e.pod)} was entered with {login}{how}", sure
         return None
     past = one.kind == "entered"  # somebody went into it on its node, and that may be anybody
-    for pod in one.pods:
-        thing = t.things.get(("", "pods", *pod))
-        if thing is not None and thing.made:
-            by = log.maker.get(pod)
-            return f"{by.who if by else thing.by} made pod {_name(pod)}", thing.sure and not past
-        for login in leftbehind._Names(t.logins).of(*pod):
+    if one.made:
+        # What a login made before it went in somewhere is told apart from this.
+        if (his := _his(t, one.made, timedelta())) is None:
+            return None
+        return f"{one.made.who} {one.made.what} {_name(one.made.pod)}", his[1].sure and not past
+    for a in one.alerts:  # a pod whose workload got its name from the API server
+        for login in leftbehind._Names(t.logins).of(*a.pod) if a.pod else ():
             got = t.logins[login][0]
-            if got.since and pod in log.born and log.born[pod] >= got.since - _BEFORE:
-                return f"pod {_name(pod)} is of {login.what}, which {got.by} made", got.sure and not past
+            if got.since and a.born and a.born >= got.since - _BEFORE:
+                return f"pod {_name(a.pod)} is of {login.what}, which {got.by} made", got.sure and not past
     return None
 
 
@@ -735,9 +756,9 @@ def join(alerts: Alerts, lines: Iterable[str] | None) -> Found:
     alike: dict[tuple[Any, ...], Incident] = {}
     out: list[Incident] = []
     for i in held:  # what each pod of a workload does by itself
-        what = tuple(sorted({_signature(a, log) for a in i.alerts}))
+        what = tuple(sorted({_signature(a) for a in i.alerts}))
         alone = i.kind in ("inside", "unknown") and i.pod and not i.beside
-        same = alike.setdefault((i.kind, i.made and i.made.user, what), i) if alone else i
+        same = alike.setdefault((i.kind, i.made and (i.made.user, i.made.source), what), i) if alone else i
         if same is i:
             out.append(i)
         else:
@@ -787,9 +808,11 @@ _LIMITS = [
 
 
 def _title(i: Incident, log: Log) -> str:
-    where = _workload(i.alerts[0], log)
+    where = _workload(i.alerts[0])
     if i.kind == "login":
         return f"{i.went[0].who} went into {_name(i.went[0].pod)}"
+    if i.kind == "entered" and i.unclear:
+        return f"somebody went into {_name(i.pod)}, and it may have been more than one"
     if i.kind == "entered":
         return f"somebody went into {_name(i.pod)}, and no request that is given says who"
     made = f", which {i.made.who} {i.made.what}," if i.made else ""
@@ -815,7 +838,7 @@ def _story(i: Incident, log: Log) -> list[Obj]:
         key = a.rule, a.pod, a.name, a.line, a.touched
         if key not in held:
             of = f" ({a.touched[:_TEXT]})" if a.touched else ""
-            where = _name(a.pod) if a.pod else _workload(a, log)
+            where = _name(a.pod) if a.pod else _workload(a)
             held[key] = {"time": leftbehind._said(a.at), "count": 0,
                          "what": f"{a.rule} in {where}: {a.line[:_TEXT]}{of}"}  # fmt: skip
             out.append((a.at.timestamp() if a.at else 0.0, held[key]))
@@ -831,9 +854,9 @@ def _key(i: Incident, log: Log) -> str:
     # What the runtime started in a container may be somebody's command, where the sensor does not say.
     lasting = i.kind in ("habit", "inside") or (i.kind == "unknown" and all(a.entry is None for a in i.alerts))
     if lasting and not i.on and not i.maybe and not i.beside:
-        does = sorted({_part(made, *_signature(a, log)) for a in i.alerts})
+        does = sorted({_part(made, *_signature(a)) for a in i.alerts})
         return f"does={','.join(does)}" if len(does) <= 20 else f"does={_part(*does)}"
-    parts = {str((*_signature(a, log), str(a.at), _name(a.pod))) for a in i.alerts} | set(i.perhapses)
+    parts = {str((*_signature(a), str(a.at), _name(a.pod))) for a in i.alerts} | set(i.perhapses)
     parts |= {str((e.at, e.user, e.source, e.pod, e.what, e.command)) for one in (i, *i.parts) for e in one.went}
     return f"incident={_digest(i.kind, made, *sorted(parts))}"
 

@@ -118,7 +118,7 @@ def test_what_a_login_makes_afterwards_belongs_to_it_and_what_it_made_before_doe
     lab.cat(300, "build", "older")
     r = lab.report()
     assert shape(r) == [("inside", ["build/older"], 1), ("login", ["build/newer", "shop/web-1"], 2)]
-    assert f"{CI} from 10.0.0.9 made pod build/newer" in str([f["why"] for f in r["findings"]])
+    assert f"{CI} from 10.0.0.9 made build/newer" in str([f["why"] for f in r["findings"]])
     older = next(f for f in r["findings"] if f["way"] == "inside")
     assert f"which {CI} from 10.0.0.9 made" in older["title"]  # and who did is said
     assert "he made build/older before" in str([f["maybe"] for f in r["findings"] if f["way"] == "login"])
@@ -772,3 +772,66 @@ def test_two_open_shells_are_told_once_each() -> None:
         lab.alerts.append(falco(9000 + t * 9, "Read sensitive", "Warning", "web-1", f"cat /{t}", "sh"))
     assert one(lab.report())["maybe"] == [
         "eve from 10.0.0.9 runs in shop/web-1: sh, 2026-12-26T12:00:02Z, and once before"]  # fmt: skip
+
+
+@pytest.mark.parametrize("words", ["/host/etc/shadow", "/etc/shadow"])
+@pytest.mark.parametrize("known", [True, False])
+def test_a_pod_that_is_made_again_under_its_name_is_another_one(words: str, known: bool) -> None:
+    lab = Lab()
+    ref = {**REF, "resource": "statefulsets", "name": "db"}
+    body = {"spec": {"template": {"spec": {}}}}
+    if known:
+        lab.request(0, "ci", "create", WEB, ref, 201, requestObject=body)
+    lab.make(1, "system:kube-controller-manager", "shop", "db-0")
+    lab.cat(3, "shop", "db-0", workload="db")
+    keys = (one(lab.report())["acceptAs"],)
+    lab.request(800, "eve", "patch", WEB, ref, requestObject=body, source="203.0.113.5")
+    lab.make(801, "system:kube-controller-manager", "shop", "db-0")
+    lab.cat(803, "shop", "db-0", words, workload="db")
+    left = [f for f in lab.report(keys)["findings"] if not f["accepted"]]
+    assert [f["title"].split(",")[1] for f in left] == [" which eve from 203.0.113.5 changed"]
+    assert left[0]["severity"] == "medium" and left[0]["alerts"] == 1
+
+
+def test_a_bare_pod_that_somebody_else_makes_again_is_his() -> None:
+    lab = Lab()
+    keys: tuple[str, ...] = ()
+    for t, who in ((0, "ci"), (500, "eve")):
+        lab.make(t, who, "shop", "tool")
+        lab.cat(t + 2, "shop", "tool")
+        [f] = [f for f in lab.report(keys)["findings"] if not f["accepted"]]
+        assert f"which {who} from" in f["title"]
+        keys = (f["acceptAs"],)
+
+
+def test_the_address_of_whoever_has_a_stolen_token_is_told() -> None:
+    lab = Lab()
+    body = {"spec": {"template": {"spec": {}}}}
+    for t, source, end in ((0, "10.0.0.9", "vzk7w"), (800, "203.0.113.5", "lgfcs")):
+        lab.request(t, CI, "patch", WEB, REF, requestObject=body, source=source)
+        lab.make(t + 1, "system:kube-controller-manager", "shop", f"web-88db5c59d-{end}")
+        lab.cat(t + 2, "shop", f"web-88db5c59d-{end}", workload="web")
+    assert "203.0.113.5" in str([f["title"] for f in lab.report()["findings"]])
+
+
+def test_falco_one_command_that_opens_two_files_is_one() -> None:
+    lab = Lab()
+    lab.exec(1, "alice", "shop", "web-1", ["cat", "/etc/shadow", "/etc/sudoers"])
+    for file in ("/etc/shadow", "/etc/sudoers"):
+        lab.alerts.append(falco(1.2, "Read sensitive", "Warning", "web-1", "cat /etc/shadow /etc/sudoers", "runc", **{
+            "fd.name": file}))  # fmt: skip
+    f = one(lab.report())
+    assert f["way"] == "login" and f["alerts"] == 2
+
+
+def test_the_token_of_a_secret_that_he_read_leads_on() -> None:
+    lab = Lab()
+    lab.exec(1, "eve", "shop", "web-1", ["cat", "/etc/shadow"])
+    lab.cat(1.1, "shop", "web-1", first=False)
+    ref = {"resource": "secrets", "namespace": "build", "name": "ci-token"}
+    lab.request(5, "eve", "get", "/api/v1/namespaces/build/secrets/ci-token", ref)
+    lab.exec(60, CI, "shop", "db-1", ["cat", "/etc/shadow"], annotations={
+        "authentication.k8s.io/legacy-token-manual-secret": "ci-token"})  # fmt: skip
+    lab.cat(60.1, "shop", "db-1", first=False)
+    r = lab.report()
+    assert len(r["findings"]) == 1 or "the token in Secret build/ci-token" in str([f["maybe"] for f in r["findings"]])

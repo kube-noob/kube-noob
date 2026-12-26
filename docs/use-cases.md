@@ -2357,7 +2357,9 @@ LOW shop/nosy does this since it was started: 12 alerts in 2 pods
   than there are requests for them, nobody is named as the one.
 - What a workload does since it was started is one entry, whatever number of pods and alerts it has. Accept it once: more of
   the same stays accepted, and so does a day on which it does less of it. A new command, another rule, file or image comes up
-  again, and so do the same things in a workload that somebody else made and every other visit of a person.
+  again, and so do the same things in a workload that somebody else made and every other visit of a person. The account
+  counts for that and not its address, since CI has another one each day: a token that was stolen from the account that makes
+  the workload is told with its address, and the same things done with it stay accepted.
 - Who made a pod or its workload in the time of the log, or changed what its pods are, is told by name.
 - Tetragon says whether a process was put into a running container from outside, and which process came from which. Falco's
   alerts say less of that: one that is no command of a request is told as such, with whoever was in the pod under `maybe`,
