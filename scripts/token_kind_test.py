@@ -51,7 +51,8 @@ def world() -> list[Obj]:
         "name": "old", "namespace": "shop",
         "annotations": {"kubernetes.io/service-account.name": "reader"}}}  # fmt: skip
     return [*spaces, *accounts, may, gives, old, pod("web", "web"), pod("maker", "maker"), pod("quiet", "web"),
-            pod("thief", "thief", "other"), pod("host", "thief", "other", hostNetwork=True)]  # fmt: skip
+            pod("thief", "thief", "other"),
+            pod("host", "thief", "other", hostNetwork=True, dnsPolicy="ClusterFirstWithHostNet")]  # fmt: skip
 
 
 def inside(ns: str, name: str, *words: str) -> str:

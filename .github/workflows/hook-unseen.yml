@@ -52,7 +52,13 @@ jobs:
           version: ${{ matrix.kind }}
           kubectl_version: ${{ matrix.kubectl }}
       - run: pip install -e .
-      - run: python scripts/unseen_kind_test.py --image "$NODE_IMAGE"
+      - name: Who made a token, and who used it (G677)
+        run: python scripts/token_kind_test.py --image "$NODE_IMAGE"
+        env:
+          NODE_IMAGE: ${{ matrix.node }}
+      - name: What an agent's account did that no command explains (G627)
+        if: always()
+        run: python scripts/unseen_kind_test.py --image "$NODE_IMAGE"
         env:
           NODE_IMAGE: ${{ matrix.node }}
       - name: Tokens nobody used, and rights somebody takes (G642)
@@ -63,10 +69,5 @@ jobs:
       - name: Which policies may refuse, and what stops when they do (G673)
         if: always()
         run: python scripts/ready_kind_test.py --image "$NODE_IMAGE"
-        env:
-          NODE_IMAGE: ${{ matrix.node }}
-      - name: Who made a token, and who used it (G677)
-        if: always()
-        run: python scripts/token_kind_test.py --image "$NODE_IMAGE"
         env:
           NODE_IMAGE: ${{ matrix.node }}
