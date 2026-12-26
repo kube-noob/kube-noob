@@ -385,11 +385,24 @@ def _of_template(item: Obj) -> bool:
     return isinstance(held, dict) and ("template" in held or "jobTemplate" in held)
 
 
+def _lives(made: list[tuple[datetime, Entry | None]], bound: list[datetime]) -> list[tuple[datetime, Entry | None]]:
+    """When the pods of one name were made. Each gets its node once, and may wait for one for hours: a second time is
+    that of another pod, which was made without a name in the log."""
+    out: list[tuple[datetime, Entry | None]] = []
+    waits = False
+    steps = [(t, 0, x) for t, x in made] + [(t + _BEFORE, 1, None) for t in bound]
+    for when, binds, who in sorted(steps, key=lambda x: x[:2]):
+        if not binds or not waits:
+            out.append((when - _BEFORE if binds else when, who))
+        waits = not binds
+    return out
+
+
 def read_log(lines: Iterable[str]) -> Log:
     """One look at the audit log, which keeps what the rest needs: most of a log is reads that lead nowhere."""
     out = Log()
     seen: dict[tuple[str, str], Entry] = {}
-    binds: dict[Pod, list[tuple[datetime, Entry | None]]] = defaultdict(list)
+    binds: dict[Pod, list[datetime]] = defaultdict(list)
     leads = False
 
     def each(e: runtime.Event, item: Obj) -> None:
@@ -400,7 +413,7 @@ def read_log(lines: Iterable[str]) -> Log:
         # What controllers write all the time gives nobody a login, but for the pods that they make.
         idle = e.resource.endswith("reviews") or (
             e.sub in ("status", "finalize", "log") and e.resource != "certificatesigningrequests")  # fmt: skip
-        idle = idle or (e.dry_run and not e.sub)
+        idle = idle or leftbehind._trial(e, item)
         on = on and not idle and (e.verb == "create" or e.sub or not _MAKERS.fullmatch(who))
         leads = leads or bool(on)
         when = leftbehind._when(e, item)
@@ -419,8 +432,11 @@ def read_log(lines: Iterable[str]) -> Log:
                 out.workloads[pod].append(_asked(e, item, when, pod, "made" if new else "changed"))
         elif (e.group, e.resource) == ("", "pods") and name:
             if e.verb == "create" and e.sub in ("", "binding"):
-                mine = not e.sub and not _by_controller(who, item)
-                (binds if e.sub else out.born)[pod].append((when, _asked(e, item, when, pod, "made") if mine else None))
+                if e.sub:
+                    binds[pod].append(when)
+                else:
+                    mine = None if _by_controller(who, item) else _asked(e, item, when, pod, "made")
+                    out.born[pod].append((when, mine))
             if e.sub in _CONNECTS and (e.sub != "ephemeralcontainers" or writes):
                 held = leftbehind._dicts(leftbehind._at(item, "requestObject", "spec", "ephemeralContainers"))
                 names = [str(c["name"]) for c in held if isinstance(c.get("name"), str)]
@@ -440,10 +456,8 @@ def read_log(lines: Iterable[str]) -> Log:
 
     out.held = accounts.read_log(told(), each)
     out.went = sorted(seen.values(), key=lambda x: x.at)
-    for pod, times in binds.items():  # one that was made without a name has it when it gets its node
-        out.born[pod] += [x for x in times if not any(abs(x[0] - y[0]) <= _POD_START for y in out.born[pod])]
-    for held in out.born.values():
-        held.sort(key=lambda x: x[0])
+    for pod in {*out.born, *binds}:
+        out.born[pod] = _lives(out.born[pod], binds[pod])
     return out
 
 

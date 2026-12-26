@@ -835,3 +835,25 @@ def test_the_token_of_a_secret_that_he_read_leads_on() -> None:
     lab.cat(60.1, "shop", "db-1", first=False)
     r = lab.report()
     assert len(r["findings"]) == 1 or "the token in Secret build/ci-token" in str([f["maybe"] for f in r["findings"]])
+
+
+@pytest.mark.parametrize("wait", [0, 1, 300, 90_000])
+def test_a_pod_that_waits_for_its_node_is_the_same_one(wait: int) -> None:
+    lab = Lab()
+    ref = {"resource": "pods", "subresource": "binding", "namespace": "shop", "name": "evil"}
+    lab.make(0, "eve", "shop", "evil", source="203.0.113.5")
+    lab.request(wait, "system:kube-scheduler", "create", "/x", ref, 201)
+    lab.cat(wait + 2, "shop", "evil", "/host/etc/shadow")
+    f = one(lab.report())
+    assert "which eve from 203.0.113.5 made" in f["title"] and f["severity"] == "medium"
+    # one that is bound again was made again, by whoever does not give it its name
+    lab.request(wait + 900, "system:kube-scheduler", "create", "/x", ref, 201)
+    lab.cat(wait + 902, "shop", "evil", "/host/etc/shadow")
+    assert sorted("eve" in f["title"] for f in lab.report()["findings"]) == [False, True]
+
+
+def test_a_read_is_done_whatever_its_query_says() -> None:
+    lab = Lab()
+    ref = {"resource": "secrets", "namespace": "build", "name": "ci-token"}
+    lab.request(5, "eve", "get", "/api/v1/namespaces/build/secrets/ci-token?dryRun=All", ref)
+    assert joined.read_log(lab.log).lines == lab.log
