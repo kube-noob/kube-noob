@@ -136,6 +136,7 @@ def main() -> int:
         run(KUBECTL, "apply", "-f", "-", stdin=tape._yaml(*more))
         for ns in ("shop", "build"):
             run(KUBECTL, "-n", ns, "wait", "--for=condition=Available", "deploy", "--all", "--timeout=300s")
+        time.sleep(15)  # what comes from here on is no program's beginning
         wanted = stories(tape.Lab(home))
         for each, _ in wanted.values():
             for pod in each:

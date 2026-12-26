@@ -29,13 +29,17 @@ Obj = dict[str, Any]
 Pod = tuple[str, str]
 #: How far the clocks of a node and of the API server may be apart, and how long a command takes to start
 _BEFORE, _AFTER = timedelta(seconds=3), timedelta(seconds=15)
-#: How soon after its container's start a program's own habit shows
-_START = timedelta(seconds=60)
+#: How soon after its start a program's own habit shows: that of its container, or where the sensor does not say that,
+#: that of its pod, which has to be put on a node and get its image first
+_START, _POD_START = timedelta(seconds=10), timedelta(seconds=60)
+#: How long after a command in a pod an alert there may still be of it, where the sensor does not say
+_STAYS = timedelta(minutes=30)
 _RUNTIMES = re.compile(r"(?:runc|crun|conmon|containerd-shim.*|dockerd|docker-containe.*|crio.*)")
 _PRIORITIES = {"emergency": "high", "alert": "high", "critical": "high", "error": "high", "warning": "medium"}
 _KINDS = ("process_kprobe", "process_tracepoint", "process_uprobe", "process_lsm", "process_usdt")
 MAX_ALERTS, MAX_FOLLOWED = 200_000, 40
 _SHOWN, _TEXT = 8, 300
+_ACCOUNT = "system:serviceaccount:"
 
 
 @dataclass
@@ -66,6 +70,8 @@ class Alert:
     #: Whether somebody had it started in a running container: yes, no, or not known
     entered: bool | None = None
     workload: str = ""
+    #: When its container was started
+    start: datetime | None = None
 
 
 @dataclass
@@ -156,6 +162,7 @@ def read(lines: Iterable[str]) -> Alerts:
                           _str(_pick(p, "pod", "container", "id")), _str(body.get("node_name")),
                           f"{_str(p.get('binary'))} {_str(p.get('arguments'))}".strip())  # fmt: skip
             alert.workload = _str(_pick(p, "pod", "workload"))
+            alert.start = runtime._time(_pick(p, "pod", "container", "start_time"))
             number = _str(p.get("exec_id"))
         elif isinstance(fields := body.get("output_fields"), dict) and isinstance(body.get("rule"), str):
             alert = _falco(body, fields, out)
@@ -233,13 +240,16 @@ class Entry:
         return f"{self.user}{whose}" + (f" from {self.source}" if self.source else "")
 
 
-def entries(lines: Iterable[str]) -> tuple[list[Entry], dict[Pod, datetime], accounts._Log]:
-    """Who went into which pod, and when each pod was made."""
+def entries(lines: Iterable[str]) -> tuple[list[Entry], dict[Pod, datetime], set[Pod], accounts._Log]:
+    """Who went into which pod, when each pod was made, and with whose token something was done that leads on."""
     out: dict[tuple[str, str], Entry] = {}
     born: dict[Pod, datetime] = {}
+    acted: set[Pod] = set()
 
     def each(e: runtime.Event, item: Obj) -> None:
         when = leftbehind._when(e, item)
+        if e.token[1] and (e.sub or e.resource == "secrets" or e.verb not in ("get", "list", "watch")):
+            acted.add(((e.authenticated or e.user).removeprefix(_ACCOUNT).partition(":")[0], e.token[1]))
         if (e.group, e.resource) != ("", "pods") or not when or e.refused or item.get("stage") == "RequestReceived":
             return
         name = leftbehind._name(e, item)
@@ -249,13 +259,13 @@ def entries(lines: Iterable[str]) -> tuple[list[Entry], dict[Pod, datetime], acc
             return
         words = [v for k, v in parse_qsl(e.uri.partition("?")[2]) if k == "command"] if e.sub == "exec" else []
         who = e.authenticated or e.user
-        ns = who.removeprefix("system:serviceaccount:").partition(":")[0]
+        ns = who.removeprefix(_ACCOUNT).partition(":")[0]
         out.setdefault(e.request, Entry(
             when, (e.ns, name), _command(" ".join(words)), who, e.source, leftbehind._token(item),
-            (ns, e.token[1]) if e.token[1] and who.startswith("system:serviceaccount:") else None, e.sub))  # fmt: skip
+            (ns, e.token[1]) if e.token[1] and who.startswith(_ACCOUNT) else None, e.sub))  # fmt: skip
 
     log = accounts.read_log(limits.timed_lines(lines, "reading who went into which pod"), each)
-    return sorted(out.values(), key=lambda x: x.at), born, log
+    return sorted(out.values(), key=lambda x: x.at), born, acted, log
 
 
 def _matches(a: Alert, e: Entry) -> bool:
@@ -362,26 +372,48 @@ def _trail(i: Incident, lines: Callable[[], Iterable[str]]) -> leftbehind.Trail 
     if first is None or (i.kind != "login" and i.pod is None):
         return None
     login = i.entry.login if i.entry else leftbehind.Login("pod", _name(i.pod))
-    return leftbehind.follow([login], lines, first - _BEFORE)
+    # Both of a login's times are the API server's, and what it made before has nothing to do with this.
+    return leftbehind.follow([login], lines, i.entry.at if i.entry else first - _BEFORE)
+
+
+def _his(t: leftbehind.Trail, e: Entry) -> tuple[leftbehind.Login, leftbehind._Got] | None:
+    """The login of a trail with which somebody went into a pod."""
+    asked = [e.login, leftbehind.Login("user", e.user, e.source), leftbehind.Login("user", e.user)]
+    if e.of:
+        asked += [leftbehind.Login("pod", _name(e.of)), *leftbehind._Names(t.logins).of(*e.of)]
+    for login in asked:
+        for got in t.logins.get(login, ()):
+            if got.since is None or e.at >= got.since - _BEFORE:
+                return login, got
+    return None
 
 
 def _reaches(t: leftbehind.Trail, one: Incident, born: dict[Pod, datetime]) -> tuple[str, bool] | None:
     """Why an incident comes from a trail, and whether that is sure."""
-    for pod in one.pods:
-        deed = t.entered.get(pod)
-        if one.kind != "inside" and deed is not None:
-            return f"{_name(pod)} was entered with {deed.by}", deed.sure or deed.by.kind in ("pod", "pods")
-    if one.kind == "login" and one.entry and one.entry.login in t.logins:
-        got = t.logins[one.entry.login][0]
-        return f"{one.entry.login} comes from there: {got.by} {got.how}", got.sure
+    if one.entry:
+        if (his := _his(t, one.entry)) is None:
+            return None
+        login, got = his
+        how = f", which {got.by} got: it {got.how}" if got.by else ""
+        # Whoever ran a command in a pod had its token, and a program seldom goes into other pods with it.
+        return f"{_name(one.entry.pod)} was entered with {login}{how}", got.sure or login.kind in ("pod", "pods")
+    if one.kind == "unknown":  # the alert does not say how it came to it, and he was in there
+        for a in one.alerts:
+            deed = t.entered.get(a.pod) if a.pod else None
+            if deed is None or not (a.at and deed.when and deed.last):
+                return None
+            if not deed.when - _BEFORE <= a.at <= deed.last + _STAYS:
+                return None
+        return f"the alerts come after {_name(one.pod)} was entered with {t.entered[one.pod or ('', '')].by}", True
+    past = one.kind == "entered"  # somebody went into it on its node, and that may be anybody
     for pod in one.pods:
         thing = t.things.get(("", "pods", *pod))
         if thing is not None and thing.made:
-            return f"pod {_name(pod)} was made with {thing.by}", thing.sure
+            return f"pod {_name(pod)} was made with {thing.by}", thing.sure and not past
         for login in leftbehind._Names(t.logins).of(*pod):
             got = t.logins[login][0]
             if got.since and pod in born and born[pod] >= got.since - _BEFORE:
-                return f"pod {_name(pod)} is of {login.what}, which {got.by} made", got.sure
+                return f"pod {_name(pod)} is of {login.what}, which {got.by} made", got.sure and not past
     return None
 
 
@@ -396,7 +428,7 @@ class Found:
 
 
 def join(alerts: Alerts, lines: Callable[[], Iterable[str]] | None) -> Found:
-    went, born, log = entries(lines()) if lines else ([], {}, None)
+    went, born, acted, log = entries(lines()) if lines else ([], {}, set(), None)
     held = _by_way_in(alerts.held, went)
     alike: dict[tuple[Any, ...], Incident] = {}
     out: list[Incident] = []
@@ -407,17 +439,19 @@ def join(alerts: Alerts, lines: Callable[[], Iterable[str]] | None) -> Found:
         else:
             _join(same, i, f"{_name(i.pod)} is another pod of it and does the same")
     out.sort(key=lambda i: i.first.timestamp() if i.first else float("inf"))
-    left = 0
+    left = followed = 0
     gone: set[int] = set()
     for n, i in enumerate(out):
         if id(i) in gone or not lines:
             continue
         others = [x for x in out[n + 1 :] if id(x) not in gone]
-        if not others or _own_habit(i, born):
+        # Of a pod whose token did nothing that leads on, nothing can come.
+        if not others or (i.kind != "login" and i.pod not in acted):
             continue
-        if n - left >= MAX_FOLLOWED:
+        if followed >= MAX_FOLLOWED:
             left += 1
             continue
+        followed += 1
         trail = _trail(i, lines)
         for one in others if trail else ():
             found = _reaches(trail, one, born) if trail else None
@@ -436,11 +470,16 @@ def _own_habit(i: Incident, born: dict[Pod, datetime]) -> bool:
     """Something that the program of a container does since it was started."""
     if i.kind != "inside" or not i.pod:
         return False
-    began: dict[Pod, datetime] = {}
+    first: dict[Pod, Alert] = {}
     for a in i.alerts:
         if a.pod and a.at:
-            began[a.pod] = min(a.at, began.get(a.pod, a.at))
-    return bool(began) and all(p in born and t - born[p] <= _START for p, t in began.items())
+            first.setdefault(a.pod, a)
+    return bool(first) and all(
+        a.at - a.start <= _START
+        if a.at and a.start
+        else a.at is not None and p in born and a.at - born[p] <= _POD_START
+        for p, a in first.items()
+    )
 
 
 # ------------------------------------------------------------------------------------------------------ the report
