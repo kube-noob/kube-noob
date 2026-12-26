@@ -12,7 +12,9 @@ an index as it comes about when nobody gives it a mapping, and what they miss th
 
 from __future__ import annotations
 
+import itertools
 import json
+import random
 import shutil
 import subprocess
 import sys
@@ -142,6 +144,44 @@ def random_rules() -> tuple[list[Obj], list[tuple[str, Any]]]:
     return held["events"], [("random.yml", load_documents(docs))]
 
 
+def mixed() -> list[tuple[str, Any]]:
+    """Rules of two to four tests on what stands in the recorded events, joined in every way: the same field twice,
+    lists and values in objects, turned round and not."""
+    rng = random.Random(684)  # noqa: S311
+    held: dict[str, set[str]] = {}
+
+    def walk(v: Any, path: str) -> None:
+        for x in v if isinstance(v, list) else [v]:
+            if isinstance(x, dict):
+                for k, y in x.items():
+                    walk(y, f"{path}.{k}" if path else k)
+            elif isinstance(x, str) and 0 < len(x) < 80 and x.isprintable() and '"' not in x and "\\" not in x:
+                held.setdefault(path, set()).add(x)
+
+    for e in recorded()[::7]:
+        walk({k: v for k, v in e.items() if k not in ("responseObject", *queries._TIMES, "stageTimestamp")}, "")
+    paths = sorted(p for p in held if "managedFields" not in p and p.isascii() and '"' not in p)
+    often = ["verb", "objectRef.resource", "user.groups", "userAgent", "requestObject.kind", "objectRef.namespace"]
+    source = {"product": "kubernetes", "service": "audit"}
+    docs = []
+    for i in range(300):
+        tests: Obj = {}
+        for name in "abcd"[: rng.randint(2, 4)]:
+            path = rng.choice(often if rng.random() < 0.7 else paths)
+            values = rng.sample(sorted(held[path]), min(len(held[path]), rng.randint(1, 3)))
+            how = rng.choice(["", "", "|cased", "|startswith"])
+            tests[name] = {path: [v[: rng.randint(1, len(v))] for v in values] if "start" in how else values}
+            tests[name] = {f"{path}{how}": tests[name][path]}
+            if rng.random() < 0.1 and not path.startswith("requestObject"):
+                tests[name] = {path: None}
+        words = [rng.choice(["", "not "]) + n for n in tests]
+        joined = "".join(itertools.chain(*zip(words, [*(rng.choice([" and ", " or "]) for _ in words[1:]), ""],
+                                              strict=True)))  # fmt: skip
+        tests["condition"] = joined if rng.random() < 0.6 else f"not ({joined})"
+        docs.append({"title": f"mixed {i}", "id": f"m{i}", "logsource": source, "detection": tests})
+    return [("mixed.yml", load_documents("\n---\n".join(map(json.dumps, docs))))]
+
+
 def own() -> list[tuple[str, Any]]:
     return [("rules.yml", load_documents(detections.own_rules()))]
 
@@ -176,11 +216,17 @@ def loki(image: str) -> None:
         sets = {"audit": (own(), recorded(), report)}
         for name, events in (("close", close()), ("escaped", [x for x in recorded() if "requestObject" in x])):
             sets[name] = (own(), events, queries.report(own(), "loki", selector=f'{{log_type="{name}"}}')[0])
+        said, _ = queries.report(own(), "loki", under="kubernetes.audit", selector='{log_type="under"}')
+        sets["under"] = (own(), recorded(), said)
+        sets["mixed"] = (mixed(), recorded(), queries.report(mixed(), "loki")[0])
         events, files_ = random_rules()
         sets["random"] = (files_, events, queries.report(files_, "loki", selector='{log_type="random"}')[0])
         for name, (_, lines, _) in sets.items():
+            if name == "mixed":  # asked of the same events
+                continue
             for i in range(0, len(lines), 200):
                 values = [[str(now + i + n), escaped(x) if name == "escaped" else
+                           json.dumps({"kubernetes": {"audit": x}}) if name == "under" else
                            json.dumps(x, separators=(",", ":"), ensure_ascii=False)]
                           for n, x in enumerate(lines[i : i + 200])]  # fmt: skip
                 call(f"{base}/loki/api/v1/push",
@@ -270,7 +316,8 @@ def hostile(event: Obj) -> dict[str, str]:
         "a number for a text": {"roleRef": {"name": 7}}, "an object for a text": {"roleRef": {"name": {"a": 1}}},
         "a text for true": {"spec": {"containers": [{"securityContext": {"privileged": "no"}}]}},
         "a long text": {"roleRef": {"name": "x" * 40000}}, "a deep object": deep,
-        "a list for the object": [{"op": "add", "path": "/a", "value": {"b": 1}}],
+        "a very deep object": json.loads('{"a":' * 1100 + "1" + "}" * 1100), "a key of zero": {"a\0b": 1},
+        "a long name": {"x" * 33000: 1}, "a list for the object": [{"op": "add", "path": "/a", "value": {"b": 1}}],
         "a long address": None,
     }.items():  # fmt: skip
         out[name] = json.dumps({**event, "requestObject": held} if held else
@@ -310,7 +357,8 @@ def elastic(image: str, store: str) -> None:
     for what, event in hostile(patch).items():
         why = lone(base, "offered", event)
         print(f"  {what}: {'refused: ' + why[:300] if why else 'taken'}")
-        if why and what != "a key twice" and not (store == "opensearch" and what == "a long text"):
+        known = {"a key twice", "a very deep object", "a key of zero", "a long name"}
+        if why and what not in known | ({"an object for a text"} if store == "opensearch" else set()):
             problems.append(f"the mapping that is offered refuses {what}")
 
     # In another place, as the shippers of some products have it.
@@ -339,6 +387,11 @@ def elastic(image: str, store: str) -> None:
     asks = {r.name: {str(x[1]) for x in queries._leaves(queries._simple(r.part.tree))}
             for r in detections.rules(rules, detections._Names({}))[0] if r.part}  # fmt: skip
     run(base, "nobody", rules, events, took, said, {n for n, fields in asks.items() if fields & long})
+
+    # Rules that join the same few fields in every way.
+    said, out = queries.report(mixed(), store)
+    took = fill(base, "mixed", events, out["kube-noob-audit-mapping.json"])
+    run(base, "mixed", mixed(), events, took, said)
 
     events, files_ = random_rules()
     said, out = queries.report(files_, store)

@@ -10617,6 +10617,8 @@ def _posture_queries(a: argparse.Namespace, fmt: str) -> int:
     one = r'\s*[A-Za-z_]\w*\s*(=~|!~|!=|=)\s*("([^"\\\n]|\\.)*"|`[^`\n]*`)\s*'
     if not re.fullmatch(rf"\{{{one}(,{one})*\}}", selector.strip(), re.ASCII):
         raise ConfigError("--selector takes the labels of the stream, such as '{log_type=\"audit\"}'")
+    if not re.search(r"[\w\s]=~?\s*[\"`][^\"`]", selector):
+        raise ConfigError("--selector has to say of one label what it is, and not only what it is not")
     if not re.fullmatch(r"[1-9][0-9]{0,4}[smhd]", window):
         raise ConfigError("--window takes a time such as 5m")
     if window.endswith("s") and int(window[:-1]) < 60:

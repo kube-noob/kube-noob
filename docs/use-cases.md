@@ -2323,10 +2323,12 @@ MEDIUM a requestURI longer than 256 characters is not in the index (ignore_above
 - `mapping.json` is what `GET INDEX/_mapping` answers. Elasticsearch gives a text without a mapping an exact copy of at most
   256 characters. A longer one is left out of it and nothing says so, so an attacker who puts blanks into his command is not
   found by a rule that asks for the address of the request. CI shows this on a real Elasticsearch.
-- The mapping that it writes keeps the fields that the rules ask for and leaves the rest of an event in its source. The
-  object of a request is one field in it: whoever sends a patch can put anything anywhere into it, and an index that has a
-  type for each value refuses the whole event. An event with one key twice is refused all the same, so let your shipper
-  tell you what the index refuses.
+- The mapping that it writes keeps the fields that the rules ask for and leaves the rest of an event in its source. For
+  Elasticsearch the object of a request is one field in it: whoever sends a patch can put anything anywhere into it, and an
+  index that has a type for each value refuses the whole event, so that no rule sees it. `--mapping` says so of yours.
+  OpenSearch has no type that takes everything, and `posture queries` says that too.
+- Some events are refused whatever the mapping, such as a patch with one key twice or a very deep object. Let your shipper
+  tell you what the index refuses: it is as good as an alert.
 - `--under kubernetes.audit` is for a shipper that puts the event inside a field, and `--selector '{job="audit"}'` for the
   labels that your stream has in Loki. The default is `{log_type="audit"}`, as OpenShift's logging names it.
 - What a store cannot be asked in the same meaning is not written, and named with the reason: a search word without a field,

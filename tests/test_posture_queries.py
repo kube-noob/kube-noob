@@ -42,7 +42,7 @@ def one(detection: Any, kind: str = "loki", **more: Any) -> Any:
 
 def cannot(detection: Any, kind: str = "loki", **more: Any) -> str:
     report, _ = queries.report(files(detection), kind, **more)
-    assert report["queries"] == [] and queries.exit_code(report) == 5
+    assert report["queries"] == [] and queries.exit_code(report) in (1, 5)
     return str(report["notDetermined"][0]["what"])
 
 
@@ -147,7 +147,7 @@ def test_what_is_asked_of_elasticsearch(detection: Any, query: Any) -> None:
     ({"annotations|exists": True}, "whether annotations is there"),
     ({"verb": "a\u200bb"}, "a character that is not seen"),
     ({"responseStatus.code": "9007199254740993"}, "is a number to the index"),
-    ({"responseStatus.code|lt": float("inf")}, "a number without an end"),
+    ({"responseStatus.code|lt": float("inf")}, "more than 15 digits"),
 ])  # fmt: skip
 def test_what_elasticsearch_cannot_be_asked_is_not_written(detection: Any, why: str) -> None:
     assert why in cannot(detection, "elasticsearch")
@@ -195,10 +195,11 @@ SPEC = {"requestObject": {"properties": {"spec": {"type": "nested", "properties"
 ])  # fmt: skip
 def test_an_index_that_hides_a_field(detection: Any, fields: Any, why: str) -> None:
     report, _ = queries.report(files(detection), "elasticsearch", held=index(**fields))
-    (f,) = report["findings"]
+    (f,) = [f for f in report["findings"] if f["id"] == "index-is-blind"]
     assert why in f["title"] and "can never fire on this index" in f["title"] and f["severity"] == "high"
     assert queries.exit_code(report) == 1
-    again, _ = queries.report(files(detection), "elasticsearch", held=index(**fields), accepted=[f["acceptAs"]])
+    keys = [f["acceptAs"] for f in report["findings"]]
+    again, _ = queries.report(files(detection), "elasticsearch", held=index(**fields), accepted=keys)
     assert again["verdict"] == "ok"
 
 
@@ -230,8 +231,46 @@ def test_a_length_that_matters_is_the_callers_to_choose() -> None:
     assert said({"requestURI|re": "x", "verb": "get"}, requestURI=short, verb=KEYWORD) == []  # it is not written
     assert said({"userAgent": "curl"}, userAgent=KEYWORD) == ["refused-events"]
     assert said({"userAgent": "curl"}, userAgent={"type": "wildcard"}) == []
+    assert said({"userAgent|contains": "curl"}, userAgent={"type": "wildcard", "ignore_above": 9}) == ["long-values"]
     assert said({"requestObject.a": "x"}, requestObject={"type": "flattened"}) == ["refused-events"]
     assert said({"verb": "get"}, verb=KEYWORD, x={"dynamic": "strict"}) == ["refused-events"]
+
+
+@pytest.mark.parametrize(("fields", "why"), [
+    ({"requestURI": KEYWORD}, "more than 32766 bytes"),
+    ({"requestObject": {"type": "flattened"}}, "a long value or a deep"),
+    ({"requestObject": {"type": "flattened", "ignore_above": 9}}, "a long value or a deep object"),
+    ({"requestObject": {"type": "flat_object"}}, "as a larger ConfigMap has"),
+    ({"requestObject": {"properties": {"a": {"properties": {"b": KEYWORD}}}}}, "in the place of one"),
+    ({"requestObject": {"dynamic": True}}, "in the place of one"),
+    ({"x": {"dynamic": "strict"}}, "a field that is not in its mapping"),
+])  # fmt: skip
+def test_an_index_that_refuses_what_a_caller_can_send(fields: Any, why: str) -> None:
+    """No rule asks for the field, and none sees an event that is not in the index."""
+    report, _ = queries.report(files({"verb": "get"}), "elasticsearch", held=index(verb=KEYWORD, **fields))
+    (f,) = report["findings"]
+    assert why in f["title"] and f["id"] == "refused-events" and queries.exit_code(report) == 1
+
+
+def test_the_mapping_that_is_offered_passes() -> None:
+    for store in ("elasticsearch", "opensearch"):
+        _, out = queries.report(own(), store, under="kubernetes.audit")
+        report, _ = queries.report(own(), store, under="kubernetes.audit", held=out["kube-noob-audit-mapping.json"])
+        assert report["notDetermined"] == [] and len(report["queries"]) == 23
+        said = {f["id"]: f["objects"] for f in report["findings"]}
+        # It is said of an index what is said of the mapping: OpenSearch has nothing better.
+        assert said.pop("refused-events", None) == (["requestObject"] if store == "opensearch" else None)
+        assert set(said) == {"long-values"}
+
+
+def test_a_value_and_an_object_in_one_place() -> None:
+    report, out = queries.report(files({"annotations.a": "x"}, {"annotations.a.b": "x"}), "elasticsearch")
+    assert [q["rule"] for q in report["queries"]] == ["r0"] and "is asked for as well" in report["notDetermined"][0][
+        "what"
+    ]
+    assert out["kube-noob-audit-mapping.json"]["mappings"]["properties"]["annotations"] == {
+        "properties": {"a": KEYWORD}
+    }
 
 
 def test_indexes_that_keep_a_field_in_two_ways_are_asked_one_at_a_time() -> None:
@@ -317,7 +356,8 @@ def test_each_value_of_a_list_is_held_to_the_whole_pattern() -> None:
 
 
 def test_a_key_with_dots_is_looked_for_as_one() -> None:
-    query = one({"requestObject.spec.containers.resources.limits.nvidia.com/gpu": 1})
+    query = one({"requestObject.spec.containers.resources.limits.nvidia.com/gpu": 1}, under="kubernetes.audit")
+    assert "audit.requestObject" not in query and '(index . "kubernetes")' in query
     assert '(index . "nvidia.com/gpu")' in query and '(index . "limits")' in query
     # Kubernetes names the fields of a pod itself, and none of them has a dot.
     assert '(index . "spec.containers")' not in one({"requestObject.spec.containers.image": "x"})
@@ -327,6 +367,19 @@ def test_a_key_with_dots_is_looked_for_as_one() -> None:
 def test_the_queries_that_come_along_fit_into_loki_2() -> None:
     _, out = queries.report(own(), "loki", window="60m")
     assert all(len(r["expr"]) < 5120 for r in out["kube-noob-audit-rules.yaml"]["groups"][0]["rules"])
+    many = {f"requestObject.spec.template.spec.x{i}.y{i}.z{i}.v": "x" for i in range(9)}
+    assert queries.report(files(many), "loki")[0]["limits"][-1].endswith("These are longer: rule 0")
+
+
+def test_patterns_are_joined_only_where_they_say_the_same() -> None:
+    a, b = {"verb": "get"}, {"verb": "list"}
+    get, not_get = "kn_verb=~`(?is)^(?:get)$`", "kn_verb!~`(?is)^(?:get)$`"
+    assert f"({not_get} or {not_get.replace('get', 'list')})" in stages(one({"a": a, "b": b, "condition":
+                                                                             "not a or not b"}))  # fmt: skip
+    assert "kn_verb!~`(?is)^(?:get|list)$`" in stages(one({"a": a, "b": b, "condition": "not (a or b or a)"}))
+    assert get in stages(one({"a": a, "b": b, "condition": "a and b"}))
+    gone = one({"a": {"user.groups": None}, "b": {"sourceIPs": None}, "condition": "not a and not b"})
+    assert "`(?s)^(?:.*\\x020:.*)$`" in gone and "`(?s)^(?:.*\\x021:.*)$`" in gone
 
 
 def test_true_is_not_one() -> None:
@@ -370,6 +423,11 @@ def test_an_event_that_is_kept_inside_something() -> None:
     ({"verb|re": "a`"}, "a backtick"), ({"verb|re": r"\Qa"}, "with \\Q"),
     ({"annotations.a\"b": "x"}, "a field by the name"),
     ({"requestObject.metadata.labels.a\"b": "x"}, "a field by the name"),
+    ({"requestObject.spec|contains": '"a":true'}, "a piece of JSON"),
+    ({"requestObject.spec.x": 0.5}, "a part of a number"),
+    ({"requestObject.spec.x": 9007199254740993}, "more than 15 digits"),
+    ({"annotations.a\u200bb": "x"}, "a character in"),
+    ({"responseStatus.code|gt": 10**400}, "more than 15 digits"),
 ])  # fmt: skip
 def test_what_loki_cannot_be_asked_is_not_written(detection: Any, why: str) -> None:
     assert why in cannot(detection)
@@ -429,6 +487,7 @@ def test_the_command_reads_a_mapping(tmp_path: Path, capsys: pytest.CaptureFixtu
 @pytest.mark.parametrize("words", [
     ("--for", "loki", "--mapping", "x"), ("--for", "opensearch", "--window", "5m"), ("--for", "loki", "--window", "x"),
     ("--for", "loki", "--window", "30s"), ("--for", "loki", "--selector", "{a=b}"),
+    ("--for", "loki", "--selector", '{a!="b"}'), ("--for", "loki", "--selector", '{a=""}'),
     ("--for", "elasticsearch", "--selector", "{a=\"b\"}"), ("--for", "loki", "--selector", "audit"),
     ("--for", "loki", "--under", "a b"), ("--for", "loki", "--selector", '{a="b"} | json {x}'),
 ])  # fmt: skip

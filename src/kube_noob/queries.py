@@ -12,8 +12,8 @@ of the index and says nothing, and cuts a ``text`` field into words, so a right 
 
 from __future__ import annotations
 
+import ipaddress
 import json
-import math
 import re
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
@@ -47,12 +47,11 @@ _FREE = ("user.extra", "impersonatedUser.extra", "annotations")
 _STRUCTS = {*_OBJECTS, "spec", "template", "jobTemplate", "containers", "initContainers", "ephemeralContainers",
             "securityContext", "volumes", "hostPath", "roleRef", "webhooks", "rules", "metadata",
             "subjects"}  # fmt: skip
-#: Fields as long as whoever sends the request wants them to be
-_CHOSEN = ("requestURI", "userAgent", "objectRef.name", "impersonatedUser.username", "impersonatedUser.uid",
-           "impersonatedUser.groups")  # fmt: skip
+#: Fields as long as whoever sends the request wants them to be, beside all of its objects
+_CHOSEN = ("requestURI", "userAgent", "objectRef.name", "objectRef.namespace")
 #: What the mapping that is offered keeps as a time, for the store's own views
 _TIMES = ("requestReceivedTimestamp",)
-_MOST = 8191
+_MOST, _DEEP = 8191, 1000
 #: The longest value that Lucene takes, in bytes: a document with a longer one is refused
 _IMMENSE = 32766
 _ORDER = ("lt", "lte", "gt", "gte")
@@ -75,6 +74,10 @@ def _in_an_object(path: str) -> bool:
     return path.startswith(tuple(f"{x}." for x in _OBJECTS))
 
 
+def _chosen(path: str) -> bool:
+    return path in _CHOSEN or path.startswith("impersonatedUser.")
+
+
 def _checked(path: str, value: Any, how: frozenset[str]) -> None:
     """A test that would mean something else in a store that knows a value only as text."""
     if path in _HOLDERS:
@@ -83,8 +86,10 @@ def _checked(path: str, value: Any, how: frozenset[str]) -> None:
         raise Cannot("a network that an address is held to")
     if has_invisible(_said(value)):
         raise Cannot(f"{path} with a character that is not seen, or a new line")
-    if how & set(_ORDER) and not math.isfinite(float(value)):
-        raise Cannot(f"{path} is held to a number without an end")
+    if (isinstance(value, int) and abs(value) >= 10**15) or (how & set(_ORDER) and not abs(float(value)) < 10**15):
+        raise Cannot(f"{path} is held to a number of more than 15 digits, which a store does not keep as it is")
+    if _in_an_object(path) and '"' in _said(value):
+        raise Cannot(f"a piece of JSON in {path}: a store has the values in an object, and no text of it")
     if _in_an_object(path) or path in sigma._NUMBERS:
         return
     if how & set(_ORDER):
@@ -170,13 +175,14 @@ _SIGNS = {"lt": ("<", ">="), "lte": ("<=", ">"), "gt": (">", "<="), "gte": (">="
 _TEST = re.compile(r"(\w+[=!]~`\(\?i?s\)\^\(\?:)([^`]*)\)\$`")
 
 
-def _one_pattern(parts: Sequence[str]) -> list[str]:
-    """Several patterns for one label as one: any of them, or, where they are turned round, none of them."""
+def _one_pattern(parts: Sequence[str], op: str) -> list[str]:
+    """Several patterns for one label as one. Any of them is so where they are joined by `or`, and none of them where
+    they are turned round and joined by `and`: the other two would say something else."""
     out: dict[str, list[str]] = {}
     for x in parts:
-        found = _TEST.fullmatch(x)
+        found = _TEST.fullmatch(x) if op in x else None
         out.setdefault(found[1] if found else x, []).append(found[2] if found else "")
-    return [f"{k}{'|'.join(v)})$`" if _TEST.fullmatch(f"{k})$`") else k for k, v in out.items()]
+    return [f"{k}{'|'.join(v)})$`" if k.endswith("^(?:") else k for k, v in out.items()]
 
 
 def _has_case(pieces: Iterable[int]) -> bool:
@@ -210,12 +216,15 @@ def _keys(parts: Sequence[str]) -> Iterator[tuple[int, int]]:
                 yield i, j
 
 
-def _template(paths: Sequence[str]) -> str:
+def _template(paths: Sequence[str], under: Sequence[str] = ()) -> str:
     """Go's template that writes every value at each of the paths, behind the number of the path. Whether a step is a
     list is asked of the value itself, since a store does not say it, and a rule that takes a list for a map finds
     nothing and says nothing. The whole line is read, because Loki takes the escapes out of a list that it is asked for
     by name, and what is left of it can no longer be read."""
-    ways: dict[str, dict[str, str]] = {"": {}}
+    ways: dict[str, dict[str, str]] = {}
+    for i, x in enumerate(under):  # a name before the paths of the event, which has no name of its own
+        ways[f"<{i}"] = {_named(x): f"<{i + 1}" if i + 1 < len(under) else ""}
+    ways[""] = {}
     for path in paths:
         parts = path.split(".")
         for i, j in _keys(parts):
@@ -290,6 +299,8 @@ class _Loki:
                          "list")  # fmt: skip
         if "re" in tree[3]:
             raise Cannot(f"a regular expression on {path}, which may be a list")
+        if isinstance(tree[2], float) and not tree[2].is_integer():
+            raise Cannot(f"{path} is held to a part of a number, which Loki may write in another way")
         fold = "i" if "cased" not in tree[3] and _has_case(pieces) else ""
         text = "".join(_go(c, _IN) for c in pieces)
         return f"kn_all{op}`(?{fold}s)^(?:.*{_FROM}{n}:(?:{text}){_TO}.*)$`"
@@ -328,9 +339,9 @@ class _Loki:
             parts = [self.write(x, no) for x in tree[1:]]
             if not parts:
                 raise Cannot("a rule that is true for every line")
-            if tree[0] == "any":
-                parts = _one_pattern(parts)
-            word = " and " if (tree[0] == "all") is not no else " or "
+            both = (tree[0] == "all") is not no
+            parts = _one_pattern(parts, "!~" if both else "=~")
+            word = " and " if both else " or "
             return parts[0] if len(parts) == 1 else f"({word.join(parts)})"
         return self.leaf(tree, no)
 
@@ -353,8 +364,7 @@ class _Loki:
         out.append("| json " + ", ".join(f"{n}=`{self.at(p)}`" for n, p in self.early.items()))
         out += [f"| {x}" for x in early]
         if self.deep:
-            paths = [".".join([*self.under, p]) for p in self.deep]
-            out.append(f"| label_format kn_all=`{_template(paths)}`")
+            out.append(f"| label_format kn_all=`{_template(self.deep, self.under)}`")
         out += [f"| {x}" for x in late]
         out.append('| __error__=""')
         out += ["| drop kn_all"] if self.deep else []
@@ -409,15 +419,19 @@ _NUMBERS = {"long", "integer", "short", "byte", "unsigned_long", "double", "floa
 _TYPES = {"keyword", "constant_keyword", "wildcard", "ip", "date", "date_nanos", "boolean", *_NUMBERS}
 
 
-def _offered(path: str, under: Sequence[str] = ()) -> _Kept:
+def _offered(path: str, under: Sequence[str], store: str) -> _Kept:
     """How the mapping that is offered keeps a field. An object of the request is one field there, whatever is in it: a
-    patch may hold anything at any place, and an index refuses the whole event for one value of another type."""
+    patch may hold anything at any place, and an index refuses the whole event for one value of another type. OpenSearch
+    refuses it for a long value in such a field, and every larger ConfigMap has one, so there each value that is asked
+    for has a field, and is asked for in the same ways."""
     name = ".".join([*under, path])
+    if path in _OBJECTS and store == "opensearch":
+        return _Kept(name, "object")
     if _in_an_object(path) or path in _OBJECTS:
         return _Kept(name, "flattened", _MOST)
     if path in _TIMES:
         return _Kept(name, "date")
-    return _Kept(name, "long" if path in sigma._NUMBERS else "wildcard" if path in _CHOSEN else "keyword")
+    return _Kept(name, "long" if path in sigma._NUMBERS else "wildcard" if _chosen(path) else "keyword")
 
 
 def _lucene(pieces: Iterable[int]) -> str:
@@ -427,7 +441,7 @@ def _lucene(pieces: Iterable[int]) -> str:
 
 
 def _exists(kept: _Kept, path: str) -> Obj:
-    if _in_an_object(path) and kept.type not in _TYPES:
+    if (_in_an_object(path) and kept.type not in _TYPES) or (path in _OBJECTS and kept.type != "flattened"):
         raise Cannot(f"whether {path} is there: an index does not tell a field that is not there from one that holds "
                      "others. Ask for its value")  # fmt: skip
     return {"exists": {"field": kept.name}}
@@ -449,7 +463,7 @@ def _ask(kept: _Kept, path: str, value: Any, how: frozenset[str]) -> Obj:
     wild = any(c < 0 for c in pieces)
     start = wild and pieces[-1] == -2 and all(c > 0 for c in pieces[:-1])
     text = "".join(chr(c) for c in pieces if c > 0)
-    if kept.type in {"date", "date_nanos"} or (kept.type == "ip" and (wild or _has_case(pieces))):
+    if kept.type in {"date", "date_nanos"} or (kept.type == "ip" and (wild or not _address(text))):
         raise Cannot(f"{path} is {'an address' if kept.type == 'ip' else 'a time'} to the index, and is asked for as a "
                      "text")  # fmt: skip
     if kept.type == "boolean":
@@ -457,7 +471,7 @@ def _ask(kept: _Kept, path: str, value: Any, how: frozenset[str]) -> Obj:
             raise Cannot(f"{path} is true or false to the index, and is asked for {_said(value)[:40]!r}")
         return {"term": {kept.name: {"value": text.lower() == "true"}}}
     if kept.type in _NUMBERS:
-        if wild or not re.fullmatch(r"-?\d{1,15}", text):
+        if wild or not re.fullmatch(r"0|-?[1-9]\d{0,14}", text):
             raise Cannot(f"{path} is a number to the index, and is asked for {_said(value)[:40]!r}")
         return {"term": {kept.name: {"value": int(text)}}}
     if kept.type == "flattened" and wild and not start:
@@ -475,10 +489,17 @@ def _ask(kept: _Kept, path: str, value: Any, how: frozenset[str]) -> Obj:
     return {"wildcard": {kept.name: {"value": _lucene(pieces), **fold}}}
 
 
-def _known(tree: Tree) -> Tree:
+def _address(text: str) -> bool:
+    try:
+        return str(ipaddress.ip_address(text)) == text
+    except ValueError:
+        return False
+
+
+def _as_fields(tree: Tree) -> Tree:
     """The same tree, with an object of the event asked for by a field that each one has."""
     if tree[0] in ("all", "any", "not"):
-        return (tree[0], *map(_known, tree[1:]))
+        return (tree[0], *map(_as_fields, tree[1:]))
     if tree[0] == "there" and tree[1] in _HOLDERS and tree[1] not in _OBJECTS:
         if tree[1] not in _IN_EACH:
             return ("cannot", f"whether {tree[1]} is there")
@@ -504,6 +525,21 @@ def elastic(tree: Tree, at: Lookup) -> Obj:
     return _exists(kept[0], path) if kind == "there" else _ask(kept[0], path, tree[2], tree[3])
 
 
+def _whole(path: str) -> str:
+    """The object that a field is in, where it is in one."""
+    return next((o for o in _OBJECTS if path == o or path.startswith(f"{o}.")), path)
+
+
+def _apart(tree: Tree, asked: set[str], store: str) -> None:
+    """Adds what a rule asks for to what the others do. An index cannot have a value and an object in one place."""
+    mine = {x[1] if store == "opensearch" else _whole(x[1]) for x in _leaves(tree)}
+    for a in sorted(mine):
+        for b in sorted(mine | asked):
+            if a.startswith(f"{b}.") or b.startswith(f"{a}."):
+                raise Cannot(f"{min(a, b)} as a value, and {max(a, b)} is asked for as well")
+    asked |= mine
+
+
 def mapping(trees: Iterable[Tree], under: Sequence[str], store: str) -> Obj:
     """The smallest mapping on which the queries work: the fields that they ask for, each as the type it has to be. The
     rest of an event stays in its source and is not indexed, since the objects of all kinds together have more fields
@@ -511,17 +547,18 @@ def mapping(trees: Iterable[Tree], under: Sequence[str], store: str) -> Obj:
     asked = {"user.username", *_TIMES}
     for x in (x for tree in trees for x in _leaves(tree)):
         if x[0] in ("there", "is") and not sigma._place(x[1]):
-            asked.add(next((o for o in _OBJECTS if x[1] == o or x[1].startswith(f"{o}.")), x[1]))
+            asked.add(x[1] if store == "opensearch" else _whole(x[1]))
     out: Obj = {"dynamic": False, "properties": {}}
     for path in sorted(asked):
         node = out
         steps = [*under, *path.split(".")]
         for step in steps[:-1]:
             node = node.setdefault("properties", {}).setdefault(step, {})
-        kind: Obj = {"type": _offered(path).type}
-        if kind["type"] == "flattened":
-            kind = {"type": "flat_object"} if store == "opensearch" else {**kind, "ignore_above": _MOST,
-                                                                          "depth_limit": 1000}  # fmt: skip
+        kind: Obj = {"type": _offered(path, under, store).type}
+        if kind["type"] == "flattened" and store == "opensearch":
+            kind = {"type": "keyword", "ignore_above": _MOST}
+        elif kind["type"] == "flattened":
+            kind |= {"ignore_above": _MOST, "depth_limit": _DEEP}
         node.setdefault("properties", {})[steps[-1]] = kind
     return out
 
@@ -542,22 +579,63 @@ class Index:
     def __call__(self, path: str) -> list[_Kept]:
         return [self.look(m, ".".join([*self.under, path]), 0) for m in self.of.values()]
 
-    def strict(self) -> list[str]:
-        """The indexes that refuse an event for a field that they do not know."""
+    def fields(self) -> Iterator[tuple[str, str, Obj, bool]]:
+        """Every field of every index: the index, its path in the event, what is said of it, and whether what comes new
+        below it is taken in."""
 
-        def so(node: Any, depth: int) -> bool:
-            if not isinstance(node, dict) or depth > 30:
-                return False
+        def down(which: str, path: str, node: Obj, new: bool, depth: int) -> Iterator[tuple[str, str, Obj, bool]]:
+            new = str(node.get("dynamic", new)).lower() == "true"
+            yield which, path, node, new
             below = node.get("properties")
-            return str(node.get("dynamic")).lower() == "strict" or any(
-                so(x, depth + 1) for x in (below.values() if isinstance(below, dict) else ()))  # fmt: skip
+            for k, x in below.items() if isinstance(below, dict) and depth < 40 else ():
+                if isinstance(x, dict):
+                    yield from down(which, f"{path}.{k}" if path else str(k), x, new, depth + 1)
 
-        return [k for k, m in self.of.items() if so(m, 0)]
+        before = ".".join(self.under) + "." if self.under else ""
+        for which, m in self.of.items():
+            for name, path, node, new in down(which, "", m, True, 0):
+                if path.startswith(before) or not path:
+                    yield name, path.removeprefix(before), node, new
+
+    def refused(self) -> Iterator[Obj]:
+        """What makes an index refuse a whole event, and is for whoever sends the request to choose. No rule sees such
+        an event, whatever it asks for."""
+
+        def said(name: str, why: str) -> Obj:
+            return {"id": "refused-events", "severity": "medium", "objects": [name], "title":
+                    f"{name} {why}, and no rule sees it", "acceptAs": f"refused-events={name}"}  # fmt: skip
+
+        out: dict[str, Obj] = {}
+        loose: dict[str, bool] = {}
+        for which, path, node, new in self.fields():
+            kind, most = str(node.get("type") or ""), node.get("ignore_above")
+            if str(node.get("dynamic")).lower() == "strict":
+                out.setdefault(which, said(which, "refuses an event with a field that is not in its mapping "
+                                                  "(dynamic: strict)"))  # fmt: skip
+            if not path:
+                loose[which] = new
+                continue
+            if _chosen(path) and kind == "keyword" and not most:
+                out.setdefault(path, said(path, f"makes the index refuse an event with more than {_IMMENSE} "
+                                                "bytes in it: give it ignore_above, or the type wildcard"))  # fmt: skip
+            top = _whole(path)
+            if top not in _OBJECTS or node.get("enabled") is False:
+                continue
+            if kind == "flattened" and (not most or node.get("depth_limit", 20) < 100):
+                out.setdefault(top, said(top, "is flattened, which refuses an event with a long value or a deep object "
+                                              "in it: give it ignore_above and a high depth_limit"))  # fmt: skip
+            elif kind == "flat_object":
+                out.setdefault(top, said(top, "is a flat_object, which refuses an event with a value of more than "
+                                              f"{_IMMENSE} bytes in it, as a larger ConfigMap has"))  # fmt: skip
+            elif kind not in ("", "object", "flattened") or (new and path == top):
+                out.setdefault(top, said(top, "has a type for single values, and a patch with something else in the "
+                                              "place of one of them makes the index refuse the event"))  # fmt: skip
+        yield from out.values()
 
     def look(self, top: Obj, name: str, depth: int) -> _Kept:
         """A field of one index. A name with dots in it is a way through objects to Elasticsearch, or one name."""
         made = top.get("runtime")
-        if isinstance(made, dict) and name in made:
+        if isinstance(made, dict) and any(name == x or name.startswith(f"{x}.") for x in made):
             return _Kept(name, "runtime", why="is a runtime field, which a script makes when it is asked for")
         node, dynamic = top, top.get("dynamic", True)
         steps = name.split(".")
@@ -589,9 +667,11 @@ class Index:
             return self.look(top, str(node.get("path")), depth + 1)
         if kind in ("text", "match_only_text", "annotated_text"):
             subs = node.get("fields")
-            for sub, held in sorted(subs.items()) if isinstance(subs, dict) else ():
-                if isinstance(held, dict) and held.get("type") in ("keyword", "wildcard"):
-                    return self.leaf(top, held, f"{name}.{sub}", depth)
+            found = [self.leaf(top, held, f"{name}.{sub}", depth) for sub, held in sorted(subs.items())
+                     if isinstance(held, dict) and held.get("type") in ("keyword", "wildcard")
+                     ] if isinstance(subs, dict) else []  # fmt: skip
+            if found:
+                return min(found, key=lambda k: (bool(k.why), k.folded, k.type == "keyword", k.upto and -k.upto))
             return _Kept(name, kind, why=f"is of the type {kind}, which is cut into words, so no value is found whole")
         if kind == "object":
             return _Kept(name, kind, why="is an object in the index, and no value")
@@ -605,8 +685,6 @@ class Index:
 
 def _hidden(x: Tree, k: _Kept) -> str:
     """Why a field of an index does not show what a test asks for, or nothing."""
-    if x[0] == "there" and x[1] in _OBJECTS and k.type == "object":
-        return ""
     if k.why or x[0] == "there":
         return k.why
     if k.folded and "cased" in x[3]:
@@ -644,28 +722,19 @@ def _never(tree: Tree, gone: set[str]) -> bool:
 
 
 def _long(trees: Iterable[Tree], at: Index) -> Iterator[Obj]:
-    """Fields whose length is for whoever sends the request to choose, where the index does not take any length."""
+    """Values that the index leaves out for their length, where whoever sends the request chooses it."""
     left: dict[str, int] = {}
-    refused: set[str] = set()
     for x in (x for tree in trees for x in _leaves(tree)):
-        if x[0] == "cannot" or not (x[1] in _CHOSEN or _in_an_object(x[1])):
+        if x[0] == "cannot" or not (_chosen(x[1]) or _in_an_object(x[1])):
             continue
-        any_ = x[0] == "there" or bool(x[3] & {"re"}) or any(c < 0 for c in _pattern(x[2], x[3]))
-        for k in at(x[1]):
-            if k.type in ("keyword", "flattened") and not k.why:
-                if not k.upto:
-                    refused.add(k.name if k.type == "keyword" else x[1].partition(".")[0])
-                elif any_:
+        if x[0] == "there" or any(c < 0 for c in _pattern(x[2], x[3])):  # else a longer value is another one
+            for k in at(x[1]):
+                if k.upto:
                     left[x[1]] = min(k.upto, left.get(x[1], k.upto))
     for path, most in sorted(left.items()):
         yield {"id": "long-values", "severity": "medium", "objects": [path], "title":
                f"a {path} longer than {most} characters is not in the index (ignore_above), and whoever sends the "
                "request chooses how long it is", "acceptAs": f"long-values={path}"}  # fmt: skip
-    for name in sorted(refused):
-        yield {"id": "refused-events", "severity": "medium", "objects": [name], "title":
-               f"an event with more than {_IMMENSE} bytes in {name} is refused whole, and whoever sends the request "
-               "chooses how long it is: give the field ignore_above, or the type wildcard",
-               "acceptAs": f"refused-events={name}"}  # fmt: skip
 
 
 # ------------------------------------------------------------------------------------------------- the answer
@@ -675,20 +744,25 @@ _LIMITS = [
     "detections` tells.",
     'A field that is null, or an empty list, is one that is not there. The number 80 and the text "80" are the same, '
     'and so are true and "true".',
+    "A whole object below requestObject has no text in a store: ask for the values in it.",
     "A query sees what the audit policy keeps and what the shipper sends on.",
 ]
 _OF_LOKI = [
     "An empty text of the event itself is a field that is not there to Loki.",
-    "Loki refuses a line above max_line_size (256 KiB unless set), and a large object makes one. Before 3.0 it takes "
-    "no query above 5120 characters.",
+    "Loki refuses a line above max_line_size (256 KiB unless set), and a large object makes one.",
+    "A key with a dot in it is looked for wherever people name the keys, and not directly below spec, metadata and the "
+    "like, unless it has another sign in it as well.",
 ]
 _OF_ELASTIC = [
-    "An index refuses an event that has one key twice in a patch, whatever its mapping, and then no rule sees it: let "
-    "your shipper tell you what was refused.",
-    f"The mapping that is offered leaves out a value above {_MOST} characters in an object of the request, or, in "
-    "OpenSearch, refuses the event.",
+    "An index refuses some events whatever its mapping, for example one with a key twice in a patch, and then no rule "
+    "sees it: let your shipper tell you what was refused.",
+    f"The mapping that is offered leaves out a value above {_MOST} characters in an object of the request.",
     "A number in an object is found as it was written: 1.0 is not 1.",
-    "OpenSearch before 3.0 does not find every value in either case in fields of the types wildcard and flat_object.",
+]
+_OF_OPENSEARCH = [
+    "The mapping that is offered has a field for each value that is asked for in an object of the request, and "
+    "OpenSearch refuses an event with an object in such a place. It has no type that takes everything.",
+    "OpenSearch 2.17 does not find every value in either case in a field of the type wildcard; 2.19 and 3.0 do.",
 ]
 
 
@@ -703,6 +777,7 @@ def report(files: Sequence[tuple[str, Sequence[Document]]], store: str, under: s
     open_ = sigma._not_run(found)
     done: list[tuple[sigma.Rule, Any]] = []
     trees: list[Tree] = []
+    asked: set[str] = set()
     for r in found:
         if r.part is None:
             continue
@@ -713,13 +788,17 @@ def report(files: Sequence[tuple[str, Sequence[Document]]], store: str, under: s
             continue
         tree = _simple(r.part.tree)
         try:
+            if odd := [x[1] for x in _leaves(tree) if x[0] != "cannot" and has_invisible(x[1])]:
+                raise Cannot(f"a field with a character in its name that is not seen: {odd[0]!r}")
             if store == "loki":
                 query: Any = _Loki(selector, way).query(tree)
             else:
-                tree = _known(tree)
+                tree = _as_fields(tree)
                 if index is not None:
                     findings += _on_the_index(r, tree, index)
-                query = elastic(tree, index or (lambda path: [_offered(path, way)]))
+                query = elastic(tree, index or (lambda path: [_offered(path, way, store)]))
+                if index is None:
+                    _apart(tree, asked, store)
         except Cannot as exc:
             open_.append({"what": f"{r.title}: it is not written, because it asks for this: {exc}",
                           "acceptAs": f"not-written={sigma._digest(r.name, store, str(exc))}"})  # fmt: skip
@@ -728,26 +807,36 @@ def report(files: Sequence[tuple[str, Sequence[Document]]], store: str, under: s
         trees.append(tree)
     if index is not None:
         findings += _long(trees, index)
-        for name in index.strict():
-            findings.append({"id": "refused-events", "severity": "medium", "objects": [name], "title":
-                             f"{name} refuses an event with a field that its mapping does not have (dynamic: strict)",
-                             "acceptAs": f"refused-events={name}"})  # fmt: skip
+        findings += index.refused()
         new = sorted({x[1] for t in trees for x in _leaves(t) if any(k.type == "new" for k in index(x[1]))})
         if new:
             open_.append({"what": "the index has not seen " + ", ".join(new) + " yet, so how it will keep "
                           f"{'them' if len(new) > 1 else 'it'} is not known: give it a mapping first",
                           "acceptAs": f"not-seen-yet={sigma._digest(new)}"})  # fmt: skip
     out: dict[str, Any] = {}
+    limits = [*_LIMITS, *(_OF_LOKI if store == "loki" else _OF_ELASTIC)]
     if done and store == "loki":
-        out["kube-noob-audit-rules.yaml"] = loki(done, window)
+        held_ = out["kube-noob-audit-rules.yaml"] = loki(done, window)
+        long = [r.title for (r, _), x in zip(done, held_["groups"][0]["rules"], strict=True) if len(x["expr"]) > 5120]
+        if long:
+            limits.append("Loki before 3.0 takes no query above 5120 characters, and then none of the file. These are "
+                          f"longer: {', '.join(long)}")  # fmt: skip
     elif done:
         out["kube-noob-audit-queries.json"] = [
             {"id": r.name, "title": r.title, "level": r.level, "query": q} for r, q in done]  # fmt: skip
         if index is None:
             out["kube-noob-audit-mapping.json"] = {"mappings": mapping(trees, way, store)}
-    return sigma._answer(findings, open_, accepted, {
-        "for": store, "queries": [{"rule": r.name, "title": r.title, "level": r.level, "query": q} for r, q in done],
-        "otherDocuments": others, "limits": _LIMITS + (_OF_LOKI if store == "loki" else _OF_ELASTIC)}), out  # fmt: skip
+    return sigma._answer(
+        findings,
+        open_,
+        accepted,
+        {
+            "for": store,
+            "queries": [{"rule": r.name, "title": r.title, "level": r.level, "query": q} for r, q in done],
+            "otherDocuments": others,
+            "limits": limits + (_OF_OPENSEARCH if store == "opensearch" else []),
+        },
+    ), out
 
 
 def text(r: Obj) -> str:
