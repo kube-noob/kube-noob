@@ -1159,6 +1159,7 @@ NOT_DRIVEN: dict[str, str] = {
             "posture left-behind",
             "posture rights",
             "posture queries",
+            "posture incidents",
             "withdrawn",
             "posture diff",
             "posture report",
