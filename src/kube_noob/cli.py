@@ -4690,11 +4690,11 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         description="A stolen token is let in, and its thief does what the account never did. This keeps what each "
         "account did in an audit log of the past and says what in a newer one is not among it: a command in a "
         "container, a Secret, a login for another account, a grant, a guard taken away. Other new things are "
-        "counted. --save keeps the past in a small file, with everything in the new log that is no open finding, so a "
-        "daily run needs only the log of that day. The file holds names of accounts, namespaces and Secrets, and no "
-        "value. Offline: it reads files only. Exit codes: 0 nothing of use to an attacker is new, 1 something is, 2 a "
-        "usage error, 4 refused, 5 not determined. Example: kube-noob posture first-seen --past last-week.log --log "
-        "today.log",
+        "named. --save keeps the past in a small file, with the new log in it, so a daily run needs only the log of "
+        "that day; an open finding is kept there and told until it is accepted. The file holds names of accounts, "
+        "namespaces and objects, and no value. Offline: it reads files only. Exit codes: 0 nothing of use to an "
+        "attacker is new, 1 something is, 2 a usage error, 4 refused, 5 not determined. Example: kube-noob posture "
+        "first-seen --past last-week.log --log today.log",
     )
     pfs.add_argument(
         "--past",
@@ -10483,6 +10483,8 @@ def _posture_first_seen(a: argparse.Namespace, fmt: str) -> int:
         raise ConfigError("give the log to look at with --log, or --save FILE to keep the past for later")
     if "-" in a.log and not a.past:
         raise ConfigError("--since reads --log twice, which standard input cannot be: give a file")
+    if a.save:
+        firstseen.may_write(Path(a.save))
     past = firstseen.Past()
     for f in a.past or a.log:
         firstseen.learn(_lines(f), since, past)
@@ -10492,11 +10494,10 @@ def _posture_first_seen(a: argparse.Namespace, fmt: str) -> int:
         firstseen.write(Path(a.save), past)
         _tprint(f"wrote {a.save}: what {_count(len(past.accounts), 'account')} did in {_count(past.lines, 'line')}")
         return 0
-    report, whole = firstseen.report(past, (line for f in a.log for line in _lines(f)), a.accept, since,
-                                     same=not a.past)  # fmt: skip
+    report, whole = firstseen.report(past, (line for f in a.log for line in _lines(f)), a.accept, since)
+    _tprint(firstseen.text(report)) if a.format == "text" else _emit(report, fmt)
     if a.save:
         firstseen.write(Path(a.save), whole)
-    _tprint(firstseen.text(report)) if a.format == "text" else _emit(report, fmt)
     return firstseen.exit_code(report)
 
 

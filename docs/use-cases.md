@@ -2314,21 +2314,25 @@ kube-noob posture first-seen --log audit.log --since 2026-12-26T00:00:00Z      #
 
 ```text
 HIGH system:serviceaccount:build:ci: 2 things that it never did before (in 16 lines since 2026-12-26T10:02)
-    2026-12-26T10:04:41 opens pods/exec shop/maintenance: runs a command in a container
-    2026-12-26T10:04:40 create pods shop/maintenance: runs a program of its choice
+    2026-12-26T10:04:41 opens pods/exec in shop (shop/maintenance): runs a command in a container
+    2026-12-26T10:04:40 create pods in shop (shop/maintenance): runs a program of its choice
   meant to be so? --accept first=ae30c616f09e
-also new, and of little use to an attacker: 1 thing by 1 account, in --format json
+new as well, and not in the table of what is judged here: reads pods in shop
 ```
 
 - A deed is a verb, a kind of object and a place. Reading the Secrets of its own namespace is another one than reading
-  those of every namespace.
-- Only what an attacker has a use for is a finding. The rest is counted, and listed by account in `--format json`.
-- A request that was refused counts a step lower. One that was always refused and is let in now is said to be so.
-- `--save` writes what is known of the past into a small file, with the new log in it but for open findings: they are
-  told again until you accept them. The file holds names of accounts, namespaces and Secrets, and no value.
+  those of every namespace. In one more namespace a known deed counts a step lower, but not in one of the cluster itself.
+- Only what an attacker has a use for is a finding, by a table in kube-noob. Whatever else is new is named, so look there
+  for kinds of your own operators.
+- What did not succeed counts a step lower. When it succeeds later that is new again: a guard may be gone.
+- An account that acts as others, as a console does, is told apart for each of them.
+- `--save` writes what is known of the past into a small file, with the new log in it. Open findings are kept there and
+  told every time until you accept them. The file holds names of accounts, namespaces and objects, and no value.
 - What the past holds is taken for usual. Somebody who was there before it ends is not found, so take a stretch that you
   trust, of a week or more: with less, what is done once a week looks new.
 - A thief who does only what the account does every day does nothing new. `posture tokens` goes by where a token is used.
+- Kubernetes' own controllers and nodes are taken to do what they are there for. Whoever has the login of one can hide in
+  that.
 
 It exits 0 when nothing of use to an attacker is new, 1 when something is, and 5 when part of the log could not be judged.
 CI records 21 attacks on real clusters (Kubernetes 1.33 and 1.37) and holds this to finding the attacker in each. The past is
