@@ -111,10 +111,12 @@ validate:
       validate: {deny: {conditions: {any: [{key: "{{ g }}", operator: Equals, value: 1}]}}}
   - what: "who asks: `request.userInfo`"
     rule:
+      background: false
       validate:
         deny: {conditions: {any: [{key: "{{ request.userInfo.username }}", operator: Equals, value: eve}]}}
   - what: "`match` on `clusterRoles`"
     rule:
+      background: false
       match: {any: [{resources: {kinds: [Pod]}, clusterRoles: [cluster-admin]}]}
       validate: {pattern: {metadata: {labels: {team: "?*"}}}}
   - what: "`match` on a `namespaceSelector`"

@@ -43,9 +43,13 @@ def cases(section: str, key: str) -> list[tuple[str, Obj]]:
 
 
 def policy(body: Obj, kind: str) -> Obj:
+    """The policy of a case. ``background: false`` beside the parts of the rule is the policy's: Kyverno takes a rule
+    that reads who asks in such a policy only."""
+    body = {"background": True, **body}
+    background = body.pop("background")
     rule = {"name": "r", "match": {"any": [{"resources": {"kinds": [kind]}}]}, **body}
     return {"apiVersion": "kyverno.io/v1", "kind": "ClusterPolicy", "metadata": {"name": "p"},
-            "spec": {"background": True, "rules": [rule]}}  # fmt: skip
+            "spec": {"background": background, "rules": [rule]}}  # fmt: skip
 
 
 def cell(text: str) -> str:
