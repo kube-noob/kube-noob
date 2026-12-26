@@ -1150,6 +1150,7 @@ NOT_DRIVEN: dict[str, str] = {
             "helm-chart",
             "must-gather analyze",
             "policy migrate-check",
+            "policy ready",
             "posture diff",
             "posture report",
             "rhacs compare",

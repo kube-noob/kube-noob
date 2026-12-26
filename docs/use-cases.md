@@ -3320,16 +3320,39 @@ kube-noob policy generate --mode enforce --spare-existing -o enforce.yaml
 - What makes objects with an account of its own is judged like any user: an Argo Rollout with a new ReplicaSet, and the
   hook Pods of an OpenShift DeploymentConfig.
 
-Through the MCP or HTTP tool there is no `-o`, so the inline YAML is capped at 128 KiB: every rule on every
-engine renders about 380 KB (~95,000 tokens), which is more than most callers can hold. Over the limit the result
-is the counts, `skipped`, `yamlOmitted: true`, the byte count and how to ask for less -- 14,168 bytes instead of
-380,670, with nothing truncated. Narrow it with `rules` or a single `engines` entry, or pass `allow_large: true`
-if you can hold the whole set.
+**Which policies may refuse now?** Under `Audit` the API server writes each request a policy would refuse into its audit
+log. `policy ready` reads that, and asks about what is there as well, because a workload that nobody touched for a week
+leaves no line and stops all the same:
 
-With `-o`, the JSON or YAML result is the path, the file's size and the counts -- not the policy set as well.
-The whole generated set is about 358 KB of YAML, so returning it inline *and* writing it made the result larger
-with `-o` than without; a caller that names a file has already said where it wants the bytes. Without `-o` the
-rendered YAML is still returned inline, because there is nowhere else for it to go.
+```bash
+kubectl get validatingadmissionpolicies,validatingadmissionpolicybindings,namespaces,deploy,sts,ds,rs,rc,jobs,cronjobs,pods \
+  -A -o yaml --show-managed-fields > export.yaml
+kube-noob policy ready -f export.yaml --audit-log audit.log --every-api-server --complete
+```
+
+```text
+ready: kube-noob-kn-s010
+  switch it on: kubectl patch validatingadmissionpolicybinding kube-noob-kn-s010 --type merge -p '{"spec":{"validationActions":["Deny","Audit"]}}'
+not ready: kube-noob-kn-s001
+HIGH kube-noob-kn-s001 is not ready to refuse: it would stop 1 objects that are there
+  What the controllers make for Deployment shop/old would be refused (Pod, ReplicaSet), so it would not come back after
+  a drain, a restart or its next run. Deployment shop/old could no longer be changed, scaled or patched.
+```
+
+- A policy is ready when the log ends with a week (`--days`) in which it would have refused nothing, and nothing in the
+  files breaks it. The week begins after the policy, its binding or its parameters were last changed, and anew after each
+  request it would have refused.
+- Many API servers write one policy per request, the first one that fails (1.33 does, 1.37 writes all of them). So a
+  request that broke another policy may have broken this one too, and the week begins anew after it, unless its line names
+  several. Where policies audit together, repair what the first one names and the others come to light.
+- What is there is asked about as an update that changes nothing, and as what its controllers make: the Pods, the
+  ReplicaSet of a Deployment, the Job of a CronJob, the claims of a StatefulSet. A Pod that runs and is of the template
+  of today is taken as it is, with what a webhook wrote into it. What is done, and an old ReplicaSet at no replicas, is
+  not asked about; an older one that still has replicas is, because it makes its Pods again.
+- A quiet log counts only when it is whole: no hour is missing at its end, it is as new as the files, it holds writes of
+  what the policy looks at, and it is from every API server, which is your word (`--every-api-server`). `--complete` is
+  your word that the files hold every object, of every namespace.
+- It reads ValidatingAdmissionPolicies. Kyverno and Gatekeeper write what they would refuse into reports of their own.
 
 ### Every finding as a kubectl warning: the admission webhook
 
