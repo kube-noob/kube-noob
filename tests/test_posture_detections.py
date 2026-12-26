@@ -18,7 +18,7 @@ from kube_noob.yamlio import load_documents
 
 Obj = dict[str, Any]
 ROOT = Path(__file__).parents[1]
-OURS = ROOT / "examples" / "sigma" / "kubernetes-audit.yml"
+OURS = ROOT / "src" / "kube_noob" / "data" / "recordings" / "rules.yml"
 EVENT: Obj = {
     "kind": "Event", "apiVersion": "audit.k8s.io/v1", "level": "Request", "auditID": "a", "stage": "ResponseComplete",
     "requestURI": "/api/v1/namespaces/shop/pods", "verb": "create", "sourceIPs": ["172.18.0.1", "10.0.0.7"],

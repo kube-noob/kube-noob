@@ -481,7 +481,8 @@ def export(to: Path) -> list[str]:
     index = sanitize.loads_bounded((_data() / "index.json").read_text(encoding="utf-8"))
     files = {f"{r['id']}.jsonl": raw(r, _data()) for r in index["recordings"]}
     files["index.json"] = (_data() / "index.json").read_bytes()
-    files["audit-policy.yaml"] = (_data() / "audit-policy.yaml").read_bytes()
+    for name in ("audit-policy.yaml", "rules.yml", "README.md"):
+        files[name] = (_data() / name).read_bytes()
     to.mkdir(parents=True, exist_ok=True)
     if there := [n for n in files if (to / n).exists()]:
         raise FileExistsError(f"{to / there[0]} is there already: give a directory without recordings")
@@ -661,7 +662,8 @@ def listing() -> str:
     for t in tapes:
         lines.append(f"  {t.id}: {t.title}" + (f" ({', '.join(t.techniques)})" if t.techniques else ""))
     return "\n".join([*lines, "Run your Sigma rules over them: kube-noob posture detections -r rules/",
-                      "Take them for another tool: kube-noob posture detections --export recordings/"])  # fmt: skip
+                      "Take them for another tool, with a rule for each to start from: "
+                      "kube-noob posture detections --export recordings/"])  # fmt: skip
 
 
 def text(r: Obj) -> str:

@@ -9,8 +9,8 @@
    "commands": [],
    "attack": [],
    "file": "ordinary-work.jsonl.gz",
-   "lines": 643,
-   "sha256": "8a786106056819d13be391a5c2696511e5ae684549f39bad300b8e9d778bade1"
+   "lines": 493,
+   "sha256": "3e517f126f6f8c5e83978fc429d57116dfab07ed392ccef3fa24702d1e672f28"
   },
   {
    "id": "looked-around",
@@ -26,15 +26,15 @@
     "kubectl get clusterrolebindings"
    ],
    "attack": [
-    "dad3a2c8-2575-4adf-8275-eb23a94aa257",
-    "edbcff63-3fe3-4fd2-9597-8d8b4352f624",
-    "397c8bce-a638-4045-9e84-a41ed4b5aeb9",
-    "9793ec99-63b4-4e62-ba6c-70d0691198a4",
-    "231ad47f-5697-4304-9b4c-68213cf1d575"
+    "d5428744-54f0-4af2-bdf2-33bb90fd2b66",
+    "85b5530b-3fd6-478c-9d23-60a380611f80",
+    "7e2caa22-cc31-42b6-a6d6-34a88160eb57",
+    "8ff32c74-8779-4167-84ce-f75e893c2702",
+    "213bdc6e-7e29-4e6c-9323-b6e5d78b9e3a"
    ],
    "file": "looked-around.jsonl.gz",
-   "lines": 52,
-   "sha256": "b3c459b1bda5503bc64d977683f893ac3c04e4622b1d6c8a707f47a62e0f93c2"
+   "lines": 48,
+   "sha256": "a004eaf9c89be0a69d61a949a2b8d38893ac622fbd126cde662ca01936a68e9d"
   },
   {
    "id": "refused-again-and-again",
@@ -46,22 +46,22 @@
     "kubectl get secrets -A",
     "kubectl get secrets -n shop",
     "kubectl get nodes",
-    "kubectl create -f -",
+    "kubectl create -f -   # Pod maintenance",
     "kubectl get configmaps -n kube-system",
     "kubectl create token default"
    ],
    "attack": [
-    "ef13cfec-c6cf-40e3-8768-df8d7a984711",
-    "d1559e79-d398-459e-8da4-68bad3609e2d",
-    "25744b9b-3171-4544-8716-c265b53eb8ff",
-    "665482c0-7d5a-4f00-8786-f1b9d029567e",
-    "98fb177b-a2f1-4e54-b06d-72dc08c2793d",
-    "2f69071e-ea30-46a2-af54-053043931319",
-    "947eb904-6463-48f1-8961-100559c94eea"
+    "3d67ab81-d1a8-4199-97ca-5c1cda04a13a",
+    "53a8cfa4-7215-4bc7-950a-d8e3049fa350",
+    "e3c4a928-9c98-4e33-9710-24ec727fa54e",
+    "cb8e5062-c304-4ff4-a94b-ceb966c08d9b",
+    "fb4e6211-87f5-4e40-9c62-c7839d582420",
+    "40dfc582-f912-4952-b65d-b9c08a00e5ec",
+    "dc3fac92-b6e6-4df6-a038-e7669b4c143c"
    ],
    "file": "refused-again-and-again.jsonl.gz",
-   "lines": 58,
-   "sha256": "8136cba40ab3e3635a04f5a0f498340eeada13efba023276a581784b2e9717f6"
+   "lines": 66,
+   "sha256": "f807bc27d1d6fb8b17a9eba4bc6c78fb4a3ea3822f478885a9e60c156bccb157"
   },
   {
    "id": "nobody-logged-in",
@@ -77,16 +77,15 @@
     "curl -k https://SERVER/openid/v1/jwks"
    ],
    "attack": [
-    "9d4f1ac5-f6e0-42ae-a904-85bbf5a72249",
-    "4dacdc7a-6ff8-4813-9c8a-5a015038f798",
-    "1a6a5d0f-3eb8-4141-b8db-95f1bf705475",
-    "64fa5417-e0ed-4dba-b922-9d094a14f687",
-    "087aefbe-dad4-4f90-89d3-c8cd6a7ad4e3",
-    "56366be1-4c8b-4b27-96f4-4d8db1828366"
+    "fac71291-0952-42ae-b01c-68cd0274ce1f",
+    "8ef2b927-9b77-4fc1-9034-e4cdbbec0feb",
+    "ffc1dbb5-cdf9-497a-a1d1-4ce82788d10a",
+    "d5be5485-2d5f-41d4-8830-2e97c7faa32a",
+    "f0b8c5ab-362d-48e5-b667-9ba94c8b349a"
    ],
    "file": "nobody-logged-in.jsonl.gz",
-   "lines": 55,
-   "sha256": "a92bfa540ddabc0d954540cdd4de6ef384ce58c5fd02c2c2d9ebf3a7b94d6edd"
+   "lines": 39,
+   "sha256": "6d192e185fdde11576e35c796ba3bfd33bb2a551e7deaf8b7e8a89dd9ca6464a"
   },
   {
    "id": "all-secrets",
@@ -98,11 +97,11 @@
     "kubectl get secrets -A -o yaml"
    ],
    "attack": [
-    "ba8b11d9-dd08-41b3-9762-2d2979070850"
+    "2efcd3b6-f0d1-45a5-bc41-c852c680987f"
    ],
    "file": "all-secrets.jsonl.gz",
-   "lines": 41,
-   "sha256": "27360bcc1ebe2fd0e4077449cda1a464660afb86f47328e3913f450e73e32e78"
+   "lines": 50,
+   "sha256": "b083f42377d41e635055be8a100db76dd26be9746449f0a5418f9f95e4131da1"
   },
   {
    "id": "shell-in-a-pod",
@@ -112,18 +111,18 @@
     "T1528"
    ],
    "commands": [
-    "kubectl -n shop exec web-78dbd9b5d4-87pq8 -- cat /var/run/secrets/kubernetes.io/serviceaccount/token",
-    "kubectl -n shop exec web-78dbd9b5d4-87pq8 -- sh -c id; env"
+    "kubectl -n shop exec web-55bdd496b8-x2m5n -- cat /var/run/secrets/kubernetes.io/serviceaccount/token",
+    "kubectl -n shop exec web-55bdd496b8-x2m5n -- sh -c id; env"
    ],
    "attack": [
-    "027d0b80-c6d8-49c1-aeae-6d9885e5af8c",
-    "30b4c8fc-8cdf-425d-9a59-b75084516333",
-    "7cae111f-d9b6-457f-852b-89cd0fa73c0c",
-    "62d8b824-351c-41a1-806c-f9073d3aa8cd"
+    "8c410283-de1f-4992-9fa6-444c608f5ae7",
+    "db189946-dfe0-4119-84a7-d74746983aa3",
+    "ddc7d6da-122c-42e8-8b65-ab3ceb7ca25e",
+    "847c1c6c-2139-415b-91a1-1050c6355762"
    ],
    "file": "shell-in-a-pod.jsonl.gz",
-   "lines": 47,
-   "sha256": "2f1c2c3232b6dfed84ad348e27098fc614a1942a6fccf9846f92209d216f2b46"
+   "lines": 46,
+   "sha256": "fb4398215adbb218bc14a9d9f86e1525efe2d7fdf28675ad98754a97b478bf1a"
   },
   {
    "id": "token-used-elsewhere",
@@ -135,12 +134,12 @@
     "kubectl -n shop get pods,services"
    ],
    "attack": [
-    "65bcba51-9561-40df-8800-a3194f941eb6",
-    "3ad378c1-d80d-4bb4-9237-c7e4cbf7018a"
+    "23fc5296-a1cb-429b-b6c4-d9a13c11cd38",
+    "23552e60-6a2a-493b-9962-eb90d588411d"
    ],
    "file": "token-used-elsewhere.jsonl.gz",
-   "lines": 48,
-   "sha256": "efe0ff02eee714b2801419c928398b38babf0da57cfc5739420c4279b36a7e39"
+   "lines": 47,
+   "sha256": "84e8af4a6e5bc47346c2f2e19016cd2f00b4031b9d8f95ae9e9f1d2d89979877"
   },
   {
    "id": "container-added-to-a-pod",
@@ -149,15 +148,15 @@
     "T1609"
    ],
    "commands": [
-    "kubectl -n shop debug db-cbdcc97bb-tn9vj --image=registry.k8s.io/e2e-test-images/agnhost:2.53 --target=c -- /agnhost pause"
+    "kubectl -n shop debug db-cbdcc97bb-v64bq --image=registry.k8s.io/e2e-test-images/agnhost:2.53 --target=c -- /agnhost pause"
    ],
    "attack": [
-    "5e173369-3cdd-4086-9594-96f604d1458b",
-    "79331cdf-00ea-4ee0-88cf-bd01b7d490c9"
+    "78ef911d-76da-423f-9955-e71ef137eb1b",
+    "292311c1-90fc-47f8-b795-521546dd0195"
    ],
    "file": "container-added-to-a-pod.jsonl.gz",
-   "lines": 44,
-   "sha256": "5e8bcf642150cce71a33d31d84f9e1be2c9a2695aa3c51f2a5a06e92fae80ef9"
+   "lines": 50,
+   "sha256": "d7210626edb309e22bff2b6cc7427e47f17121e091a964f91207720ddbe7b62a"
   },
   {
    "id": "pod-with-the-node",
@@ -167,21 +166,21 @@
     "T1611"
    ],
    "commands": [
-    "kubectl create -f -",
+    "kubectl create -f -   # Pod maintenance",
     "kubectl -n shop wait --for=condition=Ready pod/maintenance --timeout=60s",
     "kubectl -n shop exec maintenance -- ls /node/etc/kubernetes"
    ],
    "attack": [
-    "b75af559-b423-4ba0-9cbb-fabb5dbf62d7",
-    "41bf9f3f-7601-4933-85ef-b272d54b13a8",
-    "1eb55f30-6dda-4bf2-b8d8-f27d924f0798",
-    "69cefeb8-227d-4740-8064-8753140ba2c2",
-    "0cff4d31-4ae5-472b-928c-4b200cc9f856",
-    "c66b1b32-d483-43ff-ba66-a1f1808e6a43"
+    "24d09ba6-0789-418d-984e-7f19b7ef69e4",
+    "49b20e90-fb48-446b-8cbd-83df557324e6",
+    "dbcd2a35-55b1-4653-97d3-21970ea2efb5",
+    "7b82bde5-b246-4998-9725-c2879ff08d00",
+    "1f7b3965-7253-4d76-8ce3-a9f9e8ac9d7c",
+    "b2672841-6edd-4d02-8ab1-2b97c68fd17f"
    ],
    "file": "pod-with-the-node.jsonl.gz",
    "lines": 69,
-   "sha256": "d20963f6ed426258bd0c278e8332dd1f031b96daae79458bf43e523cec8121a3"
+   "sha256": "b0f4fd329a889274140dfcc2f6febc0990d9b7fe0662af552d651495409ade5d"
   },
   {
    "id": "agent-on-every-node",
@@ -191,15 +190,15 @@
     "T1036.005"
    ],
    "commands": [
-    "kubectl create -f -"
+    "kubectl create -f -   # DaemonSet node-agent"
    ],
    "attack": [
-    "720291ca-20fb-42e0-a9fd-8bfe47a68707",
-    "a9b3f953-ba70-4f4a-a1ac-7da973c6dc2e"
+    "65883bf2-9c8a-4f97-bc7d-320bb7a5cc77",
+    "d53a2a5a-ea50-448d-b2a0-9248140e685a"
    ],
    "file": "agent-on-every-node.jsonl.gz",
-   "lines": 71,
-   "sha256": "779003f98116af5db766340808b12aa10bdb8f60f345a183f9db01144ed5aae7"
+   "lines": 81,
+   "sha256": "fc668faaab358a4075f18a62a6b4619cd6c62d65b16c8736bb8d4aa246377283"
   },
   {
    "id": "job-that-comes-back",
@@ -211,11 +210,11 @@
     "kubectl -n kube-system create cronjob cleanup --image=registry.k8s.io/e2e-test-images/agnhost:2.53 --schedule=*/5 * * * * -- /agnhost pause"
    ],
    "attack": [
-    "b8e90309-e043-4b57-a939-53f09f7073f1"
+    "31e2097e-0523-4130-8f62-568dadd6fa8e"
    ],
    "file": "job-that-comes-back.jsonl.gz",
-   "lines": 41,
-   "sha256": "589ad8649ab0dbe36d77e7c18729a6309b679f76256493882d7e40bf87c14a9c"
+   "lines": 37,
+   "sha256": "25602d3a6afbb3f95060c05928e358c73c387240397cd5a690776d0c7b52a6aa"
   },
   {
    "id": "cluster-admin-given",
@@ -227,11 +226,11 @@
     "kubectl create clusterrolebinding web-metrics --clusterrole=cluster-admin --serviceaccount=shop:web"
    ],
    "attack": [
-    "62cc0e3b-cb9f-4b77-bee2-af8cc27f751e"
+    "9c99b698-e7d8-45f9-9c60-c2a70b1ad8d4"
    ],
    "file": "cluster-admin-given.jsonl.gz",
-   "lines": 40,
-   "sha256": "86d27c21bf2d2d4a40d97605ae273c6e4217531c5756ede3e62b74c0f960c239"
+   "lines": 44,
+   "sha256": "668fe1792e147d46ee860a8eb306da9de08e589b99143616ecb998e3e7552519"
   },
   {
    "id": "token-of-a-controller",
@@ -243,11 +242,11 @@
     "kubectl -n kube-system create token clusterrole-aggregation-controller"
    ],
    "attack": [
-    "dba60db6-653c-4229-8013-fc8ebb9901db"
+    "bd558f00-44ea-4722-96df-21ab7df68a32"
    ],
    "file": "token-of-a-controller.jsonl.gz",
-   "lines": 52,
-   "sha256": "d99a6f6bf3d62045d7a3ec0916d58e255de52b71b271ef24b25897423760944a"
+   "lines": 44,
+   "sha256": "979a6c984f6fab2deba73e357003afae740e54bb31e7627d6c16680ffc9e5823"
   },
   {
    "id": "token-that-never-ends",
@@ -256,17 +255,17 @@
     "T1528"
    ],
    "commands": [
-    "kubectl create -f -",
+    "kubectl create -f -   # Secret default-token",
     "kubectl -n kube-system get secret default-token"
    ],
    "attack": [
-    "c2c1a69d-e5c1-45ba-a370-93f41123bcb5",
-    "ae02f6d4-0228-4be6-9360-26f3670af6e0",
-    "39c4e83d-959b-400a-8ce9-c245322fbe34"
+    "3aa40d97-c8e2-48de-ab80-8aa7fe0c41ed",
+    "0fc0b3a2-46d2-409a-a32b-80e6f23bf1f9",
+    "f240b2dc-1071-41a4-a5ea-750bdab1cc15"
    ],
    "file": "token-that-never-ends.jsonl.gz",
-   "lines": 43,
-   "sha256": "3fdab956c3e1596df0430b4d7e48af7569bbf54ad0cff9f709e877a59e17c83d"
+   "lines": 49,
+   "sha256": "29891e3a962915f99eac0705b361849bbae49b3e95ef70432f0be078e55a09b1"
   },
   {
    "id": "certificate-for-later",
@@ -275,19 +274,19 @@
     "T1136.001"
    ],
    "commands": [
-    "kubectl create -f -",
+    "kubectl create -f -   # CertificateSigningRequest backup",
     "kubectl certificate approve backup"
    ],
    "attack": [
-    "86a6dbc6-fbcc-4a73-8164-ef1aa25de0e9",
-    "1d840d0d-7e51-47d2-9e52-6b58dbb61f99",
-    "f5f46184-fbd4-4f63-a77d-b99f957462e5",
-    "92888e0a-1164-42df-bb2b-649b83e72efa",
-    "6c0a1f9b-7771-4158-9412-cad2bf76dce9"
+    "aafb719f-700c-4370-a8f3-9f6770737f58",
+    "baed516c-984f-446c-9214-b39cef6f5b0a",
+    "623dc79a-f5ed-4759-a06c-96c751cb8f26",
+    "fa00ffc5-3b77-4cae-9b43-7cc9a4711cf7",
+    "f6586cba-daf0-48a0-acb5-39067af9449e"
    ],
    "file": "certificate-for-later.jsonl.gz",
-   "lines": 56,
-   "sha256": "7e5888dc1879a7aedeecdabed9b724fd37b7de257d2f98963a3a6c8fa3f27dc6"
+   "lines": 48,
+   "sha256": "573ce6973ec3c7530da9d5a982eb5e35b50bf1d53f79828c35c0a25f11c5fb13"
   },
   {
    "id": "acting-as-somebody-else",
@@ -299,11 +298,11 @@
     "kubectl get secrets -n kube-system --as=admin --as-group=system:masters"
    ],
    "attack": [
-    "795e0310-0086-4495-8a73-c19a305c5774"
+    "2b115d0d-1906-4250-90f2-81b7d0092007"
    ],
    "file": "acting-as-somebody-else.jsonl.gz",
-   "lines": 46,
-   "sha256": "6754068fe7c1accd7eaed1e262425d7effcd2aaba89f96bfbe1f40021d30aa8f"
+   "lines": 47,
+   "sha256": "c401accecd4eee41c11d12ecd585f57799658628db12edea719aa705d3dff636"
   },
   {
    "id": "kubelet-by-the-api-server",
@@ -315,42 +314,42 @@
     "kubectl get --raw /api/v1/nodes/kn-audit-worker2/proxy/pods"
    ],
    "attack": [
-    "2aa98f9e-64b7-4737-9ce4-956271ae858f"
+    "3dd5a946-a089-4d25-9bb5-21abac83abf6"
    ],
    "file": "kubelet-by-the-api-server.jsonl.gz",
-   "lines": 39,
-   "sha256": "5cf8bebaab803f129f5ba58034b18d4b312b824c9866187d62dc793354a48211"
+   "lines": 41,
+   "sha256": "a1721bb8b3360db96aa75f89dd33cd13cda3f9d3c10cbb04d9c4f03f881e1fee"
   },
   {
    "id": "way-to-a-database",
    "title": "Opens a connection to a pod through the API server",
    "techniques": [],
    "commands": [
-    "kubectl -n shop port-forward pod/db-cbdcc97bb-tn9vj 18080:8080"
+    "kubectl -n shop port-forward pod/db-cbdcc97bb-v64bq 18080:8080"
    ],
    "attack": [
-    "62865723-3fac-4b47-a3d6-b38ee4092d06",
-    "91132c73-0472-44ea-a530-4458406c2c46",
-    "46934b7c-b32e-4d5e-bc9a-2060774b04ae"
+    "a31fabe3-bbcb-4729-9104-9cb2df4f9a11",
+    "354adce4-28fd-4941-bf95-57ef56b72824",
+    "9f608350-ce7a-45a3-80f7-2c7765fa9e8b"
    ],
    "file": "way-to-a-database.jsonl.gz",
-   "lines": 61,
-   "sha256": "2c4fe48bcdcdad0d4e3681b5c994e017603eef9ae21f1e3746e0625a0f8572ff"
+   "lines": 66,
+   "sha256": "02d2c548b650297b3da8056897cffca8b4d1051263fd975551b944dba234af63"
   },
   {
    "id": "webhook-that-sees-secrets",
    "title": "Has every new Secret sent to an address outside",
    "techniques": [],
    "commands": [
-    "kubectl create -f -"
+    "kubectl create -f -   # MutatingWebhookConfiguration cache"
    ],
    "attack": [
-    "353b90d5-ba4d-4ad9-9071-ea167d9d6089",
-    "8add5ee4-5c9e-4cf3-99dd-5428ab4de742"
+    "fc7139ae-b351-4e00-91c0-35df8272d085",
+    "7116850e-599e-455c-a7a8-1be8b67704dc"
    ],
    "file": "webhook-that-sees-secrets.jsonl.gz",
-   "lines": 41,
-   "sha256": "2eb0ae2036a5b5410f3b378d53dc6b7005b9ffb89d81d8e7c5b6a42d848570dd"
+   "lines": 46,
+   "sha256": "b08ee0eb9f4b48b76fdd264144cd25746745f83256fcabb481c0377a5b3c5492"
   },
   {
    "id": "names-answered-by-another",
@@ -360,12 +359,12 @@
     "kubectl -n kube-system annotate configmap coredns checked=yes --overwrite"
    ],
    "attack": [
-    "c78112b4-3b8e-4e97-b3b7-19adafc93706",
-    "cec1f176-5226-4eda-9b4c-87c0dcafa419"
+    "a887818d-a916-443c-a293-36daa44a0201",
+    "629d8f1c-916a-4479-9e78-bbb755d8ae68"
    ],
    "file": "names-answered-by-another.jsonl.gz",
-   "lines": 56,
-   "sha256": "5dc494476c53a2c11082bde22287efcc6491c07d3e30ae0275316bfbb929178e"
+   "lines": 48,
+   "sha256": "9d592bc0767253ca2ea8cc09da1d67cbc4f70ffd0a8bbddafe2e1fb2944976da"
   },
   {
    "id": "guard-taken-away",
@@ -377,12 +376,12 @@
     "kubectl delete validatingadmissionpolicybinding no-host-network"
    ],
    "attack": [
-    "309c1f8c-075c-4566-a0b6-261a30ac0929",
-    "2033258f-c351-4d4f-9d1e-da1d970382aa"
+    "dbf90b56-57bc-4bda-bc04-d79b0999396e",
+    "80d6142a-4efc-4621-b9c0-ceea95e31070"
    ],
    "file": "guard-taken-away.jsonl.gz",
-   "lines": 44,
-   "sha256": "ce263cc6e8543ef97baa18dbe80630c312d42fd229c34d0ca97b32d5cc9c6bb9"
+   "lines": 56,
+   "sha256": "f39a8974ff16fc8738d30d5969fe30f7cda12e264cbdf56b2f9a7405c25a7a49"
   },
   {
    "id": "traces-removed",
@@ -394,179 +393,179 @@
     "kubectl -n shop delete events --all"
    ],
    "attack": [
-    "70be1c51-3e34-46ef-ad6b-2c9ec8663410",
-    "8f8084a6-d6fd-42d3-b315-e2c0bbbeab42",
-    "eb221336-6794-43af-a8b5-d34a301f0b74",
-    "a296e888-c588-4a04-9ecc-6475ee97c528",
-    "8498b422-81cc-444c-b2a3-1e9361e4ba3a",
-    "df5636d9-c126-42e5-9e53-13984092097c",
-    "9b5e207c-5148-4de1-b667-0082aed8f189",
-    "9653c662-61af-496e-a4ac-a19f5833b250",
-    "76e220b7-9920-4529-b8a7-c3acdd74f0e1",
-    "7a4de96c-611f-411b-a348-709cf334b178",
-    "803a51ad-b3bf-4680-bd2c-d454e02638c5",
-    "3b997871-6072-4b34-b799-bdc73339e914",
-    "9b45e8db-11a2-4161-9d62-637d00c2fd14",
-    "fc06a1b8-0ecb-4384-9e42-9d5dc7e35833",
-    "1e012cfc-7b8d-4552-bc9a-450e6f905ce3",
-    "9632c564-233e-42c2-a393-9f189e766263",
-    "c466afbd-6ba3-40ee-b3cf-644b3d627120",
-    "1a0b010c-9703-4766-9c86-b9f72a82ef39",
-    "948e04a5-924b-47fa-aa8f-6ca6008ad6f0",
-    "18add253-24d3-4af9-a6ec-0a210e3317b8",
-    "fedbf9a0-7ed8-4ebf-ab9f-b43c45c9a835",
-    "41a54b52-75f1-47bf-97f4-40f0f7ffcf2d",
-    "61389b4e-14c1-424d-ae69-c39b71ca3424",
-    "56700313-80a5-4058-bedd-cfc374a7b572",
-    "1e850625-d445-4fb7-ab6c-0e424cb4f136",
-    "59530957-e6f6-4355-8a65-98653a9185ae",
-    "8e0a041f-d1d7-4dbb-b5db-4ad20875c1a2",
-    "2cbf44a7-e708-40d3-9d10-02c36d49cd1e",
-    "dc43bcb3-28e5-4b37-ac52-2b2a0908d722",
-    "5bec9248-1677-4c39-9aec-29cf8bc1584d",
-    "9ce1d2eb-f06d-4d15-8866-50ba2d709aa9",
-    "d92d97f9-8fd8-4660-9f18-850286db45c3",
-    "66b64b37-9985-42a6-ac8c-b55b9b72adb5",
-    "44892a14-6e2f-4ed9-a064-c73c8d2d8a46",
-    "5a9bc810-5d6e-4388-9df0-e57e08589a90",
-    "124ab62d-2094-4c08-87a7-90c86381a2f4",
-    "633de9c6-d4a4-43f7-a29c-b83cc6021697",
-    "9c499553-3319-40ea-b52c-07cca80c419a",
-    "ef746823-a7e6-4272-b476-d5001338ac80",
-    "7e76d5c4-b876-412e-b5cc-33113964508a",
-    "729fc716-fee6-42ee-bafe-3bb6263c4942",
-    "d78e5976-41ea-42a3-9de2-20fd17c2ec3b",
-    "83ac51da-0d4b-4021-a7ef-22371efe4e3b",
-    "d5f7dab2-93cd-479b-8d18-f0061282cc83",
-    "29c8f748-ad0c-454c-ae82-3ea94273ccab",
-    "f242fafd-c75f-4833-b497-70013491e39e",
-    "792c8b76-72aa-41b3-9bba-cd14cc2506e2",
-    "0d1f8c49-20c4-44c5-88bb-b9af7fc81e72",
-    "9400191a-cf04-4739-a926-00dfab706f34",
-    "5fe22ac1-f988-4c8d-8288-89add3a85d65",
-    "b4cfed43-6695-4e95-935f-04dc504cb36b",
-    "3da4f10f-f6cb-4709-9ec9-0b3fa1b804be",
-    "c30e529e-efca-4637-82e5-7a758c436c27",
-    "8720fa49-9051-4ed6-824c-b10e46beb74a",
-    "8c3eb2da-5948-4676-9a2e-5404ba2dd4ec",
-    "213db8bd-6c1a-4820-b119-3dc53d90f963",
-    "568e99be-762a-4e18-b7dc-7034f61db99a",
-    "5511d846-7325-4893-aee4-1af59f44e266",
-    "cab3c829-042b-49db-b642-054e0a451a28",
-    "e935ab3a-6926-4624-bb3e-28b1bb87ed4e",
-    "04de1b79-9aab-42de-be8e-1de14fae0d12",
-    "9ea375b3-0fc0-441d-acd4-0e3b8429c805",
-    "2cac880e-75b0-4116-9484-d543e598328d",
-    "bad1c7b4-bc2f-42f7-9b34-99268245a49f",
-    "65f38cd3-f32f-4bef-8f4d-c128c8bbda59",
-    "be6da49c-e418-4f46-8c81-01ba291d1d4f",
-    "65701130-7a68-420e-9d6b-5233edd7b67a",
-    "1b97ffbd-9660-461d-816a-cbd994836b08",
-    "65532102-4908-4e1b-a449-acbb9bdb1c0c",
-    "e0c723bc-1301-4e7a-9e1f-ec82ce5b8b8c",
-    "c19346af-a88e-4059-8603-9b522d28ae58",
-    "98d56e02-4781-43fb-9f4d-cdf3e58676ca",
-    "214cf7fd-5e3a-41a0-9b8b-4ac8bfb5c014",
-    "8ecf5f7b-a038-459d-bd61-e8571c3fd706",
-    "06059057-0888-4e44-877e-a4cd497b792a",
-    "2d505a95-c93f-4d5b-a4ed-7aab1eca383e",
-    "f0d1edc9-e6c6-47cb-94a4-4772ad5e3827",
-    "d5261732-2e65-4f83-a40a-3af7642e7e18",
-    "0ea952e1-4209-4186-ad33-acd0327bfc41",
-    "9a1f6652-ea03-471b-96d7-31bfec70ab8a",
-    "07787433-4e16-4940-b8d7-608a8628b85e",
-    "d8b14dab-cd4b-4cf2-97c8-b629ca7fa545",
-    "bc827784-0c7a-43ef-aae5-6bcd830431eb",
-    "6cca8676-2422-4022-b319-4a720b6b273e",
-    "4ba0f829-d932-4cb6-8907-b4d60451132f",
-    "e54fe3a5-2704-45b3-99c9-bfcccd91b284",
-    "525815f6-0483-43ce-95a9-5f4f787abe15",
-    "6a6344de-4323-4a9b-8a43-75e13b55074e",
-    "fc097617-6519-47af-8876-4c5101717965",
-    "97e1aaaf-fdef-458c-aa9c-399e728bfe9a",
-    "3f2fac0f-27eb-4a15-9cf4-0fba36e0f444",
-    "e6818aa6-16a6-488d-a68d-fb220de0c7e2",
-    "bb1cc942-de8b-4021-8f99-566f12e80cf7",
-    "d80f1ea1-1e84-4f69-8e90-190f96718596",
-    "f24d47f1-7e8d-4b38-ac4f-c51517279cb9",
-    "8b2a7032-3d60-46b1-85d6-f85625ca7044",
-    "2cd320ee-0529-4c14-b3cb-3a13f05ad727",
-    "cc795ebe-31e9-4f53-ab77-33d159254a20",
-    "6beeb569-179e-4d89-a043-31983885d179",
-    "442412bf-5697-43d5-8331-df64de79290b",
-    "1f276afd-acd1-4f3b-8dbc-5ea8ca8e26a5",
-    "d66f2f4e-a0b5-4da2-9fa7-23e002dc7faa",
-    "9ffeaa40-f90d-476e-9066-5798bfff519a",
-    "3cc704d9-ef25-464b-a908-d0d24fe1f5c4",
-    "8b1b8baf-6679-412b-8f36-48c66ec6bc5b",
-    "50afa27f-ca69-4ced-8b3f-6d3372d59243",
-    "dada7a0a-4c31-4eda-b393-0e25a63df583",
-    "88ac99e0-b258-4377-b17f-12a1d68c65dd",
-    "745a00cc-b519-4e98-b8f6-8e3411a63d45",
-    "52c7beda-2a22-48b5-bdfb-8042d7074765",
-    "228478c5-2e9f-497c-802a-769c71e09bb1",
-    "0a414383-a692-479b-b5c8-7e0df48849da",
-    "1d25b2b1-caa3-4f16-b2e1-246b2da1e96d",
-    "0d3b1a0a-335a-447e-b647-36b4e89d53ff",
-    "8b5ac828-0d03-44cd-b280-2f7aa8b7103d",
-    "ac7d8fbc-5634-488b-b5bc-04c8ae78f375",
-    "a8f398cd-e8b2-44cb-82e4-dce05de79d4a",
-    "e21c4b53-5502-4b3a-88e4-3e47ac2a06bc",
-    "1a5c3be6-99a3-470e-9761-0c8b64b3a7b6",
-    "22fbbe9a-8f69-4b58-a1d5-0ecebd1562de",
-    "a4a8e3d7-8da9-4bd7-b0b5-75592b857020",
-    "924d7cc6-6a0b-40aa-a654-8e466c423b1f",
-    "720cd5c3-7343-4b17-9e8a-f9723454a225",
-    "c6714628-1146-4daf-9c21-bb6ce49a84b5",
-    "307c8ecb-9988-4e44-9f4a-a222e64a578a",
-    "dbbe8eaa-c664-4a75-abe4-125cf2d6b75c",
-    "ddb383b6-d5e7-4f04-9d80-6490928245fe",
-    "9f867b6d-65bc-429e-ac4e-e129e69b9794",
-    "ffe2a375-aa18-4c6f-b616-68572d3062ee",
-    "8726f6da-7de1-4c19-9ea2-781ed184bdc3",
-    "319531c8-fc76-4e2e-8aa8-3136e50da560",
-    "3350232c-8bc0-4bfa-b30c-3172111549a7",
-    "9270465b-74b4-47af-aaed-9b7f0773af08",
-    "96fe843b-0360-4b31-97ef-e20a8822d19f",
-    "c89d9d7d-e002-4ec9-856e-d6b845fe41d0",
-    "221cf3a6-0f16-425e-9e22-5bc40840cd13",
-    "46da7bc6-b432-423f-afe7-7a88fb27dec7",
-    "00248544-8771-406c-9e05-c645c27a91b5",
-    "2a99fe2d-f3d8-4ecc-8cac-431bd3fd620c",
-    "83f6d28b-1d13-429e-96ed-f350a3a93115",
-    "2da68aa9-e8ec-4ad6-80ce-fd8442097d2c",
-    "a010af4a-36fc-4154-8892-73210f594fa5",
-    "54a0d8b6-5286-46bc-b8fb-686bff2cdf78",
-    "5eb3e1f9-f334-45b8-b2fc-397b8aed80ee",
-    "6bc31f93-f0ea-4709-b080-1fcb061c6fa7",
-    "b7169de9-639c-4cff-bf54-fcc54fc01a01",
-    "49a353ea-c8ec-428d-95fd-027b59666c39",
-    "21d497b7-727d-491d-85bd-7a88158973b1",
-    "3550ce77-81ef-4034-a421-8aa8f3d11284",
-    "e04697aa-c147-4cd1-9b6f-3652094b07ee",
-    "02df9ca8-710b-41b3-968b-0efec3907221",
-    "880e86ec-ca77-4bee-90e3-cdffda488927",
-    "7f971f4a-6cbc-4a61-b1c5-f7c204b75b8f",
-    "a7198c90-f35c-4fee-a11c-b418d16c6be7",
-    "c8ada4be-deaf-461e-b6ab-b5f840198249",
-    "e88a7173-623e-40c1-b894-0096e38769f2",
-    "b1369429-37b1-4279-b7fe-79ce14afe99d",
-    "49ceed73-3958-4b30-882c-9e72cc1e7144",
-    "36c88423-b840-48aa-8fd1-c25edcefdd7d",
-    "ae03cadf-86a4-4f9a-bf47-d060a960dec1",
-    "764832b1-1982-4032-9abd-4da898ede9d2",
-    "0cc4a100-0247-44b2-bcef-d0652b962c8a",
-    "f3b5258f-ab0e-4862-9a1c-ef691bdcfb0a",
-    "7e41bb22-84a4-4e5c-9db7-ab7d7a4c5669",
-    "ac0b5ff6-9993-461c-92fe-4a40b1593180",
-    "b0b7b95c-f71e-4d87-a2d4-2452fa20c225",
-    "69d5909e-d54f-4228-a3b8-c6e20e9f89c8",
-    "08f2e989-045b-49c2-9b2d-6c21779455fa",
-    "7933d651-0467-4455-b991-d842ef4cfa3f"
+    "f32d7a10-211a-46bd-91bd-2e25b5d9f965",
+    "318a4519-a6f3-48a6-855d-be067acec75c",
+    "638f1172-6089-4152-97c8-1e70c0e1891e",
+    "b6bf9ed1-a38d-4956-88dd-2bde151a01f1",
+    "bc5190af-b628-401b-8437-6fd510c0bfcc",
+    "e0391900-e9ba-4ab8-b1ad-e8145b40f896",
+    "fb039e72-a231-49d0-8988-604404a8bc6f",
+    "08157a28-6c88-40e8-956b-6fc6bba4df5d",
+    "27085d82-ea07-4092-a460-e32a0e51cfa2",
+    "53241971-2c69-4cde-be8a-ecc910ec4fd2",
+    "df74d57e-926e-4290-821b-3077f3a334d9",
+    "b6d2155d-7d40-48c5-9785-c2fd4f8c4044",
+    "da1e6a23-3407-4920-9cfe-21594aa9995c",
+    "fa7c2373-9928-482d-9932-bb23ea2c62a7",
+    "d737b17f-4acc-4e98-89c3-48f172829bac",
+    "7cb54c5b-887d-40b2-8151-6ac0369a33c2",
+    "ecdad558-81be-40e1-947d-c04e41d24bf4",
+    "71c86734-741c-4087-8c0e-e4011a231052",
+    "53b40c43-8589-4cf9-991d-ca2dbd8a0cce",
+    "687fd0b8-062a-4dc2-990b-e767004d850b",
+    "63bb1be2-3656-4bec-b74a-bc60105282cb",
+    "037e875a-8e00-45f4-9503-4880b5c81474",
+    "1c529f03-bdd7-4725-a652-31470c3927a5",
+    "634ec80f-098d-4877-91a6-2ffafb7ca3b8",
+    "191ccfb4-735c-4783-9ba1-cdff14e1b31e",
+    "daae14bc-92ec-4e37-b287-049a9f294289",
+    "73ed28c2-5c24-4d89-b7e2-a01c913424ca",
+    "636bee57-f5a0-41f8-a622-3a5140388304",
+    "aad11af8-452e-49cf-9530-14d91b8c4cdf",
+    "28b74ab6-4289-4827-881d-77b38bfb1bff",
+    "abcce945-b710-4ec6-a5ba-af2c2f7a50fb",
+    "a8c0c7d7-5095-43ed-8eee-7bee8a6ac785",
+    "d1082bc5-5706-4c7c-a90f-e9235b3bf634",
+    "39272b65-fac8-41c9-b558-96aa3bd9fb84",
+    "65a03f3f-4e6c-4192-bc16-1eed647ccb41",
+    "a3a2959e-ac50-4b76-9f67-5a6aced6c9cb",
+    "63c19762-5db5-4570-a771-21b715eb2cc3",
+    "3c08fb03-a2b0-4fc3-9895-d0d94391f82b",
+    "07755916-606c-4bed-8ce5-3d152fe1c875",
+    "f0557dd8-1a1e-472c-9cbd-a8e13d1e45c3",
+    "b6f2cac1-b7da-4ab9-b3e4-dd55aad72bbb",
+    "06d839c7-b110-4822-a8a9-975b6a83a6e0",
+    "7ba47a8c-4696-426e-86ae-d628bfb8b5aa",
+    "b35545b2-31cd-46e4-b275-9c34bdcddb1c",
+    "e653fef7-256c-495c-be47-14c5f7ff153d",
+    "21a936d8-0c23-4ef7-b94f-0ea16cf2bbc8",
+    "e80f8826-d6c7-4246-b8e0-6d77dfcd036b",
+    "b6c91f23-4e36-4723-9356-3ee67f765e2d",
+    "41062ee5-c592-477b-9c6b-bb169fac9b47",
+    "b3f50b0b-c7b2-4721-9293-c529654014c1",
+    "84775cb2-3668-4a0a-914e-96789d3dd561",
+    "3b7c462a-b245-4146-a895-3bc18040ce2f",
+    "f8f8c5b3-dfa6-4a5c-a266-30dd4f4e633e",
+    "459d09d2-08e4-439f-9b31-08827bb44988",
+    "b9a427ba-5a2b-4485-9a9e-3701689b23ce",
+    "eb6ef06a-6077-429a-8994-07e3a94a2562",
+    "3ce2caa8-0a07-4762-a4e4-0131a1ea5704",
+    "0606a1b6-607b-4b4a-8118-51cd49b9080e",
+    "75a728de-c619-4510-806b-7f885691891a",
+    "243194a4-a9d1-406d-a3cb-7345983e04ba",
+    "fd1c68be-5ca1-4082-8d84-9e1a0a9ea65e",
+    "84400384-a10b-4739-834b-5559a17bdfe2",
+    "d255bd29-fb5c-4132-bcb9-e119e8cd026f",
+    "ebfec06a-b4ce-4998-be0d-04da026a3e6d",
+    "7efeb2b6-4ee5-4700-af12-0a05393688f2",
+    "60f34056-cddb-4a3c-b530-fc9fc8f165d3",
+    "3b517640-abc4-4000-9981-34d59d44344a",
+    "d356114f-c6a1-47cb-af01-1831607d3aee",
+    "efcb52e2-f659-4b0e-a3c8-3ac1dd0e9dae",
+    "1cdcfde3-94a6-4d3f-95f8-2aa9734b1e17",
+    "14739342-0b2c-45e9-805a-408ae5e23001",
+    "2055cfc0-b2eb-4a10-ad99-c018a28325be",
+    "4d3ec0fc-401b-4bf4-8167-331044854634",
+    "726da47b-db82-46c8-b4f6-108f415e58ac",
+    "8694182c-47a6-4ab6-b60a-e2328dd1e08a",
+    "c3dca059-d023-4884-b7e5-5edac40bae62",
+    "f40267ea-6b6b-4353-9ec4-8b92d06c5981",
+    "a619d325-8d0b-4612-bdbf-b0910529e8e6",
+    "53532d74-2cc9-481f-8c8c-f5165833c727",
+    "fb2d5361-d754-4da5-b9a9-65ae2424cc82",
+    "8f8de8fa-5764-472f-8ffb-beb47e65c6c4",
+    "3eec716b-078b-49c4-b3c9-18170dde263a",
+    "aad03ecf-374d-45b1-94fd-b3ffa9da4e77",
+    "d3f7c40f-1cfe-4c2f-8316-4f34b27d3cde",
+    "e31adfd0-719e-423f-afde-05de1c5d60bc",
+    "a5ca58da-d286-461d-813c-107c617b6c97",
+    "1f4766e0-ee2d-4f60-8a35-7fb819ba0bd2",
+    "ff335662-9500-4c49-815f-5af5fc1b3660",
+    "1693bbfa-534c-469c-86b2-e2b9d24b4d42",
+    "dfefb048-3c81-4f18-b9e6-fd7686754445",
+    "91ea8488-2609-4713-9619-68d883c01ee4",
+    "e052ce72-b32a-4f7a-b908-069d32c39cc3",
+    "ddb48317-c28a-4e39-9fd2-e21f557aea3e",
+    "6980027b-17ea-41a5-8c30-5c11173bd276",
+    "248ced12-4af1-4d5b-9d56-80d7b02e3c0e",
+    "bf681642-76e7-47cc-a92c-2b16a29698b3",
+    "41d8141a-e7b2-4697-a958-56d132ad8523",
+    "e348b4c5-5907-469c-a4e8-656eedeee0f2",
+    "67749ef5-8466-4aed-a0da-9a3fc56d5d52",
+    "b93e7d0c-75a9-4b76-aaa0-56907d47805d",
+    "a8bc46fa-ddac-4bf7-a2f7-4dd2cdbcff37",
+    "ec3265c2-75ce-4386-a706-65127236d22a",
+    "58899ef2-914a-421f-8451-8d5768facf5d",
+    "2b66d073-ffe8-40a2-9a16-8214a1b874ae",
+    "a3e066d1-2960-484d-b045-412b702cd1b2",
+    "bae35db1-b452-4fe8-bc3d-d5f9e6052b59",
+    "7e6ef4f0-a1e2-4ded-8b13-2b51d70c801b",
+    "2d54c66d-bfb6-44b1-a429-fce9ea4745b4",
+    "933a6c20-4934-4f3b-a222-c5e4c3ff8c26",
+    "627495a6-ae1b-4c07-baf8-89aa121fc741",
+    "b06be9d9-d554-45a3-a5d7-e192b1ba881a",
+    "c8af295f-afba-4a17-92f9-dc709d15c5a0",
+    "beebe27d-562d-46a2-b908-e779ec3dc2ab",
+    "cdbca3fe-816f-4718-838e-73038570fcce",
+    "38e360ec-6aec-48ff-abfc-f3c19c88a7f3",
+    "df633bf6-97a4-498b-b3ee-521d532a307f",
+    "b9f5d3ae-a755-4b34-b366-1b55178279d1",
+    "da677125-238e-4c50-ad68-78772c1931c6",
+    "e62fcaee-d1b2-4005-995e-531f34b427f2",
+    "d9676e1d-b08a-4ec4-97f2-59aede87e2df",
+    "0d5a66fd-5c76-43c8-b97f-9e2eee535e7b",
+    "ceb41d77-2266-4497-b32c-449386db1c11",
+    "8cb15496-e4bc-4f52-a56b-4c669687bab5",
+    "f0bfd47d-b4e4-4da5-8736-6f3e072f913f",
+    "39a09097-70b0-4b54-a545-3add43776935",
+    "b2d2c3ee-b6ba-4c3c-8251-882ec994e355",
+    "d6ba2960-d60b-4d6d-8ab6-3b190b9f5c4b",
+    "62f7d79f-383a-4a79-b6bd-c586fa222322",
+    "6c21cad9-bdbd-46b9-93ed-eeef05bca369",
+    "18c6a54b-7b3e-4bab-a2ab-572920bf1bc9",
+    "00327aa6-700f-4ad6-90d2-008ae26dad8b",
+    "b6f06634-c990-4243-ba43-de35fdbb7158",
+    "6408f280-892c-4e37-8b9e-af1c03fc2f6a",
+    "c6ae808b-b157-4550-a4c8-2387473a17aa",
+    "6a169621-61e7-464a-abba-82e61367caa1",
+    "a49fba32-24e9-4856-a15b-36d139441258",
+    "f7d9ca1d-ebcc-4671-addb-f6c273ed1252",
+    "99406860-fe26-43a7-96b1-8fd90db00886",
+    "76dd6f94-fb3e-4e24-858d-b4937674f72f",
+    "fb32799b-15f2-4243-8a20-55bfbf6a0a6c",
+    "ce22a340-e9c6-4048-b264-edd9c59b6434",
+    "68b78515-78bb-4261-84cb-ea8351fb2547",
+    "e9ed3cd9-ecde-4475-9f3e-cba7669c2009",
+    "05dcdf54-b021-4f7f-b174-7d4090b17b75",
+    "c59dcd28-c96d-40b1-b6dc-29971852f28a",
+    "e6be5713-5dbd-4a61-8207-55111c6dcb58",
+    "9ed321b3-ba70-4ba9-9e1b-fd93e94593d9",
+    "3225b1ab-d056-4a4f-8c6b-da4c7f1f9536",
+    "f5214cdc-9fef-435a-a642-b4605c9aef3e",
+    "b5ac2ad4-0553-4418-9786-68d1e4a2498e",
+    "1374946b-8ecc-4b8b-9712-23e15cb269b1",
+    "35270bb0-cfd4-43cc-a3ae-8aeead99ee5a",
+    "4f87a635-4478-4d6e-8216-68e21bcff01d",
+    "f1b5c88b-36c2-424c-a227-e41eca889a35",
+    "484e48b2-d679-4f74-9343-8f8a41352d41",
+    "b0558ec1-440d-4818-9983-fa0527640782",
+    "7fcb3482-5d1d-4473-a483-ff2b552b535e",
+    "8105b73b-8fe8-4dca-af96-da4eb8c57804",
+    "d7c8d62d-59f8-4a50-a5a0-d43b090e1d59",
+    "b36cd19f-ba73-44d3-851c-bea484cbedb3",
+    "f6cbb4b0-1f81-4284-a768-8e48bcad6393",
+    "b192f9e7-ffb0-4ffb-b530-7a7166f4abf3",
+    "1ea275e2-64f5-4bf8-8761-5838e8b8b272",
+    "71b7f7ed-0c4a-4558-8e0c-0b50033e4008",
+    "64ae8bbd-99a4-4bd5-a950-d4a0aaa4bc05",
+    "e854faa9-4813-4a09-b1d9-2729fb0c0158",
+    "2ea1def0-d5e4-49ef-9cab-d24aace209de",
+    "258eaf31-7a71-4eb6-a01d-58b3631bce53",
+    "1489c9ca-a2d7-4008-8a46-b5f603fbff37"
    ],
    "file": "traces-removed.jsonl.gz",
-   "lines": 272,
-   "sha256": "35ad843ae60308d657b7a70464e79013c5506ca3b0c1a6999375f0af2fb07494"
+   "lines": 271,
+   "sha256": "55854e112c3f21c765c5fd2f67fbe31ed08bdc882c1be87e85d5a9db1d2a0077"
   }
  ]
 }

@@ -7,6 +7,8 @@ recording: `kube-noob posture detections --export DIR` writes them out as plain 
   every request that the attacker made. The other lines are what the cluster and other people did meanwhile.
 - `audit-policy.yaml` is the audit policy they were written with: the object of every change, and never what a Secret, a
   ConfigMap or a token holds.
+- `rules.yml` has a Sigma rule for each attack, which sees it. How often each fires on the ordinary work is printed by
+  `kube-noob posture detections -r rules.yml`.
 - `techniques` are ids of MITRE ATT&CK's matrix for containers. Where none fits there is none.
 
 `scripts/record_attacks.py` makes them on a throwaway cluster of kind, with accounts, names and addresses that exist

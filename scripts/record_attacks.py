@@ -43,7 +43,7 @@ AT = "/var/run/secrets/kubernetes.io/serviceaccount/token"
 RBAC = "rbac.authorization.k8s.io"
 CI = "system:serviceaccount:build:ci"
 WEB = "system:serviceaccount:shop:web"
-RULES = Path(__file__).parents[1] / "examples" / "sigma" / "kubernetes-audit.yml"
+RULES = Path(detections.__file__).parent / "data" / "recordings" / "rules.yml"
 QUIET = 5  # seconds kept before and after an attack
 #: What an audit policy usually keeps: who and what of everything, the object of each change, and never what a Secret or
 #: a token holds. The API server's own chatter is left out, as the example of the Kubernetes documentation does it.
@@ -428,7 +428,7 @@ def main() -> int:
     r = detections.report([(str(RULES), load_documents(RULES.read_text(encoding="utf-8")))], {}, at=a.out)
     print(detections.text(r), flush=True)
     if r["verdict"] != "ok":
-        print("::error title=recordings::the rules in examples/sigma do not see every attack of this recording")
+        print("::error title=recordings::kube-noob's own rules do not see every attack of this recording")
     return 1 if r["verdict"] != "ok" or [x for x in problems if "no request of" in x] else 0
 
 

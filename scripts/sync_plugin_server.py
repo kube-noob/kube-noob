@@ -111,6 +111,8 @@ MAX_FILE_BYTES = 256 * 1024
 MAX_FILES = 512
 BINARY_ALLOWED = frozenset({Path(".claude-plugin/icon.png")})
 _SKIP_PARTS = frozenset({"__pycache__", ".venv", ".pytest_cache"})
+#: Data that only a command of the CLI reads. The server has no such tool, and the plugin directory takes text only.
+CLI_DATA = Path("data") / "recordings"
 _NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*")
 
 
@@ -216,6 +218,8 @@ def _expected_tree(root: Path) -> dict[Path, Path]:
     out: dict[Path, Path] = {files[m].relative_to(src): files[m] for m in sorted(modules)}
     for path in sorted(src.rglob("*")):
         if not path.is_file() or path.suffix in {".py", ".pyc", ".pyo"} or _SKIP_PARTS.intersection(path.parts):
+            continue
+        if path.relative_to(src).is_relative_to(CLI_DATA):
             continue
         package = path.parent
         while not (package / "__init__.py").is_file():

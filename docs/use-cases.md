@@ -2286,10 +2286,8 @@ how often they fire on 412 requests of ordinary work:
 - Only requests that the attacker made count. A rule that fires on what a controller does beside them sees something else.
 - A rule that asks for a field no audit event has can never fire, on any cluster. Some products rename the fields first:
   `--map capabilities=requestObject.spec.containers.securityContext.capabilities.add` tells it what yours does.
-- `examples/sigma/kubernetes-audit.yml` has a rule for each attack, to start from. How often they fire on ordinary work is
-  printed as well.
 - `--export recordings/` writes the recordings out as JSON lines, with the numbers of the attacker's requests, for your
-  SIEM or any other tool. They are under kube-noob's licence.
+  SIEM or any other tool, and `rules.yml` with a rule for each attack, to start from. They are under kube-noob's licence.
 - Rules that count events or join several are not run, and said to be so. Rules for other logs are left out.
 - It is one small cluster and one audit policy. A rule that sees these attacks can miss one that is done another way, and
   your own audit policy may not keep what a rule needs: `--log` says so where a rule goes by objects your log does not have.

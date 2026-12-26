@@ -4707,7 +4707,9 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         metavar="FIELD=PATH",
         help="a field that your product renames, and where it is in the event; repeat",
     )
-    pdt.add_argument("--export", default="", metavar="DIR", help="write the recordings into this directory")
+    pdt.add_argument(
+        "--export", default="", metavar="DIR", help="write the recordings and kube-noob's own rules into this directory"
+    )
     pdt.add_argument(
         "--accept",
         action="append",
