@@ -202,7 +202,6 @@ def main() -> int:
         say(
             "the Secret that he read is named",
             "shop/db-login" in {x["what"] for x in r["readSecrets"]},
-            r["readSecrets"],
         )
         say("what may be the pod's own doing is said so", any(
             "maybe made" in f["title"] and "from-web" in f["title"] for f in r["findings"]), r["findings"])  # fmt: skip
