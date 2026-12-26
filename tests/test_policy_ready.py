@@ -355,6 +355,7 @@ def test_a_condition_that_fails_is_not_forgotten() -> None:
     "'breakglass' in request.userInfo.groups || object.metadata.labels['tier'] == 'web'",
     "request.userInfo.username != 'bot' && object.metadata.labels['tier'] == 'web'",
     "request.userInfo.extra['authentication.kubernetes.io/node-name'][0] != 'n1' || has(object.metadata.labels)",
+    "!request.userInfo.username.startsWith('system:serviceaccount:') || object.metadata.labels['tier'] == 'web'",
 ])  # fmt: skip
 def test_a_condition_that_reads_the_user_can_fail_too(expression: str) -> None:
     p = cel_policy("object.spec.replicas < 5", "deployments", "apps", ops=("CREATE", "UPDATE"))

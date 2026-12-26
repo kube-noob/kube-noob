@@ -53,7 +53,12 @@ _WORKLOADS = {
     ("batch", "Job"), ("batch", "CronJob"), ("", "ReplicationController"),
 }  # fmt: skip
 _MADE = {("", "Pod"), ("apps", "ReplicaSet"), ("batch", "Job")}
-_ANYBODY = {"username": "somebody", "uid": "0", "groups": ["system:authenticated"]}
+#: An ordinary person and an ordinary account, for a condition that reads who asks
+_ANYBODY: tuple[Obj, ...] = (
+    {"username": "somebody", "uid": "0", "groups": ["system:authenticated"]},
+    {"username": "system:serviceaccount:somewhere:something", "uid": "0",
+     "groups": ["system:serviceaccounts", "system:serviceaccounts:somewhere", "system:authenticated"]},
+)  # fmt: skip
 _THEIR_LABELS = {"pod-template-hash", "controller-uid", "job-name", "batch.kubernetes.io/controller-uid",
                  "batch.kubernetes.io/job-name"}  # fmt: skip
 _THEIR_NOTES = {"kubectl.kubernetes.io/last-applied-configuration", "deployment.kubernetes.io/revision"}
@@ -77,7 +82,8 @@ _LIMITS = [
     "owner are filled in, and not what else the API server or a webhook writes into a Pod.",
     "A ReplicaSet at no replicas that something made is taken for an old version, and not asked about. That of a "
     "rollout tool that is scaled to none looks the same.",
-    "Where a match condition reads who asks, it is tried for an ordinary user, and not for every user there is.",
+    "Where a match condition reads who asks, it is tried for an ordinary user and an ordinary account, and not for "
+    "everyone there is. One that asks the authorizer is not determined.",
 ]
 
 
@@ -382,9 +388,11 @@ def _ask(policy: Obj, binding: Obj, world: _World, parameters: Sequence[Obj], ou
         if len(told) == len(conditions) or (least := with_(told)).outcome not in ("allowed", "not-matched"):
             return d
         # One that reads the user can also fail, and then the request is refused.
-        anybody = {**_ANYBODY, **(user or {})}
-        req = vap.Request(o, old=old, operation=req.operation, namespace=space, user=anybody)
-        return least if vap.decide(policy, [strict], req, parameters).outcome in ("allowed", "not-matched") else d
+        for who in _ANYBODY:
+            req = vap.Request(o, old=old, operation=req.operation, namespace=space, user={**who, **(user or {})})
+            if vap.decide(policy, [strict], req, parameters).outcome not in ("allowed", "not-matched"):
+                return d
+        return least
 
     def decide(o: Obj, user: Obj | None, old: Obj | None = None) -> tuple[str, str]:
         """What it does with one request: "" where it does not look or allows it, denied with the message, or why
