@@ -72,6 +72,7 @@ def failures(
     *,
     operation: str = "CREATE",
     username: str = "kube:admin",
+    old: dict[str, Any] | None = None,
     cache: dict[tuple[str, str], Any] | None = None,
 ) -> list[str]:
     """The messages of the validations ``doc`` fails ([] when admitted or not matched). ``cache`` keeps variable
@@ -83,7 +84,7 @@ def failures(
     ns_object = {"metadata": {"name": namespace}} if target.namespaced else None
     activation: dict[str, Any] = {
         "object": json_to_cel(doc),
-        "oldObject": json_to_cel(None),
+        "oldObject": json_to_cel(old),
         "namespaceObject": json_to_cel(ns_object),
         "request": json_to_cel(
             {

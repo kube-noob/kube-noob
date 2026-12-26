@@ -586,6 +586,11 @@ class PolicyGenerateIn(_In):
         max_length=50,
         description="Namespaces the policies skip, besides kube-system, kube-public and kube-node-lease.",
     )
+    spare_existing: bool = Field(
+        default=False,
+        description="Let an object that broke a rule before still be updated, and its Pods be made again; only what a "
+        "change adds is refused",
+    )
     allow_large: bool = Field(
         False,
         description="Return the rendered YAML even when it is larger than 128 KiB. Off by default: every rule on "
@@ -2136,11 +2141,13 @@ class Toolkit:
             exclude_namespaces=p.exclude_namespaces,
             exceptions=entries,
             allowed_registries=self._allowed_registries(),
+            spare_existing=p.spare_existing,
         )
         self._observe([f"policy-generate:{e}" for e in engines])
         header = policies.header(
-            g, platform=p.platform, platform_version=p.version, mode=p.mode, engines=engines, exceptions=entries
-        )
+            g, platform=p.platform, platform_version=p.version, mode=p.mode, engines=engines, exceptions=entries,
+            spare_existing=p.spare_existing,
+        )  # fmt: skip
         text = g.yaml(header)
         size = len(text.encode("utf-8"))
         if size > MAX_INLINE_POLICY_YAML and not p.allow_large:

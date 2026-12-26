@@ -67,6 +67,7 @@ from kube_noob.audit.rules import (
     ingress_nginx_vulnerable_tag_regex,
 )
 from kube_noob.catalog import OPENSHIFT_FAMILY, PROVISIONERS, ROSA_FAMILY, SOURCES, k8s_version_for, parse_minor
+from kube_noob.generate import existing
 
 Engine = Literal["vap", "kyverno"]
 Mode = Literal["audit", "enforce"]
@@ -1362,12 +1363,23 @@ def documents(
     platform: str,
     exclude: Sequence[str] = DEFAULT_EXCLUDED_NAMESPACES,
     exceptions: Sequence[Checked] = (),
+    spare_existing: bool = False,
 ) -> list[dict[str, Any]]:
     """The policy objects for one check: a VAP and its binding, or one Kyverno ValidatingPolicy."""
     name = name_of(c.rule_id)
     msg = message(c)
-    validations = [{"expression": f"variables.exempt || ({v})", "message": msg} for v in c.validations]
-    meta = {"name": name, "labels": _labels(c, mode), "annotations": _annotations(c, engine)}
+    asked, variables = list(c.validations), _variables(c, platform, exceptions)
+    notes = _annotations(c, engine)
+    if spare_existing:
+        notes["kube-noob.io/existing"] = "an object that broke the rule before may be changed"
+        if c.pod:
+            variables[0]["expression"] = f"({variables[0]['expression']}) || ({existing.MADE})"
+        variables += existing.variables(variables)
+        for n, v in enumerate(asked):
+            asked[n], needs = existing.spare(c.rule_id, v, n)
+            variables += [needs] if needs else []
+    meta = {"name": name, "labels": _labels(c, mode), "annotations": notes}
+    validations = [{"expression": f"variables.exempt || ({v})", "message": msg} for v in asked]
     if engine == "vap":
         policy = {
             "apiVersion": "admissionregistration.k8s.io/v1",
@@ -1376,7 +1388,7 @@ def documents(
             "spec": {
                 "failurePolicy": "Fail" if mode == "enforce" else "Ignore",
                 "matchConstraints": _match(c, exclude),
-                "variables": _variables(c, platform, exceptions),
+                "variables": variables,
                 "validations": validations,
             },
         }
@@ -1396,7 +1408,7 @@ def documents(
                 "validationActions": ["Deny"] if mode == "enforce" else ["Audit", "Warn"],
                 "evaluation": {"background": {"enabled": False}},
                 "matchConstraints": _match(c, exclude),
-                "variables": _variables(c, platform, exceptions),
+                "variables": variables,
                 "validations": validations,
             },
         }
@@ -1446,6 +1458,7 @@ def generate(
     exclude_namespaces: Sequence[str] = (),
     exceptions: Sequence[Checked] = (),
     allowed_registries: Sequence[str] = (),
+    spare_existing: bool = False,
 ) -> Generated:
     """Policies for ``rules`` (default: all) on ``platform``, one set per engine, in rule-id order."""
     unknown_engines = [e for e in engines if e not in ENGINES]
@@ -1477,7 +1490,7 @@ def generate(
             if engine not in c.engines:
                 skipped.append({"ruleId": rid, "reason": f"{engine}: {ENGINE_SKIPS[(rid, engine)]}"})
                 continue
-            docs.extend(documents(c, engine, mode, platform, exclude, exceptions))
+            docs.extend(documents(c, engine, mode, platform, exclude, exceptions, spare_existing))
             row = {"ruleId": rid, "engine": engine, "name": name_of(rid), "coverage": c.coverage}
             if c.limitation:
                 row["limitation"] = c.limitation
@@ -1501,6 +1514,7 @@ def header(
     mode: Mode,
     engines: Sequence[str],
     exceptions: Sequence[Checked] = (),
+    spare_existing: bool = False,
 ) -> list[str]:
     rules = sorted({row["ruleId"] for row in g.generated})
     out = [
@@ -1509,6 +1523,13 @@ def header(
         "Apply with: kubectl apply -f <this file> (or oc apply). Audit mode warns and records; enforce refuses.",
         "Each policy names its rule (kube-noob-kn-...), and its message carries the fix and the source.",
     ]
+    if spare_existing:
+        out.append(
+            "What is there already may be changed (--spare-existing): an update passes when it adds nothing that "
+            "breaks a rule, and so does a Pod that a controller of Kubernetes makes. Its workload was judged, and what "
+            "a webhook adds to the Pod alone is not. An old workload stays as it is until somebody repairs it: "
+            "kube-noob audit lists them."
+        )
     if exceptions:
         active = [e for e in exceptions if e.status == "active"]
         out.append(f"Exceptions applied as exemptions: {', '.join(f'{e.id} ({e.rule})' for e in active) or 'none'}.")
