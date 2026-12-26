@@ -615,43 +615,45 @@ class Index:
     def refused(self) -> Iterator[Obj]:
         """What makes an index refuse a whole event, and is for whoever sends the request to choose. No rule sees such
         an event, whatever it asks for."""
+        out: dict[tuple[str, str], Obj] = {}
 
-        def said(name: str, why: str) -> Obj:
-            return {"id": "refused-events", "severity": "medium", "objects": [name], "title":
-                    f"{name} {why}, and no rule sees it", "acceptAs": f"refused-events={name}"}  # fmt: skip
+        def said(which: str, name: str, why: str) -> None:
+            key = f"refused-events={sigma._digest(name, why)}"
+            f = out.setdefault((name, why), {"id": "refused-events", "severity": "medium", "objects": [], "acceptAs": key,
+                                             "title": f"{name} {why}, and no rule sees it"})  # fmt: skip
+            f["objects"] += [which] if which not in f["objects"] else []
 
-        out: dict[str, Obj] = {}
         held: set[tuple[str, str]] = set()
         loose: dict[str, bool] = {}
+        shut: set[str] = set()  # nothing below the event has a field of its own
         for which, path, node, new in self.fields():
-            kind, most = str(node.get("type") or ""), node.get("ignore_above")
+            kind, most, off = str(node.get("type") or ""), node.get("ignore_above"), node.get("enabled") is False
             if str(node.get("dynamic")).lower() == "strict":
-                out.setdefault(which, said(which, "refuses an event with a field that is not in its mapping "
-                                                  "(dynamic: strict)"))  # fmt: skip
+                said(which, which, "refuses an event with a field that is not in its mapping (dynamic: strict)")
             top = _whole(path)
             held.add((which, top))
             if not path:  # the last of them is the event itself
                 loose[which] = new
+                shut |= {which} if off or kind not in ("", "object") else set()
             subs = node.get("fields")
             kinds = [node, *(x for x in (subs.values() if isinstance(subs, dict) else ()) if isinstance(x, dict))]
             if _chosen(path) and any(x.get("type") == "keyword" and not _short(x.get("ignore_above")) for x in kinds):
-                out.setdefault(path, said(path, f"makes the index refuse an event with more than {_IMMENSE} bytes in "
-                                                f"it: give it ignore_above {_MOST}, or the type wildcard"))  # fmt: skip
-            if (path and top not in _OBJECTS) or node.get("enabled") is False:
+                said(which, path, f"makes the index refuse an event with more than {_IMMENSE} bytes in it: give it "
+                                  f"ignore_above {_MOST}, or the type wildcard")  # fmt: skip
+            if off or (path and top not in _OBJECTS):
                 continue
-            name = top or which
             if kind == "flattened" and not (_short(most) and node.get("depth_limit", 20) >= 100):
-                out.setdefault(name, said(name, "is flattened, which refuses an event with a long value or a deep "
-                                                f"object in it: give it ignore_above {_MOST} and a high depth_limit"
-                                          ))  # fmt: skip
+                said(which, top or which, "is flattened, which refuses an event with a long value or a deep object in "
+                                          f"it: give it ignore_above {_MOST} and a high depth_limit")  # fmt: skip
             elif kind == "flat_object":
-                out.setdefault(name, said(name, "is a flat_object, which refuses an event with a value of more than "
-                                                f"{_IMMENSE} bytes in it, as a larger ConfigMap has"))  # fmt: skip
-            elif path and (kind not in ("", "object", "flattened") or (new and kind != "flattened")):
-                out.setdefault(name, said(name, _TYPED))
+                said(which, top or which, "is a flat_object, which refuses an event with a value of more than "
+                                          f"{_IMMENSE} bytes in it, as a larger ConfigMap has")  # fmt: skip
+            elif path and kind != "flattened" and (kind not in ("", "object") or new):
+                said(which, top, _TYPED)
         for which, new in loose.items():
-            if new and (which, "requestObject") not in held and which not in out:
-                out.setdefault("requestObject", said("requestObject", _TYPED))
+            for top in ("requestObject", "responseObject"):
+                if new and which not in shut and (which, top) not in held:
+                    said(which, top, _TYPED)
         yield from out.values()
 
     def look(self, top: Obj, name: str, depth: int) -> _Kept:
@@ -792,7 +794,8 @@ _OF_ELASTIC = [
     "sees it: let your shipper tell you what was refused.",
     f"A value above {_MOST} characters in an object of the request is not found: with a higher ignore_above an index "
     "may refuse the event.",
-    "What an index does with a copy of a field (copy_to) is not looked at.",
+    "What an index does with a copy of a field (copy_to) and with new fields by a template (dynamic_templates) is not "
+    "looked at.",
     "A number in an object is found as it was written: 1.0 is not 1.",
 ]
 _OF_OPENSEARCH = [

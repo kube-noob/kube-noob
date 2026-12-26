@@ -260,7 +260,7 @@ def test_the_mapping_that_is_offered_passes() -> None:
         _, out = queries.report(own(), store, under="kubernetes.audit")
         report, _ = queries.report(own(), store, under="kubernetes.audit", held=out["kube-noob-audit-mapping.json"])
         assert report["notDetermined"] == [] and len(report["queries"]) == 23
-        said = {f["id"]: f["objects"] for f in report["findings"]}
+        said = {f["id"]: [f["title"].split()[0]] for f in report["findings"]}
         # OpenSearch has nothing better.
         assert said == ({"refused-events": ["requestObject"]} if store == "opensearch" else {})
 
@@ -281,7 +281,26 @@ def test_what_is_around_the_event_holds_for_it(around: Any, why: str) -> None:
     held = index(kubernetes={"properties": {"audit": {**around, **({} if "type" in around else
                                                                   {"properties": {"verb": KEYWORD}})}}})  # fmt: skip
     report, _ = queries.report(files({"verb": "get"}), "elasticsearch", under="kubernetes.audit", held=held)
-    assert [why in f["title"] for f in report["findings"]] == [True]
+    assert {why in f["title"] for f in report["findings"]} == {True}
+
+
+def test_an_object_that_has_not_come_yet_and_a_key_for_each_reason() -> None:
+    flat = {"type": "flattened", "ignore_above": 8191, "depth_limit": 1000}
+    held: Obj = {"i": {"mappings": {"properties": {"verb": KEYWORD, "requestObject": flat}}}}
+    ask = files({"verb": "get"})
+    (f,) = queries.report(ask, "elasticsearch", held=held)[0]["findings"]
+    assert f["title"].startswith("responseObject has a type for single values, or gets one with the first event")
+    held["i"]["mappings"]["properties"].update(
+        responseObject=flat, x={"dynamic": "strict"}, requestObject={"dynamic": True}
+    )
+    held["j"] = held["i"]
+    found = queries.report(ask, "elasticsearch", held=held)[0]["findings"]
+    assert len({f["acceptAs"] for f in found}) == 3 and all(
+        f["objects"] == ["i", "j"] for f in found if "patch" in f["title"]
+    )
+    # Below a field that takes everything nothing gets a type of its own.
+    around = {"mappings": {"properties": {"kubernetes": flat}}}
+    assert queries.report(ask, "elasticsearch", under="kubernetes", held=around)[0]["verdict"] == "ok"
 
 
 def test_a_value_and_an_object_in_one_place() -> None:
@@ -317,7 +336,8 @@ def test_an_alias_is_followed_and_a_ring_of_them_ends() -> None:
 
 
 def test_a_field_that_the_index_has_not_seen_is_not_known() -> None:
-    held = {"audit": {"mappings": {"properties": {"level": KEYWORD, "requestObject": {"enabled": False}}}}}
+    objects = {"requestObject": {"enabled": False}, "responseObject": {"enabled": False}}
+    held = {"audit": {"mappings": {"properties": {"level": KEYWORD, **objects}}}}
     report, _ = queries.report(files({"verb": "get"}), "elasticsearch", held=held)
     assert report["findings"] == [] and "has not seen verb yet" in report["notDetermined"][0]["what"]
     assert queries.exit_code(report) == 5
