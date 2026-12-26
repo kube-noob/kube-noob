@@ -10,6 +10,7 @@ on:
       - "src/kube_noob/running.py"
       - "scripts/scanner_compare_test.py"
       - "scripts/coverage_kind_test.py"
+      - "scripts/rollback_kind_test.py"
       - "scripts/sbom_diff_test.py"
       - "scripts/image_diff_test.py"
       - ".github/workflows/scanner-compare.yml"
@@ -29,7 +30,7 @@ jobs:
     # `vuln compare` against what the scanners really write (G621). Each release is pinned by the hash of its archive, or
     # of its list of hashes: Trivy's v0.69.4 archives and images were replaced with malware in March 2026.
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 45
     env:
       GRYPE: "0.121.0"
       GRYPE_SHA256: 64e07133d3486115de647a66581461dccf5c732748a0a3119077395565f15519
@@ -74,3 +75,6 @@ jobs:
       - name: Which of the images that run were scanned (G651), and which have a hole (G670)
         if: always()
         run: python scripts/coverage_kind_test.py
+      - name: Which holes come back when a workload is taken back (G671)
+        if: always()
+        run: python scripts/rollback_kind_test.py
