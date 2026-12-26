@@ -932,7 +932,8 @@ def test_an_answer_that_is_used_again_is_the_right_one(monkeypatch: pytest.Monke
         items += [kyverno(), hook()] if dice.random() < 0.3 else []
         items.append(rights(MAKE, rule("create", "deployments", "apps"), rule("create", "pods/exec")))
         second = json.loads(json.dumps(web()[:2]).replace('"web"', '"api"'))
-        items += [second, account("api"), rights(MAKE, rule("create", "jobs", "batch"), who="api", role="s")]
+        more = dice.choice([[], [rule("patch", "namespaces")], [rule("create", "namespaces")]])
+        items += [second, account("api"), rights(MAKE, rule("create", "jobs", "batch"), *more, who="api", role="s")]
         kept = ask(items)
         with monkeypatch.context() as m:
 
@@ -949,6 +950,26 @@ def test_an_answer_that_is_used_again_is_the_right_one(monkeypatch: pytest.Monke
             assert ask(items) == kept, seed
         seen |= {s for f in kept["findings"] for w in f["ways"] for s in w.get("namespaces", {})}
     assert {"open", "only-reported"} <= seen
+
+
+def test_an_answer_is_kept_for_the_same_question_alone() -> None:
+    # An unrelated guard that goes by the namespace, and an account that changes the labels of one
+    images = policy("images", "request.namespace in ['kube-system'] || object.spec.containers.all(c, c.image != 'x')")
+    strict = [o if o["kind"] != "Namespace" else space("shop", enforce="baseline") for o in web()]
+    for more in ([], images):
+        r = ask(strict, rights(MAKE, rule("patch", "namespaces")), more)
+        assert "once it has changed the labels of the namespace, is let in" in the(r)[1]
+    # Two namespaces with the same labels, and a strong account in the second one
+    names = [space(n, enforce="baseline") for n in ("a", "b")]
+    boss = [account("boss", "b"), rights(rule("*", "*", "*"), who="boss", of="b", role="all")]
+    r = ask(strict, names, boss, rights(MAKE))
+    assert r["findings"][0]["ways"][0]["namespaces"] == {"open": ["b"]}
+    # A guard that lets in only pods like one that runs in the first
+    label = policy("ticket", "'ticket' in object.metadata.?labels.orValue({})")
+    like = pod("app", "a")
+    like["metadata"]["labels"]["ticket"] = "1"
+    r = ask(web(), space("a"), space("b"), like, rights(MAKE), label)
+    assert r["findings"][0]["ways"][0]["namespaces"] == {"open": ["a"], "not-determined": ["b", "shop"]}
 
 
 def test_an_answer_that_changes_is_not_the_one_that_was_accepted() -> None:

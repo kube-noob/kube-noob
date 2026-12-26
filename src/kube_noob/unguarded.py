@@ -390,13 +390,15 @@ class Guards:
         return [x for g in asked.guards for x in g.spaces] + [h.namespaces for h in asked.hooks if h.namespaces]
 
     def place(self, name: str, space: Obj | None) -> tuple[Any, ...]:
-        """All that the guards can tell one namespace from another by."""
-        if space is None or any(g.by_space for g in self.guards) or (self.kyverno and name in kc.KYVERNO_SKIPS):
+        """All that the guards can tell one namespace from another by, or from itself with other labels."""
+        if space is None:
             return (name,)
+        named = any(g.by_space for g in self.guards) or (self.kyverno and name in kc.KYVERNO_SKIPS)
+        whole = (name, json.dumps(space, sort_keys=True, default=str)) if named else ("", "")
         have = vap.space_labels(space)
         selectors = [x for g in self.guards for x in g.spaces] + [h.namespaces for h in self.hooks if h.namespaces]
         known = sorted((k, v) for k, v in have.items() if k != "kubernetes.io/metadata.name")
-        return (*known, *(vap.selects(x, have) for x in selectors))
+        return (*whole, *known, *(vap.selects(x, have) for x in selectors))
 
     def ask(self, req: vap.Request) -> Said:
         asked = self._for(req)
