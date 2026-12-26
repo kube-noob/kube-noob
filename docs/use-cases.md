@@ -2264,6 +2264,43 @@ HIGH the token of Pod shop/web was used from 203.0.113.9 (nobody in the files)
   everybody.
 - It needs the nodes and Pods of the export, and an audit policy that keeps the user's extra fields, which `Metadata` does.
 
+### Which attack paths does no guard of my cluster stop?
+
+`posture scan` lists the ways from outside to a node or to rights in the API. The cluster also has guards: Pod Security,
+admission policies, Kyverno. Ask what they do with the next step on each way:
+
+```bash
+kubectl get namespaces,nodes,pods,deployments,statefulsets,daemonsets,replicasets,jobs,cronjobs,services,ingresses,\
+serviceaccounts,roles,clusterroles,rolebindings,clusterrolebindings,validatingadmissionpolicies,\
+validatingadmissionpolicybindings,validatingwebhookconfigurations,mutatingwebhookconfigurations \
+  -A -o yaml > export.yaml   # and clusterpolicies and policies, where Kyverno runs
+kube-noob posture unguarded -f export.yaml
+```
+
+```text
+MEDIUM Deployment/shop/ci, reached by internet (public load balancer): no guard stops 1 of 2 ways on (1 refused)
+  OPEN: create or change workloads (run as any ServiceAccount of the namespace) in build
+    a pod with full privileges in an init container is let in
+  refused: create or change workloads (run as any ServiceAccount of the namespace) in shop
+    all 51 pods that were tried refused by Pod Security (enforce baseline)
+```
+
+- It writes the requests that somebody there would make, as far as the account's roles allow: pods that take their node in
+  some fifty ways, alone and through each controller, an ordinary pod that runs as an account that takes the cluster or
+  gets past a guard, a binding to cluster-admin and to the strongest other roles in the files, a command in a pod with a
+  terminal and without one, a token, a volume of the node, a webhook, a guard that is taken away. A guard has to refuse
+  all of a kind.
+- A refusal that goes by labels, names or images goes by what the attacker writes himself, so it is not determined.
+- `ONLY REPORTED` names the guard that sees it and lets it in. `kube-noob policy ready` says what stops when it refuses.
+- `RUNS ON` is a workload that a guard would refuse today and that runs from before it.
+- No guard is asked when a Secret is read or somebody acts as somebody else. Only taking the right away helps there.
+- Webhooks other than Kyverno's, Gatekeeper's rules and OpenShift's security context constraints are not run: what they
+  would say is not determined.
+
+It exits 0 when each way is refused or there is none, 1 when one is open or only reported, and 5 when something is not
+known. CI sends every request it judges to real API servers (Kubernetes 1.33 and 1.37), as the account that would make
+it, and holds the answers together.
+
 ### What does this node's kubelet really run with?
 
 The benchmark read `/var/lib/kubelet/config.yaml` and was happy. A flag in a systemd file sets the read-only port, a

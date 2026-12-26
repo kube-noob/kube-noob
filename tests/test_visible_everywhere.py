@@ -1153,6 +1153,7 @@ NOT_DRIVEN: dict[str, str] = {
             "policy migrate-check",
             "policy ready",
             "posture tokens",
+            "posture unguarded",
             "posture diff",
             "posture report",
             "rhacs compare",
