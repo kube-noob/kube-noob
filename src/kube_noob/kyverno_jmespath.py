@@ -498,6 +498,8 @@ _FLOAT = "^[+-]?([0-9]+[.]?[0-9]*|[.][0-9]+)([eE][+-]?0*[0-9]{1,2})?$"
 _NO_FLOAT = "^$|^[^0-9.+iInN-]|^[0-9.]+[^0-9.eExX_pP+-]"
 _TOKEN = re.compile(r"(^|[^\\])(\{\{(?:\{[^{}]*\}|[^{}])*\}\})")
 _MARK, _END = "\ue000", "\ue001"
+#: What a name in quotes cannot hold as it is.
+_NO_NAME = '["\\x00-\\x1f]'
 _MARKED = re.compile(f"{_MARK}([0-9]+){_END}")
 
 
@@ -804,8 +806,9 @@ class Writer:
         text = f"string({key.cel}[0])" if key.miss else f"string({key.cel})"
         there = f"({k} in {c} ? [{c}[{k}]] : [])"
         held = f"(type({c}) == map ? {there} : [dyn(null)])"
-        # A quote in it would end the name early: not followed.
-        cel = f"[{text}].map({k}, {k}.contains('\"') ? {UNDECIDED} : {held})[0]"
+        # A quote in it would end the name early, and the name is read as JSON, where a line break or another control
+        # character as it is makes an error of the whole: neither is followed.
+        cel = f"[{text}].map({k}, {k}.matches({_q(_NO_NAME)}) ? {UNDECIDED} : {held})[0]"
         return Val(cel, miss=True, objnum=cur.objnum)
 
     def _of_request(self, name: str) -> Val:

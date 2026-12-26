@@ -92,10 +92,11 @@ class Lab:
                 self.answer(False)
 
             def answer(self, whole: bool) -> None:
-                found = re.match(r"/v2/(.+)/(manifests|blobs)/([^/?]+)", self.path)
+                parts = self.path.partition("?")[0].split("/")  # "", v2, the repository, manifests or blobs, the name
+                found = len(parts) > 4 and parts[:2] == ["", "v2"] and parts[-2] in {"manifests", "blobs"}
                 code, body, kind = 200, b"{}", "application/json"
                 if found:
-                    repository, what, name = found.groups()
+                    repository, what, name = "/".join(parts[2:-2]), parts[-2], parts[-1]
                     held = lab.saved
                     raw = held.blobs.get(name) if what == "blobs" else held.manifests.get((repository, name))
                     kind = "application/octet-stream" if what == "blobs" else made.MANIFEST

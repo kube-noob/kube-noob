@@ -662,6 +662,37 @@ def test_a_log_entry_has_every_field_of_its_kind(tmp_path: Path) -> None:
         assert (got.status, got.reason) == (cv.FAILED, cv.LOG_ENTRY), (damage, got)
 
 
+def test_the_signature_in_a_log_entry_has_to_hold_over_the_hash_of_the_entry(tmp_path: Path) -> None:
+    """Asked of Kyverno 1.19.2, on a new seed: a key with ``signatureAlgorithm: sha512`` signs over SHA-512, the entry
+    names a SHA-256, and Rekor's reader stops there: failed to extract signature from bundle: verifying signature."""
+
+    def layer(d: str) -> made.Layer:
+        body = made.payload(d)
+        notes = {made.SIGNATURE: made.b64(A.sign(body, "sha512"))}
+        return body, {**notes, made.LOG: made.log_entry(LOG, (body, notes), A.pem, NOW - 60)}
+
+    asked = {"key": A.pem, "algorithm": "sha512"}
+    assert signed_image(tmp_path, {**asked, "ignore_tlog": True}, layer).verified
+    got = signed_image(tmp_path, {**asked, "rekor_pubkey": LOG.pem}, layer)
+    assert (got.status, got.reason) == (cv.FAILED, cv.LOG_ENTRY) and "does not hold" in got.detail, got
+    assert signed_image(tmp_path, {"key": A.pem, "rekor_pubkey": LOG.pem}, logged()).verified
+
+
+def test_a_log_entry_with_a_field_in_another_case_is_not_called_unreadable(tmp_path: Path) -> None:
+    """Asked of Kyverno 1.19.2, on a new seed: Go reads ``LOGINDEX`` as ``logIndex``, and the image is taken. Here it is
+    neither verified nor said not to be."""
+    asked = {"key": A.pem, "rekor_pubkey": LOG.pem}
+    for name, other in (("logIndex", "LOGINDEX"), ("logID", "LogID"), ("Payload", "payload")):
+
+        def layer(d: str, name: str = name, other: str = other) -> made.Layer:
+            body, notes = logged()(d)
+            assert f'"{name}"' in notes[made.LOG]
+            return body, {**notes, made.LOG: notes[made.LOG].replace(f'"{name}"', f'"{other}"')}
+
+        got = signed_image(tmp_path, asked, layer)
+        assert (got.status, got.reason) == (cv.UNDETERMINED, cv.LOG_ENTRY) and "another case" in got.detail, got
+
+
 KEYLESS = {"roots": ROOT.pem, "subject": WHO, "issuer": ISSUER, "ignore_tlog": True, "ignore_sct": True}
 
 

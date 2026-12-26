@@ -232,7 +232,9 @@ class Rules:
                                   ("kn.test/v1", "Probe"), ("kn.test/v1", "Probe")])  # fmt: skip
             meta: Obj = {"name": r.choice(["one", "two", "three", f"n{i}"]), "namespace": r.choice(self.spaces)}
             if r.random() < 0.6:
-                meta["labels"] = {k: r.choice(["x", "y", "one"]) for k in r.sample(["app", "tier"], r.randint(1, 2))}
+                meta["labels"] = {
+                    k: r.choice(["x", "y", "one", "3", "9"]) for k in r.sample(["app", "tier"], r.randint(1, 2))
+                }
             o: Obj = {"apiVersion": api, "kind": kind, "metadata": meta}
             if kind == "ConfigMap":
                 if r.random() < 0.9:
@@ -271,7 +273,9 @@ class Rules:
             path += "?labelSelector=" + r.choice(["app=x", "app%3Dx", "app", "!app", "app!=x", "app=x,tier=y", "app==y",
                                                   "app%20in%20(x,y)", "tier%20notin%20(one),app", "app%20in%20(one)",
                                                   "app%20in%20(x,%20y)", "app=", "app!=", "app%20in%20()", "app=x,",
-                                                  "app%3E1", "app%20tier", "!app,tier", "app=a%20b", "app=x&limit=1",
+                                                  "app%3E1", "app%3C5",
+                                                  "app%3Ex", "app%3E=1", "app%20tier", "!app,tier",
+                                                  "app=a%20b", "app=x&limit=1",
                                                   "app={{ request.object.metadata.labels.app }}"])  # fmt: skip
         elif r.random() < 0.1:
             path += "?fieldSelector=metadata.name=" + r.choice(["one", "{{ request.object.metadata.name }}"])
@@ -456,6 +460,7 @@ def config_maps(kyverno: str, rounds: int, seed: int, t: Counter[str], listed: l
 
 
 def lookups(kyverno: str, binary: str, rounds: int, seed: int, t: Counter[str], listed: list[Any]) -> None:
+    """One run at a time on a cluster: the rules are for every namespace a run has made."""
     kubectl(binary, "apply", "-f", "-", stdin=json.dumps(CRD))
     kubectl(binary, "wait", "--for=condition=Established", "crd/probes.kn.test", "--timeout=60s")
     # Names of this run alone: without a controller manager a namespace that is deleted stays, and takes nothing new.

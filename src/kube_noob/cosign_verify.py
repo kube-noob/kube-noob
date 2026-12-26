@@ -946,15 +946,17 @@ def _entry(body: bytes) -> _LogEntry:
         doc = _json(body)
         kind, spec = f"{doc['kind']}/{doc['apiVersion']}", doc["spec"]
         payload_hash: dict[str, Any] = {}
+        more: Any = None
         if kind in {"hashedrekord/0.0.1", "rekord/0.0.1"}:
             sig, key, about = spec["signature"]["content"], spec["signature"]["publicKey"]["content"], spec["data"]
             if kind.startswith("rekord/") and spec["signature"]["format"] != "x509":
                 raise ValueError("a signature that is not X.509")
         elif kind == "intoto/0.0.1":
             sig, key, about = None, spec["publicKey"], spec["content"]
+            more = about.get("envelope")
         elif kind == "intoto/0.0.2":
             envelope = spec["content"]["envelope"]
-            one = envelope["signatures"]
+            one, more = envelope["signatures"], envelope.get("payload")
             if len(one) > 1:
                 raise _fail(LOG_ENTRY, "multiple signatures on DSSE envelopes are not currently supported")
             if not envelope["payloadType"]:
@@ -963,13 +965,15 @@ def _entry(body: bytes) -> _LogEntry:
             sig = _b64(one[0]["sig"], "the entry's signature").decode("ascii")
             key, about, payload_hash = one[0]["publicKey"], spec["content"], spec["content"]["payloadHash"]
         elif kind == "dsse/0.0.1":
-            one = spec["signatures"]
+            one, more = spec["signatures"], spec.get("proposedContent")
             if len(one) > 1:
                 raise _fail(LOG_ENTRY, "multiple signatures on DSSE envelopes are not currently supported")
             sig, key, about = one[0]["signature"], one[0]["verifier"], {"hash": spec["envelopeHash"]}
             payload_hash = spec["payloadHash"]
         else:
             raise _unknown(LOG_ENTRY, f"a log entry of the kind {kind[:40]}, which is not followed")
+        if more:  # what a client sends and no log gives back: Rekor's reader then checks the envelope itself
+            raise _unknown(LOG_ENTRY, "a log entry with the whole envelope in it, which no log hands out")
         if sig is not None and not _b64(sig, "the entry's signature"):
             raise ValueError("an entry without a signature")
         pem = _b64(key, "the entry's key")
@@ -998,6 +1002,16 @@ def _set_ok(body_b64: str, time: int, index: int, log_id: str, signed: bytes, ke
     return key.kind == "ecdsa" and x509.verify(key, message, signed, "sha256")
 
 
+def _spelled(level: Any, *names: str) -> list[Any]:
+    """The values of these fields. Go takes a field whatever the case of its name: one in another case is there for
+    Kyverno, and which of two it takes is a matter of their order, so neither is followed."""
+    for key in level:
+        if key not in names and key.lower() in {n.lower() for n in names}:
+            raise _unknown(LOG_ENTRY, f"the log entry stored with the signature spells the field {key[:40]!r} in "
+                                      "another case, which Kyverno reads and other readers do not")  # fmt: skip
+    return [level[name] for name in names]
+
+
 def _legacy_log(sig: Signature, cert: x509.Certificate | None, ready: _Ready) -> int:
     """``VerifyBundle``: the entry beside the signature is about this signature, this key and this payload, and its
     timestamp is signed by a Rekor key the policy or the trusted root names. The time the log took it in."""
@@ -1009,9 +1023,9 @@ def _legacy_log(sig: Signature, cert: x509.Certificate | None, ready: _Ready) ->
                                   "rekor.pubkey in the policy)")  # fmt: skip
     try:
         doc = _json(sig.bundle)
-        signed = _b64(doc["SignedEntryTimestamp"], "the signed entry timestamp")
-        entry = doc["Payload"]
-        body_b64, time, index, log_id = entry["body"], entry["integratedTime"], entry["logIndex"], entry["logID"]
+        timestamp, entry = _spelled(doc, "SignedEntryTimestamp", "Payload")
+        signed = _b64(timestamp, "the signed entry timestamp")
+        body_b64, time, index, log_id = _spelled(entry, "body", "integratedTime", "logIndex", "logID")
         if not (isinstance(body_b64, str) and isinstance(log_id, str)) or type(time) is not int:
             raise ValueError("a field of the wrong type")
         if type(index) is not int:
@@ -1034,9 +1048,16 @@ def _legacy_log(sig: Signature, cert: x509.Certificate | None, ready: _Ready) ->
     if logged.algorithm != "sha256" or logged.value != hashlib.sha256(sig.payload).hexdigest():
         raise _fail(LOG_ENTRY, "the log entry is about another payload than the one that is signed")
     signer = ready.key or (_usable_key(cert) if cert is not None else None)
-    if logged.kind.startswith("hashedrekord/") and signer is not None and signer.kind == "ed25519":
-        # Rekor's reader verifies such an entry's own signature, and takes an Ed25519 one for Ed25519ph.
-        raise _fail(LOG_ENTRY, "a hashedrekord entry for an Ed25519 signature, which Rekor's own reader refuses")
+    if logged.kind.startswith("hashedrekord/") and signer is not None:
+        # Rekor's reader verifies such an entry's own signature, over the hash the entry names, before anything is
+        # compared. It takes an Ed25519 one for Ed25519ph. One over another hash than the entry's (a key with
+        # ``signatureAlgorithm: sha512``) does not hold there either.
+        if signer.kind == "ed25519":
+            raise _fail(LOG_ENTRY, "a hashedrekord entry for an Ed25519 signature, which Rekor's own reader refuses")
+        own = _b64(logged.signature or "", "the entry's signature")
+        if not _signed(signer, sig.payload, own, logged.algorithm):
+            raise _fail(LOG_ENTRY, "the signature in the log entry does not hold over the hash the entry names, and "
+                                   "Rekor's own reader refuses such an entry")  # fmt: skip
     key = ready.rekor.get(log_id)
     if key is None:
         raise _fail(LOG_ENTRY, "rekor log public key not found for payload: the entry is of a log that is not "

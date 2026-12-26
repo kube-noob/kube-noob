@@ -678,3 +678,18 @@ def test_a_deletion_is_refused_where_a_precondition_reads_what_cannot_be_told() 
     plain = {**rule, "preconditions": _one("{{ request.operation }}", "Equals", "CREATE")}
     asked = kc.compile_policy(_policy(plain))[0].objects[0]["spec"]["matchConstraints"]["resourceRules"][0]
     assert asked["operations"] == ["CREATE", "UPDATE"]
+
+
+@pytest.mark.parametrize(
+    ("text", "theirs"),
+    [("k", "fail"), ("a\nc", "error"), ("a\tc", "error"), ('a"c', "error"), ("a\u0001", "error"), ("none", "error"),
+     ("é", "fail")],
+)  # fmt: skip
+def test_a_text_put_between_the_quotes_of_a_key_is_read_as_json(text: str, theirs: str) -> None:
+    """Asked of Kyverno 1.19.2's own packages, after a run on a new seed: a line break between the quotes of a name is
+    an error of the rule, and in a text in single quotes it is a line break."""
+    deny = _rule(_one('{{ request.object.b."{{to_string(request.object.a)}}" }}', "Equals", 1))
+    said = _says(deny, a=text, b={"k": 1, "a\nc": 1, 'a"c': 1, "é": 1})
+    assert said == theirs or (theirs == "error" and said == "fail"), said  # an error refuses, and so does "cannot tell"
+    plain = _rule(_one("{{ request.object.a == '{{ request.object.a }}' }}", "Equals", True))
+    assert _says(plain, a=text) == "fail"

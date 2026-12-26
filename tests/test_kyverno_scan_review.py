@@ -180,6 +180,8 @@ def test_a_version_the_api_server_does_not_serve_has_no_empty_list(path: str) ->
 @pytest.mark.parametrize(
     ("selector", "words"),
     [("host={{ request.object.data.host }}", ["error"]), ("app=x", ["pass"]), ("-app", ["error"]),
+     ("app>1", ["pass"]), ("app>x", ["error"]), ("app>=1", ["error"]), ("app>-1", ["error"]), ("!app>1", ["error"]),
+     ("app<9223372036854775808", ["error"]),
      ("app tier", ["undetermined"])],
 )  # fmt: skip
 def test_a_selector_the_api_server_refuses_is_an_error_and_no_empty_list(selector: str, words: list[str]) -> None:

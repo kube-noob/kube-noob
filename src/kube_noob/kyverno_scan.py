@@ -424,7 +424,7 @@ def _not_policies(documents: Iterable[Any]) -> list[str]:
         group = str(d.get("apiVersion") or "").rpartition("/")[0]
         kind = str(d.get("kind") or "a document without a kind")
         ours = group == "admissionregistration.k8s.io" and kind.endswith("Policy")
-        if (group.endswith("kyverno.io") and kind not in _BESIDE) or ours:
+        if (f".{group}".endswith(".kyverno.io") and kind not in _BESIDE) or ours:
             what = f"{kind} {kg._meta(d).get('name')} ({d.get('apiVersion')})"
             told = "`kube-noob policy admit` asks those" if ours else "only ClusterPolicy and Policy are asked"
             out.append(f"{what}: {told}")

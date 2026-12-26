@@ -68,9 +68,14 @@ def run(argv: list[str], env: dict[str, str] | None = None, check: bool = False)
 # -- the registry ------------------------------------------------------------------------------------------------------
 
 
+def apart(path: str, word: str) -> tuple[str, str] | None:
+    """The repository and what follows it, of an address ``/v2/REPOSITORY/WORD/REST``."""
+    repository, found, rest = path.removeprefix("/v2/").rpartition(f"/{word}/")
+    return (repository, rest) if path.startswith("/v2/") and found and repository else None
+
+
 def serve(port: int) -> None:
     """A registry that keeps blobs and manifests in memory. Enough of the OCI distribution API for cosign."""
-    import re
     import threading
     import uuid
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -91,7 +96,7 @@ def serve(port: int) -> None:
         ) -> None:
             self.send_response(code)
             for k, v in (headers or {}).items():
-                self.send_header(k, v)
+                self.send_header(k, v.replace("\r", "").replace("\n", ""))
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             if not head:
@@ -109,29 +114,29 @@ def serve(port: int) -> None:
             path = self.path.split("?")[0]
             if path in ("/v2/", "/v2"):
                 return self.answer(200, b"{}", head=head)
-            found = re.fullmatch(r"/v2/(.+)/blobs/(sha256:[0-9a-f]{64})", path)
-            if found:
-                blob = blobs.get(found.group(2))
+            found = apart(path, "blobs")
+            if found and found[1].startswith("sha256:"):
+                blob = blobs.get(found[1])
                 if blob is None:
                     return self.answer(404, b'{"errors":[{"code":"BLOB_UNKNOWN"}]}', head=head)
-                return self.answer(200, blob, {"Docker-Content-Digest": found.group(2)}, head)
-            found = re.fullmatch(r"/v2/(.+)/manifests/(.+)", path)
-            if found:
-                got = manifests.get((found.group(1), found.group(2)))
+                return self.answer(200, blob, {"Docker-Content-Digest": found[1]}, head)
+            found = apart(path, "manifests")
+            if found and found[1]:
+                got = manifests.get((found[0], found[1]))
                 if got is None:
                     missing = b'{"errors":[{"code":"MANIFEST_UNKNOWN","message":"manifest unknown"}]}'
                     return self.answer(404, missing, {"Content-Type": "application/json"}, head)
                 digest = "sha256:" + hashlib.sha256(got[1]).hexdigest()
                 return self.answer(200, got[1], {"Content-Type": got[0], "Docker-Content-Digest": digest}, head)
-            found = re.fullmatch(r"/v2/(.+)/referrers/(sha256:[0-9a-f]{64})", path)
-            if found:
+            found = apart(path, "referrers")
+            if found and found[1].startswith("sha256:"):
                 out = []
                 for (repo, ref), (ctype, raw) in list(manifests.items()):
                     doc = json.loads(raw)
                     if (
-                        repo == found.group(1)
+                        repo == found[0]
                         and ref.startswith("sha256:")
-                        and (doc.get("subject") or {}).get("digest") == found.group(2)
+                        and (doc.get("subject") or {}).get("digest") == found[1]
                     ):
                         kind = doc.get("artifactType") or (doc.get("config") or {}).get("mediaType")
                         out.append(
@@ -154,48 +159,48 @@ def serve(port: int) -> None:
             self.get(True)
 
         def do_POST(self) -> None:
-            found = re.fullmatch(r"/v2/(.+)/blobs/uploads/", self.path.split("?")[0])
-            if not found:
+            found = apart(self.path.split("?")[0], "blobs/uploads")
+            if not found or found[1]:
                 return self.answer(404)
             data, q = self.body(), self.query()
             if "digest" in q:
                 blobs[q["digest"]] = data
-                return self.answer(201, headers={"Location": f"/v2/{found.group(1)}/blobs/{q['digest']}"})
+                return self.answer(201, headers={"Location": f"/v2/{found[0]}/blobs/{q['digest']}"})
             if q.get("mount") in blobs:
-                return self.answer(201, headers={"Location": f"/v2/{found.group(1)}/blobs/{q['mount']}"})
+                return self.answer(201, headers={"Location": f"/v2/{found[0]}/blobs/{q['mount']}"})
             name = uuid.uuid4().hex
             uploads[name] = bytearray(data)
-            return self.answer(202, headers={"Location": f"/v2/{found.group(1)}/blobs/uploads/{name}", "Range": "0-0"})
+            return self.answer(202, headers={"Location": f"/v2/{found[0]}/blobs/uploads/{name}", "Range": "0-0"})
 
         def do_PATCH(self) -> None:
-            found = re.fullmatch(r"/v2/(.+)/blobs/uploads/([0-9a-f]+)", self.path.split("?")[0])
-            if not found or found.group(2) not in uploads:
+            found = apart(self.path.split("?")[0], "blobs/uploads")
+            if not found or found[1] not in uploads:
                 return self.answer(404)
-            uploads[found.group(2)] += self.body()
-            end = max(len(uploads[found.group(2)]) - 1, 0)
-            where = f"/v2/{found.group(1)}/blobs/uploads/{found.group(2)}"
+            uploads[found[1]] += self.body()
+            end = max(len(uploads[found[1]]) - 1, 0)
+            where = f"/v2/{found[0]}/blobs/uploads/{found[1]}"
             return self.answer(202, headers={"Location": where, "Range": f"0-{end}"})
 
         def do_PUT(self) -> None:
             path = self.path.split("?")[0]
-            found = re.fullmatch(r"/v2/(.+)/blobs/uploads/([0-9a-f]+)", path)
-            if found:
-                data = bytes(uploads.pop(found.group(2), bytearray()) + self.body())
+            found = apart(path, "blobs/uploads")
+            if found and found[1]:
+                data = bytes(uploads.pop(found[1], bytearray()) + self.body())
                 digest = self.query().get("digest", "")
                 if digest != "sha256:" + hashlib.sha256(data).hexdigest():
                     return self.answer(400, b'{"errors":[{"code":"DIGEST_INVALID"}]}')
                 blobs[digest] = data
-                return self.answer(201, headers={"Location": f"/v2/{found.group(1)}/blobs/{digest}"})
-            found = re.fullmatch(r"/v2/(.+)/manifests/(.+)", path)
-            if found:
+                return self.answer(201, headers={"Location": f"/v2/{found[0]}/blobs/{digest}"})
+            found = apart(path, "manifests")
+            if found and found[1]:
                 raw = self.body()
                 digest = "sha256:" + hashlib.sha256(raw).hexdigest()
                 ctype = self.headers.get("Content-Type") or "application/vnd.oci.image.manifest.v1+json"
                 with lock:
-                    manifests[(found.group(1), digest)] = (ctype, raw)
-                    if not found.group(2).startswith("sha256:"):
-                        manifests[(found.group(1), found.group(2))] = (ctype, raw)
-                headers = {"Location": f"/v2/{found.group(1)}/manifests/{digest}", "Docker-Content-Digest": digest}
+                    manifests[(found[0], digest)] = (ctype, raw)
+                    if not found[1].startswith("sha256:"):
+                        manifests[(found[0], found[1])] = (ctype, raw)
+                headers = {"Location": f"/v2/{found[0]}/manifests/{digest}", "Docker-Content-Digest": digest}
                 subject = json.loads(raw).get("subject")
                 if subject:
                     headers["OCI-Subject"] = subject["digest"]

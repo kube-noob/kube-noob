@@ -122,6 +122,18 @@ def test_a_label_selector_of_a_call_is_read_as_the_api_server_reads_it() -> None
         assert _words(policy, objects, complete=True) == dict.fromkeys("abc", "pass"), selector
 
 
+def test_a_label_is_held_to_a_whole_number_as_the_api_server_does_it() -> None:
+    """Asked of a Kubernetes 1.35 API server: a value that is no whole number is neither greater nor less."""
+    for value, over, under in (("2", 1, 0), ("1", 0, 0), ("0", 0, 1), ("01", 0, 0), ("x", 0, 0), ("", 0, 0)):
+        for selector, wanted in (("tier>1", over), ("tier < 1", under)):
+            pod = {"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "a", "namespace": "default",
+                                                                  "labels": {"tier": value}}}  # fmt: skip
+            call = _call(f"/api/v1/namespaces/default/pods?labelSelector={selector}", jmesPath="items | length(@)")
+            policy = _policy(_deny("{{ found }}", "Equals", 1), context=[call])
+            words = _words(policy, [_ingress("i", "one.org"), pod], complete=True)
+            assert words == {"i": "fail" if wanted else "pass"}, (value, selector)
+
+
 def test_a_policy_that_is_asked_only_when_an_object_is_made_does_not_find_the_object_itself() -> None:
     """With ``background: false`` Kyverno asks when the object is created, and then it is in no list yet."""
     count = _policy(_deny("{{ found }}", "GreaterThan", 0), context=[_call(HOSTS, jmesPath="items | length(@)")])

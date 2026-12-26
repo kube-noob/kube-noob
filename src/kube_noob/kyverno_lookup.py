@@ -37,6 +37,8 @@ _PATH = re.compile(
 _VALUE = r"[A-Za-z0-9][-A-Za-z0-9_.]*"
 #: A term of a selector that names a set, with one value or more: ``tier in (one, two)``.
 _AMONG = re.compile(rf"\s*([^\s!=,()]+)\s+(in|notin)\s*\(\s*({_VALUE}(?:\s*,\s*{_VALUE})*)\s*\)\s*")
+#: A term that holds the value of a label to a whole number: ``tier>1``.
+_ORDER = re.compile(r"\s*([^\s!=,()<>]+)\s*([<>])\s*([^\s!=,()<>]+)\s*")
 _TERMS = re.compile(r",(?![^()]*\))")
 _LABEL = re.compile(r"\s*(?:(!)\s*([^\s!=,()]+)|([^\s!=,()]+)\s*(?:(==|=|!=)\s*([^\s!=,()]*))?)\s*")
 
@@ -279,8 +281,11 @@ def _selector(selector: str | None, shown: str) -> None:
         )  # fmt: skip
 
     for term in _TERMS.split(selector) if selector else []:
-        m, listed = _LABEL.fullmatch(term), _AMONG.fullmatch(term)
-        if listed is not None:
+        m, listed, order = _LABEL.fullmatch(term), _AMONG.fullmatch(term), _ORDER.fullmatch(term)
+        if order is not None:
+            # Anything but a whole number of 64 bits is refused there, and so is a sign, which no label begins with.
+            key, values = order.group(1), [order.group(3) if _whole(order.group(3)) is not None else "-"]
+        elif listed is not None:
             key, values = listed.group(1), re.split(r"\s*,\s*", listed.group(3))
         elif m is not None:
             key, values = m.group(2) or m.group(3), [m.group(5) or ""]
@@ -290,14 +295,25 @@ def _selector(selector: str | None, shown: str) -> None:
             raise kv.KyvernoError(f"{shown}: the server rejected the request (the selector {term.strip()[:60]})")
 
 
+def _whole(text: Any) -> int | None:
+    """``strconv.ParseInt`` of the value of a label, which has no sign."""
+    number = int(text) if isinstance(text, str) and re.fullmatch(r"[0-9]{1,40}", text) else None
+    return number if number is not None and number < 1 << 63 else None
+
+
 def _labelled(o: Obj, selector: str | None) -> bool:
-    """A label selector of the API: names, equalities, sets of values and what is not there."""
+    """A label selector of the API: names, equalities, sets of values, what is not there and whole numbers."""
     if not selector:
         return True
     labels = kg._meta(o).get("labels")
     labels = labels if isinstance(labels, dict) else {}
     for term in _TERMS.split(selector):  # at the commas outside brackets
-        m, listed = _LABEL.fullmatch(term), _AMONG.fullmatch(term)
+        m, listed, order = _LABEL.fullmatch(term), _AMONG.fullmatch(term), _ORDER.fullmatch(term)
+        if order is not None:
+            has, limit = _whole(labels.get(order.group(1))), _whole(order.group(3))
+            if has is None or limit is None or not (has > limit if order.group(2) == ">" else has < limit):
+                return False
+            continue
         if listed is not None:
             met = (labels.get(listed.group(1)) in re.split(r"\s*,\s*", listed.group(3))) == (listed.group(2) == "in")
             if not met:
