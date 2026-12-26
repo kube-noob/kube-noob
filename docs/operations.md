@@ -187,6 +187,16 @@ versions are a PR that changes only `version`, `uri` and `sha256`, and the same 
 organization it has not Verified). Submit `plugin/kube-noob-skills` from the plugin portal after the release it
 requires is on PyPI, pressing **Check for new commits** first.
 
+## After a release: the answers that are taken back (G685)
+
+`src/kube_noob/data/withdrawn.yaml` says which releases gave which wrong answers, and it can only be measured when a release
+is on PyPI. After each one, run `python scripts/withdrawn_versions.py --write` and commit the list. Until then the weekly
+`withdrawn` workflow is red and says so. A release knows itself without it: the tests held it to the right answers.
+
+When an answer that passed what it should not have is fixed, add its case to the list in the same pull request, with
+`wrongIn: {COMMAND: [LAST RELEASE]}`, and let the script measure the rest. A mistake that no release made does not belong
+there, and the script refuses it.
+
 ## When a release fails before anything is published
 
 The opposite case, and it happened on **v0.8.0**: the tag was pushed, the first job failed on

@@ -2264,6 +2264,35 @@ HIGH the token of Pod shop/web was used from 203.0.113.9 (nobody in the files)
   everybody.
 - It needs the nodes and Pods of the export, and an audit policy that keeps the user's extra fields, which `Metadata` does.
 
+### Was an answer that I acted on wrong?
+
+Some released versions said "ok" where they should not have. A changelog says that something was fixed, and not that what
+you applied last month should be looked at again. This does:
+
+```bash
+kube-noob withdrawn                                  # every answer that is taken back
+kube-noob withdrawn gate.json receipt.json           # is one of these among them?
+kube-noob withdrawn --version 0.14.0 --command verify
+```
+
+```text
+TAKEN BACK `verify` allowed a command that prints the values of Secrets
+  by: verify
+  right from: 0.17.0 (G602)
+  An agent could read them, and what it read is in its transcript. Change what was in them if the transcript goes anywhere.
+```
+
+- Each answer has a case, and which versions give it is measured: CI installs every release from PyPI and asks it. The tests
+  hold the version that the list comes with to the right answer in every case.
+- It reads the version, and the command where it is said, from a receipt, a gate or containment report, SARIF, OSCAL and a
+  policy that `posture netpol` wrote. `audit --format json` does not say which version made it, so give `--version` as well.
+  A report that says nothing is named and is no pass, whatever the others say.
+- A version answers such a case wrongly. Whether your files had one is not known, so ask again with a version that is right.
+- Only a newer list can name a mistake that was found later. It is one file, `src/kube_noob/data/withdrawn.yaml` in the
+  repository, and `--list FILE` reads it without a new version.
+- It exits 1 when an answer of that version is taken back, 5 when the list does not know the version or the command, and 0
+  when nothing is known. A mistake that nobody has found is not on it.
+
 ### Would my detection rules fire on a real attack?
 
 A rule that never fires looks the same as a quiet cluster. kube-noob comes with recordings of 21 attacks, as the audit

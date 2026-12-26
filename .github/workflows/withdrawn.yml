@@ -1,0 +1,35 @@
+name: withdrawn
+
+# Which released versions give the answers that `kube-noob withdrawn` takes back (G685): every release is installed from
+# PyPI and asked, and the code at hand has to be right.
+on:
+  push:
+    paths:
+      - "src/kube_noob/data/withdrawn.yaml"
+      - "src/kube_noob/withdrawn.py"
+      - "scripts/withdrawn_versions.py"
+      - ".github/workflows/withdrawn.yml"
+  schedule:
+    - cron: "43 4 * * 2"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: withdrawn-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  releases:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: pip install -e .
+      - run: python scripts/withdrawn_versions.py
