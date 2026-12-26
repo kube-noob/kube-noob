@@ -2347,6 +2347,56 @@ It exits 0 when it has no finding, 1 when it has one, and 5 when part of the log
 log only, and not again with the next one. With 0, still read what it names as new. CI records 21 attacks on real clusters (Kubernetes 1.33 and 1.37) and holds this to finding the attacker in each. The past is
 a minute of ordinary work there, so how much it says on a cluster of yours in a month is not measured.
 
+### Which rights can I take away without breaking anything?
+
+Every scanner says that an account has too many rights, and nobody takes them away, because nobody can say what breaks.
+The API server's audit log has every request that the account made. This holds it against what the account may do, and
+writes the smaller role that still does the work:
+
+```bash
+kubectl get pods,replicasets,deployments,daemonsets,statefulsets,jobs,cronjobs,serviceaccounts,roles,clusterroles,\
+rolebindings,clusterrolebindings -A -o yaml > export.yaml
+kube-noob posture rights -f export.yaml --audit-log audit.log --every-api-server --output-dir smaller
+```
+
+```text
+HIGH shop/reporter holds a wildcard and used 3 rights
+    What it did not use lets it do anything in the whole cluster
+not determined:
+  - shop/billing holds 24 rights and used 2 rights, but whether it needs more is not known:
+    CronJob/shop/month-end: no run of it is in the log
+```
+
+The folder has three files: `1-new-rights.yaml` with the new roles, `2-take-away.sh`, which ends the old bindings once
+the new ones are there and leaves alone what was changed since the export, and `3-way-back.yaml`, which gives the old
+rights again. Nothing is changed until you run them. Then watch the log for refusals of the account.
+
+- Some rights are used and no request shows it, and a role made from a log alone breaks there. `use` of a
+  SecurityContextConstraints, `bind`, `escalate`, an owner's `finalizers` and parts that no client asks for, such as
+  `imagestreams/layers`, stay if the account holds them. `create` is added where an apply made something new, and beside
+  `get` for a command in a pod. The metrics of a kubelet are kept unless the log shows whom the kubelets asked about.
+- Many audit policies leave out Events and Leases. A kind for which nobody's request is in the log is taken for left
+  out, and rights on it are kept. Without its Lease a controller cannot become the leader.
+- An account that writes roles or bindings has to hold everything that it gives, so nothing is proposed for it.
+- The answer for an account is "not determined", and nothing is written, when the log is shorter than `--days` (7), when
+  a workload of it did not start in that time with an hour after it or a CronJob did not run, when a role is not in the
+  files, when it asked about its own rights and the log does not hold which, or when it did something that the files do
+  not allow.
+- A right that is kept although no request shows its use is named in the report. A dangerous one, such as `escalate` or
+  `nodes/proxy`, is a question that you have to answer: it stands first in the finding, or makes the answer "not
+  determined" where nothing else is to be taken away.
+- What an account holds in every namespace and used in some alone is named, and is a finding when it is dangerous.
+  `--narrow` writes it for those namespaces. That breaks a program that works in each new one.
+- Rights that everybody in a namespace or in the cluster has by a group are findings of their own when they are
+  dangerous: no log says who needs them.
+- Accounts in `kube-*`, `openshift-*` and other namespaces of the platform are only counted. Name one with `--for`.
+- A binding that Helm, an operator, Argo CD or Flux wrote is named with its writer, who would put it back.
+
+It exits 0 when nothing is to be taken away, 1 when an account does not use what it holds or everybody has a dangerous
+right, and 5 when that could not be told. CI applies the roles on a real cluster (Kubernetes 1.33 and 1.37), also for
+CoreDNS, the network and the storage of the cluster, takes the old rights away, restarts everything and lets it work
+again: no request may be refused, and what was taken away has to be.
+
 ### What did the intruder leave behind?
 
 The stolen token is revoked, the pod is deleted, and he comes back: through an account that he made, a token that he made
