@@ -34,7 +34,7 @@ from typing import Any
 import unseen_kind_test as base
 from unseen_kind_test import CLUSTER, DOCKER, KIND, KUBECTL, LOG, run
 
-from kube_noob import detections
+from kube_noob import detections, firstseen
 from kube_noob.yamlio import load_documents
 
 Obj = dict[str, Any]
@@ -429,7 +429,30 @@ def main() -> int:
     print(detections.text(r), flush=True)
     if r["verdict"] != "ok":
         print("::error title=recordings::kube-noob's own rules do not see every attack of this recording")
-    return 1 if r["verdict"] != "ok" or [x for x in problems if "no request of" in x] else 0
+    missed = unseen(a.out)
+    for x in missed:
+        print(f"::error title=recordings::posture first-seen finds nothing new in what the attacker did: {x}")
+    return 1 if r["verdict"] != "ok" or missed or [x for x in problems if "no request of" in x] else 0
+
+
+def unseen(at: Path) -> list[str]:
+    """The attacks in which `posture first-seen` finds none of the attacker's requests, with the ordinary work as the
+    past."""
+    _, tapes = detections.recordings(at)
+    out = []
+    for t in tapes:
+        if t.attack:
+            past = firstseen.Past()
+            for o in tapes:
+                if not o.attack:
+                    firstseen.learn(map(json.dumps, o.lines), past=past)
+            r, _ = firstseen.report(past, map(json.dumps, t.lines))
+            told = {x for f in r["findings"] for n in f["new"] for x in n["auditIDs"]}
+            beside = [f["title"] for f in r["findings"]
+                      if not t.attack & {x for n in f["new"] for x in n["auditIDs"]}]  # fmt: skip
+            print(f"first-seen, {t.id}: {'found' if told & t.attack else 'MISSED'}; beside it: {beside}", flush=True)
+            out += [] if told & t.attack else [t.id]
+    return out
 
 
 if __name__ == "__main__":

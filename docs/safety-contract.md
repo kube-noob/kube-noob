@@ -373,6 +373,8 @@ Where it is applied (found in the code):
 - `kube_noob/evals/problems.py` `_looks_like_manifests` calls `sanitize.safe_load_all_bounded`
 - `kube_noob/evals/problems.py` `parse` calls `sanitize.json_nesting_ok`
 - `kube_noob/evals/problems.py` `parse` calls `sanitize.safe_load_bounded`
+- `kube_noob/firstseen.py` `_load` calls `sanitize.loads_bounded`
+- `kube_noob/firstseen.py` `report` calls `sanitize.visible`
 - `kube_noob/gate.py` `_annotation_data` calls `sanitize.defuse_service_messages`
 - `kube_noob/gate.py` `_annotation_data` calls `sanitize.visible_lines`
 - `kube_noob/gate.py` `_cell` calls `sanitize.visible_squeezed`

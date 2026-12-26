@@ -4684,6 +4684,33 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         help="one that is meant to be so, exactly as the report prints it: shown and not counted; repeat",
     )
 
+    pfs = posub.add_parser(
+        "first-seen",
+        help="What an account did that it never did before, from the audit log",
+        description="A stolen token is let in, and its thief does what the account never did. This keeps what each "
+        "account did in an audit log of the past and says what in a newer one is not among it: a command in a "
+        "container, a Secret, a login for another account, a grant, a guard taken away. Other new things are "
+        "counted. --save keeps the past in a small file, with everything in the new log that is no open finding, so a "
+        "daily run needs only the log of that day. The file holds names of accounts, namespaces and Secrets, and no "
+        "value. Offline: it reads files only. Exit codes: 0 nothing of use to an attacker is new, 1 something is, 2 a "
+        "usage error, 4 refused, 5 not determined. Example: kube-noob posture first-seen --past last-week.log --log "
+        "today.log",
+    )
+    pfs.add_argument(
+        "--past",
+        action="append",
+        default=[],
+        metavar="FILE",
+        help="audit log of the past, or what --save wrote; repeat",
+    )
+    pfs.add_argument("--log", action="append", default=[], metavar="FILE", help="the audit log to look at; repeat")
+    pfs.add_argument(
+        "--since", default="", metavar="TIME", help="look at what came from this time on: 2026-12-26T00:00:00Z"
+    )
+    pfs.add_argument("--save", default="", metavar="FILE", help="keep what is known of the past in this file")
+    pfs.add_argument(
+        "--accept", action="append", default=[], metavar="KEY", help="a finding that is meant to be so, as printed"
+    )
     pdt = posub.add_parser(
         "detections",
         help="Whether your rules for the audit log fire on a real attack",
@@ -10443,6 +10470,36 @@ def _posture_detections(a: argparse.Namespace, fmt: str) -> int:
     return detections.exit_code(report)
 
 
+def _posture_first_seen(a: argparse.Namespace, fmt: str) -> int:
+    """`kube-noob posture first-seen` (G680)."""
+    from kube_noob import firstseen
+    from kube_noob.containment.runtime import parse_time
+    from kube_noob.detections import _count
+
+    since = parse_time(a.since) if a.since else None
+    if not a.past and since is None:
+        raise ConfigError("give the log of the past with --past, or --since TIME to divide --log there")
+    if not a.log and not a.save:
+        raise ConfigError("give the log to look at with --log, or --save FILE to keep the past for later")
+    if "-" in a.log and not a.past:
+        raise ConfigError("--since reads --log twice, which standard input cannot be: give a file")
+    past = firstseen.Past()
+    for f in a.past or a.log:
+        firstseen.learn(_lines(f), since, past)
+    if not a.log:
+        if not past.lines:
+            raise ConfigError("the past holds no audit event, so there is nothing to keep")
+        firstseen.write(Path(a.save), past)
+        _tprint(f"wrote {a.save}: what {_count(len(past.accounts), 'account')} did in {_count(past.lines, 'line')}")
+        return 0
+    report, whole = firstseen.report(past, (line for f in a.log for line in _lines(f)), a.accept, since,
+                                     same=not a.past)  # fmt: skip
+    if a.save:
+        firstseen.write(Path(a.save), whole)
+    _tprint(firstseen.text(report)) if a.format == "text" else _emit(report, fmt)
+    return firstseen.exit_code(report)
+
+
 def _posture_applied(a: argparse.Namespace, fmt: str) -> int:
     """`kube-noob posture applied` (G634)."""
     from kube_noob import applied
@@ -10540,6 +10597,7 @@ def _posture(a: argparse.Namespace, s: Settings, fmt: str) -> int:
         "tokens": _posture_tokens,
         "unguarded": _posture_unguarded,
         "detections": _posture_detections,
+        "first-seen": _posture_first_seen,
         "seccomp": _posture_seccomp,
     }
     if run := whole.get(a.posture_cmd):
