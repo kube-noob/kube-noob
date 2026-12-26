@@ -82,6 +82,8 @@ _LIMITS = [
     "the registry of OpenShift, operators. Such a question is read where the log holds its body, at level Request.",
     "A kind for which nobody's request is in the log is taken for one that the audit policy leaves out, and rights on "
     "it are kept. A policy that leaves out the requests of one account alone is not noticed.",
+    "Outside OpenShift the admission plugin OwnerReferencesPermissionEnforcement, which is off unless somebody turned "
+    "it on, asks for an owner's finalizers, and a wildcard that is taken away held them.",
     "A program that asks for all of its rights at once (SelfSubjectRulesReview) may act on one that it never uses, and "
     "an admission policy's binding asks for its parameter: neither is seen.",
     "An admission policy can ask about rights by itself (`authorizer` in CEL). Rights with a verb that Kubernetes does "
@@ -127,6 +129,8 @@ class Did:
     owners: dict[Atom, str] = field(default_factory=dict)
     #: It wrote roles or bindings
     gives: bool = False
+    #: It asked whether it may do anything with something
+    wide: bool = False
     #: It asked about rights of its own, and the log does not hold which
     asks: bool = False
     #: pod -> its first request
@@ -239,7 +243,9 @@ def _review(t: Trail, e: runtime.Event, item: Obj) -> None:
         return
     by = "it asked the API server whether it may" if own else (
         f"{'a kubelet' if kubelet else e.user} asked the API server about it")  # fmt: skip
-    if "*" not in (atom.verb, atom.group, atom.resource):  # whether it may do anything is no need for that
+    if "*" in (atom.verb, atom.group, atom.resource):  # whether it may do anything is no need for that
+        t.did[who].wide = t.did[who].wide or own
+    else:
         (t.did[who].beside if kubelet else t.did[who].wonders).setdefault(atom, by)
 
 
@@ -736,6 +742,9 @@ def _look(account: Account, roles: _Roles, t: Trail, work: _Work, short: str, na
         s.notes.append("It holds a wildcard, which also allows what no request shows, such as the use of a "
                        "SecurityContextConstraints, the metrics of a kubelet or a kind that the audit policy "
                        "leaves out. Add what you know that it needs")  # fmt: skip
+    if did.wide:
+        s.notes.append("It asked the API server whether it may do anything (*) with something, and would now be told "
+                       "no. Look at what it does then")  # fmt: skip
     if s.kept:
         s.hidden = _power(s.kept)
         lets = f"{_where(s.hidden)}, by " if s.hidden else ""

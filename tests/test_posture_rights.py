@@ -486,6 +486,7 @@ def test_a_question_is_no_use() -> None:
     for asked in (ask, {**review("app", **every), "user": {"username": "alice"}}):
         r = told([*log, asked], objects)
         assert r["findings"][0]["severity"] == "high" and "do anything" in r["findings"][0]["why"]
+    assert "would now be told no" in str(told([*log, ask], objects)["accounts"][0]["notes"])
     for asked in (
         {**ask, "requestObject": {"spec": secrets}},
         {**review("app", **secrets), "user": {"username": "alice"}},

@@ -2383,7 +2383,8 @@ rights again. Nothing is changed until you run them. Then watch the log for refu
   files, when it asked about its own rights and the log does not hold which, or when it did something that the files do
   not allow.
 - A right that is kept although no request shows its use is named in the report. A dangerous one, such as `escalate` or
-  `nodes/proxy`, makes the answer "not determined" until you accept it.
+  `nodes/proxy`, is a question that you have to answer: it stands first in the finding, or makes the answer "not
+  determined" where nothing else is to be taken away.
 - What an account holds in every namespace and used in some alone is named, and is a finding when it is dangerous.
   `--narrow` writes it for those namespaces. That breaks a program that works in each new one.
 - Rights that everybody in a namespace or in the cluster has by a group are findings of their own when they are
