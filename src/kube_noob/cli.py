@@ -4625,6 +4625,39 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         "'waiting=shop/deployer@1f0c55ab90de': shown and not counted, until the bindings change; repeat",
     )
 
+    prg = posub.add_parser(
+        "rights",
+        help="Which rights an account holds and does not use, and the smaller role that still does its work",
+        description="Holds what each account may do against what it did in the API server's audit log, and writes the "
+        "smaller role, the commands that take the old rights away and the way back. Rights that no request shows, such "
+        "as the use of a SecurityContextConstraints, a kubelet's metrics or create beside an apply, are kept or added. "
+        "Where the log is not enough, because it is short, a workload did not start in it or a CronJob did not run, "
+        "it says so and writes nothing for that account. Offline: it reads files only and changes nothing. Exit "
+        "codes: 0 nothing to take away, 1 at least one account with rights that it does not use, 2 a usage error, 4 "
+        "refused, such as more than 20,000 objects, 5 not determined. Example: kubectl get "
+        "pods,replicasets,deployments,daemonsets,statefulsets,jobs,cronjobs,serviceaccounts,roles,clusterroles,"
+        "rolebindings,clusterrolebindings -A -o yaml > export.yaml && kube-noob posture rights -f export.yaml "
+        "--audit-log audit.log --every-api-server --output-dir smaller",
+    )
+    prg.add_argument("-f", "--file", action="append", required=True, help="exported objects: file, directory or '-'")
+    prg.add_argument("--audit-log", action="append", required=True, metavar="FILE", help="the audit log; repeat")
+    prg.add_argument(
+        "--for",
+        dest="only_accounts",
+        action="append",
+        default=[],
+        metavar="NAMESPACE/ACCOUNT",
+        help="only this account; without it, all that are not a part of the platform; repeat",
+    )
+    prg.add_argument("--days", type=float, default=7, help="how long the log has to be without a missing hour (7)")
+    prg.add_argument(
+        "--every-api-server",
+        action="store_true",
+        help="you checked that the logs hold the requests of every API server; each writes its own",
+    )
+    prg.add_argument("--output-dir", help="write the new rights, the commands and the way back into this new folder")
+    prg.add_argument("--accept", action="append", default=[], metavar="KEY", help="one that is meant to be so; repeat")
+
     ptk = posub.add_parser(
         "tokens",
         help="Who made each API token, who used it and from where, from the audit log",
@@ -10440,6 +10473,32 @@ def _posture_accounts(a: argparse.Namespace, fmt: str) -> int:
     return accounts.exit_code(report)
 
 
+def _posture_rights(a: argparse.Namespace, fmt: str) -> int:
+    """`kube-noob posture rights` (G683)."""
+    from kube_noob import smallest
+    from kube_noob.attack_paths import refuse_if_no_objects
+    from kube_noob.yamlio import load_documents
+
+    only = smallest.wanted(a.only_accounts)
+    if not 0 <= a.days <= 3650:
+        raise ConfigError("--days takes a number from 0 to 3650")
+    target = Path(a.output_dir) if a.output_dir else None
+    if target is not None and target.exists() and (not target.is_dir() or any(target.iterdir())):
+        raise ConfigError(f"--output-dir takes a new or an empty folder: {target}")
+    files = [(name, load_documents(text)) for name, text in _yaml_files(a.file)]
+    refuse_if_no_objects([d for _, docs in files for d in docs])
+    trail = smallest.read_log(line for f in a.audit_log for line in _lines(f))
+    report = smallest.report(files, trail, only, a.days, a.every_api_server, a.accept)
+    out = smallest.written(report) if target is not None else {}
+    if target is not None and out:
+        target.mkdir(parents=True, exist_ok=True)
+        for name, body in out.items():
+            (target / name).write_text(body, encoding="utf-8")
+    report["written"] = [str(target / name) for name in out] if target is not None else []
+    _tprint(smallest.text(report)) if a.format == "text" else _emit(report, fmt)
+    return smallest.exit_code(report)
+
+
 def _posture_tokens(a: argparse.Namespace, fmt: str) -> int:
     """`kube-noob posture tokens` (G677)."""
     from kube_noob import tokens
@@ -10654,6 +10713,7 @@ def _posture(a: argparse.Namespace, s: Settings, fmt: str) -> int:
         "images": _posture_images,
         "accounts": _posture_accounts,
         "tokens": _posture_tokens,
+        "rights": _posture_rights,
         "unguarded": _posture_unguarded,
         "detections": _posture_detections,
         "first-seen": _posture_first_seen,
