@@ -1,7 +1,3 @@
-<p align="center">
-  <img src="https://raw.githubusercontent.com/kube-noob/kube-noob/main/docs/brand/social-preview.png" alt="kube-noob - No AI inside. Works with yours." width="720">
-</p>
-
 # kube-noob
 
 <!-- mcp-name: io.github.kube-noob/kube-noob -->
@@ -15,7 +11,7 @@
 answers allow, deny or "I can't tell". It decides by rules, offline, and never runs the command.
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/kube-noob/kube-noob/main/docs/brand/readme-recording.svg" alt="An agent is about to run kubectl delete ns shop. kube-noob verify is not sure, so the hook asks. kube-noob plan says deny: 2 Services, an Ingress and 4 running pods would go." width="820">
+  <img src="https://raw.githubusercontent.com/kube-noob/kube-noob/main/docs/brand/readme-recording.svg" alt="kubectl delete ns shop: the hook asks, and plan denies: 2 Services, an Ingress, 4 running pods" width="820">
 </p>
 
 ```bash
@@ -28,7 +24,7 @@ Codex, which can't ask, is blocked. `kube-noob --cluster-enabled plan 'kubectl d
 routes and volumes you would lose. An agent with a shell can get round a hook, so enforce on the server as well
 ([SECURITY.md](https://github.com/kube-noob/kube-noob/blob/main/SECURITY.md)).
 
-It is also a Helm, ROSA HCP and RHACS/StackRox expert in a box, as CLI or MCP tools. Two more questions it answers:
+It is a Helm, ROSA HCP and RHACS/StackRox expert too, as CLI or MCP tools:
 
 ```bash
 kube-noob examples copy examples

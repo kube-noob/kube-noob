@@ -37,4 +37,4 @@ def test_the_alt_text_says_the_same() -> None:
     said = " ".join(_lines())
     assert "not-determined" in said and "kube-noob plan: deny" in said
     assert said.count("- Service") == 2 and said.count("- Ingress") == 1 and "loses 4 running pods" in said
-    assert "2 Services, an Ingress and 4 running pods" in alt[1]
+    assert "2 Services, an Ingress, 4 running pods" in alt[1]
