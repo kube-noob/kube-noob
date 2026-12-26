@@ -651,9 +651,7 @@ class _Operators:
 
         def side(kind: str, x: Operand) -> tuple[str, str]:
             return (
-                ("true", self._seconds(x))
-                if kind == "number"
-                else (_text_is(x, "any duration"), f"duration({x.cel})")
+                ("true", self._seconds(x)) if kind == "number" else (_text_is(x, "any duration"), f"duration({x.cel})")
             )
 
         def cell(kk: str, vk: str) -> str:

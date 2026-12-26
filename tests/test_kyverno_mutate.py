@@ -678,7 +678,8 @@ def test_a_rule_with_targets_is_read_for_the_object_admitted_against_the_others(
 
 
 def test_a_rule_with_targets_too_long_to_read_is_undetermined_and_stops_nothing_after_it() -> None:
-    labels = {f"l{i}": "{{ target.data.k" + str(i) + " || 'x' }}-{{ request.object.metadata.name }}" for i in range(400)}
+    text = "{{ target.data.k%d || 'x' }}-{{ request.object.metadata.name }}"
+    labels = {f"l{i}": text % i for i in range(400)}
     policy = _policy({"targets": [{"apiVersion": "v1", "kind": "Secret"}],
                       "patchStrategicMerge": {"metadata": {"labels": labels}}},
                      {"targets": [{"apiVersion": "v1", "kind": "Pod"}],

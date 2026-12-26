@@ -599,7 +599,8 @@ def test_a_refusal_for_a_variable_names_the_variable_and_no_control_of_the_stand
         assert d.outcome == "denied"
         return str(d.violations[0].message)
 
-    assert said(FINE) == "Kyverno has an error here: a variable of the rule, or of an exception, that it cannot work out"
+    told = "Kyverno has an error here: a variable of the rule, or of an exception, that it cannot work out"
+    assert said(FINE) == told
     broken = {**BROKEN, "metadata": {**BROKEN["metadata"], "labels": {"team": "y"}}}
     assert "violates PodSecurity" in said(broken) and "Forbidden reason" in said(broken)
     fine = {**FINE, "metadata": {**FINE["metadata"], "labels": {"team": "y"}}}
