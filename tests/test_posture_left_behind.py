@@ -55,9 +55,13 @@ def told(log: list[Obj], now: list[Obj] | None = None, who: str = CI, accepted: 
          taken: int = 59, whole: bool = True) -> Obj:  # fmt: skip
     """What is told of a log that goes on until the export, unless it is not to."""
     log = [*log, *([ev(0, "list", "pods", who="alice"), ev(58, "list", "pods", who="alice")] if whole else [])]
-    trail = leftbehind.follow([leftbehind.start(who)], lambda: iter(map(json.dumps, log)), parse_time(at(since)))
     held = None if now is None else leftbehind.Now(whole_of(now), parse_time(at(taken)))
-    return leftbehind.report(trail, held, accepted)
+    login = leftbehind.start(who)
+    trail = leftbehind.follow([login], lambda: iter(map(json.dumps, log)), parse_time(at(since)), held)
+    r = leftbehind.report(trail, held, accepted)
+    # What he came with is told each time, and test_what_he_came_with looks at it.
+    r["gone"] = [x for x in r["gone"] if "was removed since, which ends its tokens" not in x or not x.startswith(who)]
+    return r
 
 
 def there(r: Obj) -> dict[str, str]:
@@ -220,6 +224,10 @@ def test_a_certificate_by_its_name() -> None:
     again = [ev(3, "create", CSR, "", "c", who="bob", requestObject={"spec": {"request": _request("bob")}}),
              ev(5, "update", f"{CSR}/approval", "", "c", who="alice", code=200)]  # fmt: skip
     assert not any("bob" in x["login"] for x in told([*log, *again], now)["logins"])
+    # An approval that was refused is none, also where the log has it before its answer.
+    no = ev(2, "update", f"{CSR}/approval", "", "c", code=403)
+    r = told([{**no, "stage": "RequestReceived", "responseStatus": None}, no, asks, log[2]], now)
+    assert r["findings"] == [] and len(r["logins"]) == 1
     asks["requestObject"] = None
     r = told(log, now)
     assert r["findings"] == [] and "does not hold whose name is on it" in str(r["notDetermined"])
@@ -501,7 +509,22 @@ def test_what_he_took_away() -> None:
     # One of his own whose name the API server gave
     r = told([ev(1, "create", "configmaps", "shop", requestObject={"metadata": {"generateName": "x-"}}),
               ev(6, "delete", "configmaps", "shop", "x-bcdfg", code=200)], full)  # fmt: skip
-    assert r["findings"] == [] and r["removedByHim"] == [] and r["verdict"] == "ok"
+    assert r["findings"] == [] and "may be what he had made himself or not" in str(r["notDetermined"])
+    # He chose what the names begin with, and one of somebody else's fits.
+    r = told([ev(1, "create", policy, "shop", "allow-https", who="alice"),
+              ev(2, "create", policy, "shop", requestObject={"metadata": {"generateName": "allow-"}}),
+              ev(6, "delete", policy, "shop", "allow-https", code=200)], full)  # fmt: skip
+    assert f"{policy} shop/allow-https is still missing: removed by {CI}" in str(r["findings"])
+    # A removal that succeeded says that there was something.
+    r = told([ev(1, "create", policy, "shop", "n", who="alice", code=504), gone], full)
+    assert "is still missing: removed by" in str(r["findings"])
+    pod = {"who": "system:serviceaccount:shop:web", "pod": "web-0"}
+    enter = ev(1, "create", "pods/exec", "shop", "web-0", code=101)
+    r = told([enter, ev(2, "create", policy, "shop", "n", **pod), gone], full)
+    assert "is still missing: maybe removed by" in str(r["findings"])
+    # What he made and what something holds back is removed twice, and still his.
+    r = told([ev(1, "create", policy, "shop", "n"), gone, gone], full)
+    assert r["findings"] == [] and r["removedByHim"] == []
 
 
 def test_the_export_has_to_be_able_to_tell() -> None:
@@ -558,6 +581,14 @@ def test_the_names_of_pods() -> None:
         ("deployments/scale", "web-5f7d9b-bcdfg", ""),
     ):  # fmt: skip
         assert not names(kind, "web", pod, api=api), (kind, pod)
+    helm = "kube-prometheus-stack-prometheus-node-exporter"
+    assert names("daemonsets", helm, f"{helm}-bcdfg", api="apps")
+    assert not names("daemonsets", helm, f"{helm}-windows-bcdfg", api="apps")
+    for size in range(38, 58):  # with a hash of ten and at any place of the cut
+        for kind, api, middle in (("deployments", "apps", "-bcdfghjklm-"), ("jobs", "batch", "-"),
+                                  ("daemonsets", "apps", "-"), ("cronjobs", "batch", "-29377000-")):  # fmt: skip
+            owner = "a" * size
+            assert names(kind, owner, f"{owner}{middle}"[:58] + "z2456", api=api), (size, kind)
     given = {"requestObject": {"metadata": {"generateName": "web-"}}}
     assert names("pods", "", "web-bcdfg", **given) and not names("pods", "", "web-admin", **given)
     assert names("jobs", "", "web-xxxxx-bcdfg", api="batch", **given)
@@ -688,6 +719,14 @@ def test_what_is_not_followed_is_said() -> None:
         r = told(log, None, f"{CI}@203.0.113.7")
         assert said in str(r["notDetermined"]), said
         assert "kube-noob posture left-behind: not-determined" in leftbehind.text(r)
+    # Everybody who was ever in a binding, in whatever order the log has them
+    log = [ev(1, "create", binding, "", "b", requestObject={"subjects": [{"kind": "User", "name": "eve"}]}),
+           ev(3, "update", binding, "", "b", code=200, requestObject={"subjects": [group]}),
+           ev(4, "delete", binding, "", "b", code=200)]  # fmt: skip
+    for lines in (log, log[::-1]):
+        assert "rights to Group system:unauthenticated, User eve at" in str(told(lines)["notDetermined"])
+    for kind in ("roles", "clusterroles"):
+        assert "whoever has that role" in str(told([ev(1, "create", f"{kind}.{RBAC}", "shop", "r")])["notDetermined"])
     # His own account is no somebody else, and a question leaves nothing.
     own = {"kind": "ServiceAccount", "namespace": "build", "name": "ci"}
     r = told([ev(1, "create", binding, "", "b", requestObject={"subjects": [own]}),
@@ -706,6 +745,22 @@ def test_other_logins() -> None:
     imp = {"impersonatedUser": {"username": "alice", "groups": ["system:masters"]}}
     r = told([ev(1, "create", "configmaps", "shop", "a", **imp)], [*FULL, thing("ConfigMap", "shop", "a", 1)])
     assert set(there(r)) == {"configmaps shop/a"} and "alice in system:masters" in leftbehind.text(r)
+
+
+def test_what_he_came_with() -> None:
+    account = thing("ServiceAccount", "build", "ci", 0)
+    for who, now, known in ((CI, [*FULL, account], False), (CI, None, False), (CI, FULL, True), ("JTI=9", FULL, True),
+                            ("JTI=9", [*FULL, account], False), ("eve", FULL, False),
+                            (CI, [*FULL, thing("ServiceAccount", "build", "ci", 9)], True)):  # fmt: skip
+        name = "eve" if who == "eve" else CI
+        log = [ev(1, "list", "pods", who=name, jti="JTI=9", code=200)]
+        held = None if now is None else leftbehind.Now(whole_of(now), parse_time(at(59)))
+        trail = leftbehind.follow(
+            [leftbehind.start(who)], lambda log=log: iter(map(json.dumps, log)), parse_time(at(0))
+        )
+        r = leftbehind.report(trail, held)
+        assert ("whether that still works is not known" in str(r["notDetermined"])) is not known, who
+        assert ("was removed since, which ends its tokens" in str(r["gone"])) is known, who
 
 
 def test_one_request_is_one() -> None:
@@ -746,7 +801,12 @@ def test_a_trial_is_one_only_where_it_can_be() -> None:
     assert there(told([ev(1, "patch", "configmaps", "shop", "b", code=200, **trial)], now)) == {
         "configmaps shop/b": "low"}  # fmt: skip
     for verb in ("create", "update", "patch", "delete"):
-        assert told([ev(1, verb, "configmaps", "shop", "b", code=200, **uri)], now)["verdict"] == "ok", verb
+        assert told([ev(1, verb, "configmaps", "shop", "b", code=200, **uri)], now)["findings"] == [], verb
+    # A deletion with a body is asked by that alone, and a log at level Metadata does not say whether it had one.
+    options = {"requestObject": {"kind": "DeleteOptions", "propagationPolicy": "Background"}}
+    for more, sure in (({**uri, **options}, ""), ({**uri, "level": "Metadata"}, "maybe ")):
+        r = told([ev(1, "delete", "configmaps", "shop", "c", code=200, **more)], FULL)
+        assert [f["title"] for f in r["findings"]] == [f"configmaps shop/c is still missing: {sure}removed by {CI}"]
 
 
 def test_an_object_made_again_is_another_one() -> None:
@@ -776,7 +836,39 @@ def test_an_object_made_again_is_another_one() -> None:
            ev(20, "create", "deployments.apps", "shop", "web", who="alice"),
            ev(30, "create", "configmaps", "shop", "hers", who=robot["who"], pod="web-6f7d9b-bcdfg")]  # fmt: skip
     held = [thing("ConfigMap", "shop", n, m) for n, m in (("a", 2), ("late", 4), ("hers", 30))]
-    assert set(there(told(log, [*FULL, *held]))) == {"configmaps shop/a", "configmaps shop/late"}
+    held.append(thing("Deployment", "shop", "web", 20, "apps/v1"))
+    # When a pod was made is not known here, so hers may be his.
+    r = told(log, [*FULL, *held])
+    assert "configmaps shop/hers is still there: maybe made by" in str(r["findings"])
+    assert all(not f["remove"] for f in r["findings"])
+    # The scheduler's request says it, and so does the pod itself.
+    bound = [ev(2, "create", "pods/binding", "shop", "web-5f7d9b-bcdfg", who="system:kube-scheduler"),
+             ev(20, "create", "pods/binding", "shop", "web-6f7d9b-bcdfg", who="system:kube-scheduler")]  # fmt: skip
+    pods = [thing("Pod", "shop", "web-5f7d9b-bcdfg", 1), thing("Pod", "shop", "web-6f7d9b-bcdfg", 20)]
+    for more, seen in ((bound, []), ([], pods), (bound, pods)):
+        r = told([*log, *more], [*FULL, *held, *seen])
+        by = {f["objects"][0]: f for f in r["findings"]}
+        want = {"configmaps shop/a", "configmaps shop/late", *(["pods shop/web-5f7d9b-bcdfg"] if seen else [])}
+        assert set(by) == want and by["configmaps shop/a"]["remove"], (len(more), len(seen))
+    # Her pod outlives her Deployment, and he makes one of the same name.
+    log = [ev(1, "delete", "deployments.apps", "shop", "web", who="alice", code=200),
+           ev(5, "create", "deployments.apps", "shop", "web"), log[-1]]  # fmt: skip
+    r = told([ev(0, "create", "pods/binding", "shop", "web-6f7d9b-bcdfg", who="system:kube-scheduler"), *log], held)
+    assert "configmaps shop/hers" not in str(r["findings"])
+    r = told(log, [*FULL, held[2]])
+    assert "maybe made by" in str(r["findings"]) and not r["findings"][0]["remove"]
+    # What his left is taken over by hers.
+    log = [ev(1, "create", "deployments.apps", "shop", "web"),
+           ev(3, "delete", "deployments.apps", "shop", "web", who="alice", code=200),
+           ev(20, "create", "deployments.apps", "shop", "web", who="alice")]  # fmt: skip
+    mine, hers = (
+        thing("ReplicaSet", "shop", "web-5f7d9b", 1, "apps/v1"),
+        thing("Deployment", "shop", "web", 20, "apps/v1"),
+    )
+    mine["metadata"].update(uid="rs", ownerReferences=[{"kind": "Deployment", "uid": "hers"}])
+    hers["metadata"]["uid"] = "hers"
+    pods[0]["metadata"].update(uid="p", ownerReferences=[{"kind": "ReplicaSet", "uid": "rs"}])
+    assert set(there(told(log, [*FULL, mine, hers, *pods]))) == {"replicasets.apps shop/web-5f7d9b"}
     # The account that he had is made again: whether he has that one too is not known.
     log = [
         ev(5, "delete", "serviceaccounts", "build", "ci", who="alice", code=200),
@@ -868,67 +960,165 @@ def test_two_workloads_of_one_name() -> None:
     assert "another workload of the name web, in daemonsets" in str(r["findings"])
 
 
-def _world(rng: random.Random) -> tuple[list[Obj], list[Obj], dict[str, tuple[str, str]], set[str]]:
-    """A few accounts and pods that make, change and remove things, the intruder's among them, and what is his of the
-    end of it: "s" surely, "m" maybe."""
-
-    def when(i: int) -> str:
-        return at(i // 3, i % 3 * 20)
-
-    log: list[Obj] = []
-    held: dict[tuple[str, str], tuple[int, str]] = {("pods", "web-0"): (0, "n"), ("configmaps", "c0"): (0, "n")}
-    touched: dict[tuple[str, str], str] = {}
-    entered: set[str] = set()
-    names = {"configmaps": ["c0", "c1", "c2"], "serviceaccounts": ["h1", "h2"], "pods": ["web-0", "p1"]}
-    for i in range(1, rng.randint(6, 16)):
-        robots = [k for k in held if k[0] != "configmaps"]
-        kind, actor = rng.choice([("", "alice"), ("", CI), ("", CI), *robots])
-        level = {"alice": "n", CI: "s"}.get(actor) or held[kind, actor][1]
-        if kind == "pods" and level == "n" and actor in entered:
-            level = "m"
-        who = {"who": f"system:serviceaccount:shop:{'web' if kind == 'pods' else actor}"} if kind else {"who": actor}
-        pod = {"pod": actor} if kind == "pods" else {}
-        what = rng.choice(["configmaps"] * 3 + ["serviceaccounts", "pods"])
-        key = (what, rng.choice(names[what]))
-        verb = "create"
-        if key in held:
-            verb = rng.choice({"pods": ["delete", "exec"], "configmaps": ["delete", "patch"]}.get(what, ["delete"]))
-        kind_ = "pods/exec" if verb == "exec" else what
-        code = {"exec": 101, "create": 201}.get(verb, 200)
-        log.append(ev(0, "create" if verb == "exec" else verb, kind_, "shop", key[1], code=code, **who, **pod,
-                      requestReceivedTimestamp=when(i), stageTimestamp=when(i)))  # fmt: skip
-        if verb == "create":
-            held[key], touched[key] = (i, level), "n"
-        elif verb == "delete":
-            del held[key]
-            if what == "pods":
-                entered.discard(key[1])
-        elif level != "n" and verb == "exec":
-            entered.add(key[1])
-        elif level != "n" and touched.get(key) != "s":
-            touched[key] = level
-    now, truth = [], {}
-    for (what, name), (i, level) in held.items():
-        now.append(thing({"configmaps": "ConfigMap", "pods": "Pod"}.get(what, "ServiceAccount"), "shop", name))
-        now[-1]["metadata"]["creationTimestamp"] = when(i)
-        most = max(level, touched.get((what, name), "n"), key="nms".index)
-        if most != "n":
-            truth[f"{what} shop/{name}"] = most, "changed" if level == "n" else "made"
-    return log, now, truth, {f"pods shop/{n}" for n in entered if held["pods", n][1] == "n"}
+LETTERS = "bcdfghjklmnpqrstvwxz2456789"
+API = {"configmaps": ("ConfigMap", "v1"), "serviceaccounts": ("ServiceAccount", "v1"), "secrets": ("Secret", "v1"),
+       "pods": ("Pod", "v1"), "deployments": ("Deployment", "apps/v1"), "replicasets": ("ReplicaSet", "apps/v1"),
+       "cronjobs": ("CronJob", "batch/v1"), "jobs": ("Job", "batch/v1")}  # fmt: skip
+#: Not his, maybe his, surely his
+LEVELS = "nms"
 
 
-def test_small_worlds() -> None:
-    for seed in range(250):
-        rng = random.Random(seed)
-        log, now, truth, inside = _world(rng)
-        for _ in range(2):  # and in any order, since each API server writes its own log
-            r = told(log, [*FULL, *now])
-            found = {f["objects"][0]: ("m" if "maybe" in f["title"] else "s", "changed" if "changed by" in f["title"]
-                     else "made") for f in r["findings"] if f["id"] == "still-there"}  # fmt: skip
-            assert found == truth, seed
-            assert {f["objects"][0] for f in r["findings"] if f["id"] == "still-inside"} == inside, seed
-            assert not any(f["remove"] and "maybe" in f["title"] for f in r["findings"])
-            rng.shuffle(log)
+def _full(kind: str) -> str:
+    group = API[kind][1].rpartition("/")[0]
+    return f"{kind}.{group}" if group else kind
+
+
+class _Object:
+    """An object of a small world: how surely it is his, how surely he changed it, and whether he was in it."""
+
+    def __init__(self, kind: str, name: str, level: str, born: int, owner: _Object | None = None) -> None:
+        self.kind, self.name, self.level, self.born, self.owner = kind, name, level, born, owner
+        self.touched, self.entered, self.read, self.alive = "n", False, False, True
+        self.uid = f"{kind}-{name}-{born}"
+        self.label = f"{_full(kind)} shop/{name}"
+
+    def root(self) -> _Object:
+        return self.owner.root() if self.owner and self.owner.alive else self
+
+
+class _World:
+    """Accounts, pods and workloads that make, change and remove things at random, the intruder's among them."""
+
+    def __init__(self, seed: int, orphans: bool, slow: bool) -> None:
+        self.rng, self.log = random.Random(seed), list[Obj]()
+        self.held: dict[tuple[str, str], _Object] = {}
+        #: What he removed and nobody else made again
+        self.removed: set[str] = set()
+        #: What may have been his and he removed
+        self.either: set[str] = set()
+        for kind, name in (("configmaps", "c0"), ("deployments", "d0"), ("secrets", "s0"), ("pods", "web-0")):
+            self.held[kind, name] = _Object(kind, name, "n", 0)
+        self.runs(self.held["deployments", "d0"], 1)
+        for i in range(1, self.rng.randint(6, 18)):
+            self.step(30 * i, orphans, 15 if slow and not self.rng.randrange(5) else 0)
+
+    @staticmethod
+    def time(second: int) -> str:
+        return at(second // 60, second % 60)
+
+    def write(self, second: int, verb: str, kind: str, name: str, code: int = 200, slow: int = 0, **who: Any) -> None:
+        kind, _, sub = kind.partition("/")
+        times = {"requestReceivedTimestamp": self.time(second), "stageTimestamp": self.time(second + slow)}
+        self.log.append(ev(0, verb, _full(kind) + (f"/{sub}" if sub else ""), "shop", name, code=code, **who, **times))
+
+    def runs(self, o: _Object, second: int) -> None:
+        """A controller makes what is between a workload and its pod, and the pod."""
+        level = "m" if o.level == "n" and o.touched != "n" else o.level
+        between, end = ("replicasets", self.end(9)) if o.kind == "deployments" else ("jobs", str(29370000 + second))
+        middle = _Object(between, f"{o.name}-{end}", level, second, o)
+        pod = _Object("pods", f"{middle.name}-{self.end(5)}", level, second + 1, middle)
+        for x in (middle, pod):
+            self.held[x.kind, x.name] = x
+            self.write(x.born, "create", x.kind, x.name, 201, who="system:serviceaccount:kube-system:controller")
+
+    def end(self, size: int) -> str:
+        return "".join(self.rng.choice(LETTERS) for _ in range(size))
+
+    def ends(self, o: _Object, orphans: bool) -> None:
+        o.alive = False
+        del self.held[o.kind, o.name]
+        for child in [x for x in self.held.values() if x.owner is o]:
+            if orphans:
+                child.owner = None
+            else:
+                self.ends(child, False)
+
+    def actor(self) -> tuple[str, Obj]:
+        """Somebody, how surely it is he, and what the log has of him."""
+        robots = [o for o in self.held.values() if o.kind in ("serviceaccounts", "pods", "secrets")]
+        o = self.rng.choice(["alice", "alice", CI, CI, CI, *robots])
+        if isinstance(o, str):
+            return ("n" if o == "alice" else "s"), {"who": o}
+        if o.kind == "serviceaccounts":
+            return o.level, {"who": f"system:serviceaccount:shop:{o.name}"}
+        shared = "m" if o.entered or o.read else "n"
+        level = max(o.level, shared, key=LEVELS.index)
+        if o.kind == "pods":
+            return level, {"who": "system:serviceaccount:shop:web", "pod": o.name}
+        note = {"authentication.k8s.io/legacy-token-manual-secret": o.name}
+        return level, {"who": "system:serviceaccount:shop:bot", "annotations": note}
+
+    def step(self, second: int, orphans: bool, slow: int) -> None:
+        level, who = self.actor()
+        kind = self.rng.choice(["configmaps"] * 3 + ["serviceaccounts", "secrets", "pods", "deployments", "cronjobs"])
+        names = {"configmaps": ["c0", "c1", "c2"], "serviceaccounts": ["h1", "h2"], "secrets": ["s0", "s1"],
+                 "pods": ["web-0", *(n for k, n in self.held if k == "pods")], "deployments": ["d0", "d1"]}  # fmt: skip
+        name = self.rng.choice(names.get(kind, ["j0"]))
+        o = self.held.get((kind, name))
+        if o is None:
+            self.write(second, "create", kind, name, 201, slow, **who)
+            o = self.held[kind, name] = _Object(kind, name, level, second + slow)
+            if level == "n":  # one that he puts in its place does not bring it back
+                self.removed.discard(o.label)
+            if kind in ("deployments", "cronjobs"):
+                self.runs(o, o.born + 2)
+            return
+        does = {"pods": ["delete", "exec", "exec"], "secrets": ["delete", "get"], "serviceaccounts": ["delete"]}
+        verb = self.rng.choice(does.get(kind, ["delete", "patch"]))
+        if verb == "exec":
+            self.write(second, "create", "pods/exec", name, 101, **who)
+            o.entered = o.entered or level != "n"
+        elif verb == "get":
+            self.write(second, "get", kind, name, **who)
+            o.read = o.read or level != "n"
+        elif verb == "patch":
+            self.write(second, "patch", kind, name, **who)
+            o.touched = max(o.touched, level, key=LEVELS.index)
+            if kind == "deployments":
+                self.runs(o, second + 2)
+        elif o.owner is None:
+            self.write(second, "delete", kind, name, **who)
+            if level != "n" and o.level == "n" and kind != "pods":
+                self.removed.add(o.label)
+            if level != "n" and o.level == "m":
+                self.either.add(o.label)
+            self.ends(o, orphans and self.rng.random() < 0.5)
+
+    def export(self) -> list[Obj]:
+        out = [thing(kind, ns, "zz", 0, api) for kind, api in API.values() for ns in ("x", "y")]
+        for o in self.held.values():
+            x = thing(API[o.kind][0], "shop", o.name, 0, API[o.kind][1])
+            x["metadata"].update(uid=o.uid, creationTimestamp=self.time(o.born))
+            if o.owner and o.owner.alive:
+                x["metadata"]["ownerReferences"] = [{"kind": API[o.owner.kind][0], "uid": o.owner.uid}]
+            out.append(x)
+        return out
+
+
+@pytest.mark.parametrize("orphans", [False, True])
+def test_small_worlds(orphans: bool) -> None:
+    for seed in range(200):
+        world = _World(seed, orphans, slow=seed % 2 == 1)
+        for turn in range(2):  # and in any order, since each API server writes its own log
+            r = told(world.log, world.export())
+            found = {f["objects"][0]: f for f in r["findings"] if f["id"] == "still-there"}
+            inside = {f["objects"][0] for f in r["findings"] if f["id"] == "still-inside"}
+            for o in world.held.values():
+                level = max(o.level, o.touched, key=LEVELS.index)
+                f = found.get(o.label)
+                if level == "n":
+                    assert f is None, (seed, o.label)
+                else:
+                    assert f or o.root().label in found, (seed, o.label)
+                if f:
+                    sure = level == "s" and o.owner is None and o.kind not in ("replicasets", "jobs")
+                    assert sure or not f["remove"], (seed, o.label)
+                if o.entered and level == "n":
+                    assert o.label in inside, (seed, o.label)
+            missing = {f["objects"][0] for f in r["findings"] if f["id"] == "still-missing"}
+            gone = world.removed - {o.label for o in world.held.values()}
+            assert gone <= missing <= gone | world.either, (seed, turn)
+            random.Random(seed).shuffle(world.log)
 
 
 def test_the_command(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

@@ -52,15 +52,15 @@ _ROOM = timedelta(minutes=10)
 #: So many times the log is read, once for each step from login to login.
 MAX_STEPS = 20
 _CSR = ("certificates.k8s.io", "certificatesigningrequests")
-#: What Kubernetes puts behind a name, and the shapes of names of pods by what makes them
+#: What Kubernetes puts behind a name, the shapes of names of pods by what makes them, and what is left of such a shape
+#: where the name is so long that the API server cuts it before the last five characters
 _END, _HASH = "[bcdfghjklmnpqrstvwxz2456789]{5}", "[bcdfghjklmnpqrstvwxz2456789]{1,10}"
 _SHAPES = {
     "deployments": f"-{_HASH}-{_END}", "replicasets": f"-{_END}", "daemonsets": f"-{_END}",
     "replicationcontrollers": f"-{_END}", "statefulsets": r"-\d+", "jobs": rf"-(\d{{1,6}}-)?{_END}",
     "cronjobs": rf"-\d{{8,}}-(\d{{1,6}}-)?{_END}",
 }  # fmt: skip
-#: A name that is near this may be cut before the five characters. What the longest ending needs
-_TAIL = 12
+_PARTS = {"deployments": f"(-({_HASH}-?)?)?", "jobs": r"(-(\d{1,6}-?)?)?", "cronjobs": r"(-(\d+(-(\d{1,6}-?)?)?)?)?"}
 #: The API server cuts what is before the five characters to this.
 _CUT = 58
 _GROUPS = {"deployments": "apps", "replicasets": "apps", "daemonsets": "apps", "statefulsets": "apps", "jobs": "batch",
@@ -174,8 +174,21 @@ class _Deed:
     by: Login
     sure: bool
     last: datetime | None = None
-    #: Of a removal: whether somebody made it again
+    #: Of a removal: whether somebody made it again, and whether it may be one of his own that the API server named
     back: bool = False
+    own: bool = False
+
+
+@dataclass
+class _Gave:
+    """Rights that he gave to others, with everybody who was ever in it."""
+
+    when: datetime | None
+    by: Login
+    last: datetime | None = None
+    told: set[str] = field(default_factory=set)
+    #: The log does not hold to whom, at least once
+    unknown: bool = False
 
 
 @dataclass
@@ -203,8 +216,7 @@ class Trail:
     entered: dict[tuple[str, str], _Deed] = field(default_factory=dict)
     #: What he made and the API server named: what the names begin with
     unnamed: list[tuple[Key, str, Thing]] = field(default_factory=list)
-    #: To whom he gave rights: the binding, and the subjects where the log has them
-    gave: dict[Key, tuple[datetime | None, Login, list[str] | None]] = field(default_factory=dict)
+    gave: dict[Key, _Gave] = field(default_factory=dict)
     acted: dict[str, datetime | None] = field(default_factory=dict)
     #: What nobody follows from here, by its key; requests that nothing here is said of; workloads whose pods the log
     #: does not show. Each with the last time
@@ -214,6 +226,8 @@ class Trail:
     elsewhere: dict[str, set[int]] = field(default_factory=lambda: defaultdict(set))
     log: accounts._Log | None = None
     since: datetime | None = None
+    #: What he came with, and the accounts that it is for
+    given: dict[Login, str] = field(default_factory=dict)
 
     def each(self) -> Iterator[tuple[Login, _Got]]:
         return ((login, got) for login, times in self.logins.items() for got in times)
@@ -302,11 +316,19 @@ def _done(e: runtime.Event, item: Obj, when: datetime | None) -> datetime | None
 
 def _trial(e: runtime.Event, item: Obj) -> bool:
     """A request that was only tried. The query says so, where the API server asks it: a read, a command in a pod and a
-    token are done all the same. A deletion can say so in its body, and in no other body does it mean anything."""
+    token are done all the same. A deletion that has a body says it there, and the query means nothing then."""
     if e.sub or e.verb not in ("create", "update", "patch", "delete", "deletecollection"):
         return False
-    held = _at(item, "requestObject", "dryRun") if e.verb.startswith("delete") else None
-    return e.dry_run or (isinstance(held, list) and "All" in held)
+    body = item.get("requestObject")
+    if e.verb.startswith("delete") and isinstance(body, dict):
+        held = body.get("dryRun")
+        return isinstance(held, list) and "All" in held
+    return e.dry_run and not _hidden(e, item)
+
+
+def _hidden(e: runtime.Event, item: Obj) -> bool:
+    """A deletion that is tried by its query, in a log that does not say whether it had a body."""
+    return e.dry_run and e.verb.startswith("delete") and item.get("level") not in ("Request", "RequestResponse")
 
 
 def _kind(key: Key) -> str:
@@ -359,7 +381,7 @@ def _unseen(body: Any, made: bool) -> bool:
         return not _spec(body) and (made or _at(body, "spec", "template") is not None)
     if isinstance(body, list):  # a JSON patch
         paths = [str(x.get("path")) for x in _dicts(body)]
-        return any(p.startswith("/spec") and p != "/spec/replicas" for p in paths)
+        return any((not p or p.startswith("/spec")) and p != "/spec/replicas" for p in paths)
     return True
 
 
@@ -406,11 +428,9 @@ def _shape(login: Login) -> re.Pattern[str]:
     generated, of = login.shape.startswith("generated"), login.shape.removeprefix("generated").strip()
     whole = re.escape(name[:_CUT]) + _END if generated else re.escape(name)  # the API server gave it its end
     if of in _SHAPES:
-        size = min(len(name), _CUT) + 5 if generated else len(name)
-        whole = f"{whole}{_SHAPES[of]}"
-        if of != "statefulsets" and size + 1 + _TAIL > _CUT:  # so long that its end is cut
-            whole = f"{whole}|{re.escape(name[:_CUT])}[a-z0-9-]{{5,}}"
-        return re.compile(whole)
+        part = "" if not generated else _END.replace("{5}", "{0,5}")
+        cut = f"(?=.{{{_CUT + 5}}}$){re.escape(name[:_CUT])}{part}{_PARTS.get(of, '-?')}{_END}"
+        return re.compile(f"{whole}{_SHAPES[of]}" + (f"|{cut}" if of != "statefulsets" else ""))
     if generated:
         return re.compile(whole if of == "pods" else f"{whole}[a-z0-9.-]*")
     return re.compile(f"{re.escape(name)}-[a-z0-9.-]+")
@@ -444,14 +464,39 @@ class _Names:
         return self.known[ns, name]
 
 
+def _within(born: datetime, got: _Got) -> bool:
+    """Whether something that was made then is of that time of a login. Objects say the second of it."""
+    if got.since is not None and born < got.since - _SLACK:
+        return False
+    return got.until is None or born.replace(microsecond=0) < got.until.replace(microsecond=0)
+
+
+class Births:
+    """When pods were made, by the log and by an export, and which names more than one workload had."""
+
+    def __init__(self, now: Now | None) -> None:
+        self.at: dict[tuple[str, str], list[datetime]] = defaultdict(list)
+        self.shared: set[Key | None] = set()
+        for (group, kind, ns, name), o in now.held.items() if now else ():
+            if (group, kind) == ("", "pod") and (born := _time(_at(o, "metadata", "creationTimestamp"))):
+                self.at[ns, name].append(born)
+
+    def of(self, ns: str, name: str, when: datetime | None) -> datetime | None:
+        """When the pod of that name was made that was there at a time."""
+        held = [t for t in self.at.get((ns, name), ()) if when is None or t <= when + _SLACK]
+        return max(held, default=None)
+
+
 class _Reader:
     """One pass over the log, with the logins, the objects and the times of these that are known so far."""
 
     def __init__(self, given: dict[Login, _Got], known: dict[Login, list[_Got]], bounds: dict[Key, list[datetime]],
-                 watch: set[Key], since: datetime | None, asked: dict[tuple[str, str], _Request]) -> None:  # fmt: skip
+                 watch: set[Key], since: datetime | None, asked: dict[tuple[str, str], _Request],
+                 births: Births) -> None:  # fmt: skip
         self.t = Trail({k: [replace(g, requests=set()) for g in times] for k, times in known.items()})
         self.t.since = since
-        self.bounds, self.watch, self.asked = bounds, watch, asked
+        self.t.given = dict.fromkeys(given, "")
+        self.bounds, self.watch, self.asked, self.births = bounds, watch, asked, births
         self.got: dict[Login, dict[int, _Got]] = defaultdict(dict)
         for login, got in given.items():
             if got.since is None or got.key is None:
@@ -468,8 +513,8 @@ class _Reader:
         for login in known:
             self.at[login.kind, login.what].append(login)
 
-    def his(self, e: runtime.Event, item: Obj, when: datetime | None) -> tuple[Login, _Got] | None:
-        """The login with which he made a request, and how he had it."""
+    def his(self, e: runtime.Event, item: Obj, when: datetime | None) -> tuple[Login, _Got, bool] | None:
+        """The login with which he made a request, how he had it, and whether it is surely he."""
         who = e.authenticated or e.user
         found = [x for x in self.at.get(("user", who), ()) if x.source in ("", e.source)]
         found += self.at.get(("token", _token(item)), ())
@@ -480,20 +525,27 @@ class _Reader:
                           *self.at.get(("secrets", "*"), ())]  # fmt: skip
             if pod:
                 found += self.at.get(("pod", f"{ns}/{pod}"), ())
-                found += self.like.of(ns, pod)
-        out = [(login, got) for login in found for got in self.t.logins[login] if when is None or (
+        out = [(login, got, got.sure) for login in found for got in self.t.logins[login] if when is None or (
             (got.since is None or when >= got.since - _SLACK) and (got.until is None or when < got.until)
         )]  # fmt: skip
+        if who.startswith(_ACCOUNT) and pod and (made := self.like.of(ns, pod)):
+            born = self.births.of(ns, pod, when)
+            for login in made:  # a pod is of the workload that was there when it was made, and can outlive it
+                for got in self.t.logins[login]:
+                    if born is None and (when is None or got.since is None or when >= got.since - _SLACK):
+                        out.append((login, got, got.sure and got.until is None and got.key not in self.births.shared))
+                    elif born is not None and _within(born, got):
+                        out.append((login, got, got.sure))
         if not out and any(x.source for x in self.at.get(("user", who), ())):
             self.t.elsewhere[e.source].add(hash(e.request))
-        return max(out, key=lambda x: (x[1].sure, x[0].kind != "user")) if out else None
+        return max(out, key=lambda x: (x[2], x[0].kind != "user")) if out else None
 
     def event(self, e: runtime.Event, item: Obj) -> None:
         if item.get("stage") == "RequestReceived":
             self.waiting[e.request] = e, item
             return
         self.waiting.pop(e.request, None)
-        self.take(e, item, e.code is not None and e.code >= 500)
+        self.take(e, item, (e.code is not None and e.code >= 500) or _hidden(e, item))
 
     def end(self) -> None:
         for e, item in self.waiting.values():  # asked, and the log ends before the answer or leaves it out
@@ -506,6 +558,8 @@ class _Reader:
         his = self.his(e, item, when)
         if his is not None:
             his[1].requests.add(hash(e.request))
+            if his[0] in self.t.given:
+                self.t.given[his[0]] = e.authenticated or e.user
             if acts := firstseen._acts(item):
                 self.t.acted[acts] = _first(self.t.acted.get(acts, when), when)
         if e.decision == "forbid" or (e.code is not None and 400 <= e.code < 500) or not e.resource or _trial(e, item):
@@ -521,7 +575,7 @@ class _Reader:
             what = "made" if not e.sub and (e.verb == "create" or e.code == 201) else "changed"
         elif e.verb == "delete" and not e.sub:
             what = "removed"
-        login, sure = (his[0], his[1].sure) if his else (None, False)
+        login, sure = (his[0], his[2]) if his else (None, False)
         if what and name and (his is not None or key in self.watch):
             done = _done(e, item, when)
             self.t.history[key].append(_Op(when, done, what, e.authenticated or e.user, login, sure, unsure))
@@ -662,8 +716,15 @@ class _Reader:
         elif _OTHERS.match(_kind(key)) and e.group:
             self.gets(Login("pods", at, shape="" if name else "generated"), when, how, login, False, key)
         if e.resource in _BINDINGS:
-            told = [_subject(s) for s in _dicts(_at(body, "subjects"))]
-            t.gave[key] = (when, login, told if isinstance(_at(body, "subjects"), list) else None)
+            gave = t.gave.setdefault(key, _Gave(when, login))
+            gave.when, gave.last = _first(gave.when, when), _later(gave.last, when)
+            if isinstance(_at(body, "subjects"), list):
+                gave.told |= {_subject(x) for x in _dicts(_at(body, "subjects"))}
+            else:
+                gave.unknown = True
+        if e.resource in ("roles", "clusterroles"):
+            self.lose(f"role={_label(key)}", f"{login} {how}: whoever has that role had these rights, also by a role "
+                      "put together from others, and what they did with them is not followed", when)  # fmt: skip
         if e.group not in _BUILT_IN and e.resource not in _SENDS:
             self.lose(f"controller={_label(key)}", f"{login} {how}, and what a controller made or changed because "
                       "of it is not followed", when)  # fmt: skip
@@ -690,27 +751,33 @@ def _settle(t: Trail) -> None:
         now: Thing | None = None
         last: Thing | None = None
         there = ops[0].what != "made"  # it was there before the first thing that the log has of it
-        gone, at, own = "", None, False
+        gone, at = "", None
+        own = maybe = over = False  # whether it is what he made, or may be, and whether what he made is being removed
         for o in ops:
             if o.what == "removed":
-                if o.login is not None and there and not own and (key not in t.removed or t.removed[key].back):
-                    t.removed[key] = _Deed(o.when, o.login, o.sure and not o.unsure, o.when)
+                before = there or not o.unsure  # what was removed was there, whatever the log has of how it came
+                if o.login is not None and before and not own and not over and (
+                    key not in t.removed or t.removed[key].back
+                ):  # fmt: skip
+                    t.removed[key] = _Deed(o.when, o.login, o.sure and not o.unsure and not maybe, o.when)
                 if o.unsure:
                     continue
                 gone, at = f"{'he' if o.login else o.who} removed it", o.when
-                last, now, there, own = now or last, None, False, False
+                last, now, over, there, own, maybe = now or last, None, over or own, False, False, False
             elif o.login is None:
+                over = over and o.what != "made"
                 if o.what == "made" and not o.unsure:
-                    if now is not None and now.made and not now.unsure:
-                        gone, at = f"{o.who} made it again, after a removal that the log does not hold", o.when
-                    last, now, there, own = now or last, None, True, False
-                    gone = f"{gone}, and {o.who} made it again" if gone and "made it again" not in gone else gone
+                    if now is not None and now.made:
+                        how = "" if now.unsure else " again, after a removal that the log does not hold"
+                        gone, at = f"{o.who} made it{how}", o.when
+                    last, now, there, own, maybe, over = now or last, None, True, False, False, False
+                    gone = f"{gone}, and {o.who} made it again" if gone and "made it" not in gone else gone
                     if key in t.removed:
                         t.removed[key].back = True
             elif o.what == "made" and not (o.unsure and now is not None):
                 before = key in t.removed and not t.removed[key].back
                 now = Thing(True, o.when, o.login, o.sure, o.done, o.when, o.unsure, before)
-                there, own = True, True
+                there, over, own, maybe = True, False, o.sure, not o.sure
             elif now is None:
                 now = Thing(False, o.when, o.login, o.sure, o.done, o.when, o.unsure)
             else:
@@ -722,25 +789,35 @@ def _settle(t: Trail) -> None:
             now.gone, now.gone_at = gone, at
         if now is not None:
             t.things[key] = now
-    if t.unnamed:
-        named = {(*key[:3], begins[:_CUT]) for key, begins, _ in t.unnamed if begins}  # and the API server named it
-        t.removed = {key: x for key, x in t.removed.items() if not (
-            (*key[:3], key[3][:-5]) in named and re.fullmatch(_END, key[3][-5:]))}  # fmt: skip
+    named = {(*key[:3], begins[:_CUT]) for key, begins, _ in t.unnamed if begins}
+    for key, x in t.removed.items():
+        others = any(o.what == "made" and o.login is None and not o.unsure for o in t.history[key])
+        x.own = not others and (*key[:3], key[3][:-5]) in named and re.fullmatch(_END, key[3][-5:]) is not None
 
 
-def _made(e: runtime.Event, item: Obj, out: dict[Key, list[datetime]]) -> None:
+def _made(e: runtime.Event, item: Obj, out: dict[Key, list[datetime]], ended: dict[Key, datetime],
+          births: Births) -> None:  # fmt: skip
     """When an object was made with which a login ends, by whomever. A name that the API server gave does not come
     again."""
-    if e.sub or e.verb not in ("create", "patch") or item.get("stage") == "RequestReceived" or _trial(e, item):
+    refused = e.decision == "forbid" or (e.code is not None and e.code >= 400)
+    if item.get("stage") == "RequestReceived" or refused or _trial(e, item):
+        return
+    if (e.group, e.resource, e.verb) == ("", "pods", "create") and e.sub in ("", "binding"):
+        name, when = _name(e, item), _when(e, item)
+        if name and when:  # the scheduler puts a pod on its node as soon as it is made
+            births.at[e.ns, name].append(when)
+    if e.sub or e.verb not in ("create", "patch", "delete"):
         return
     kind = f"{e.resource}.{e.group}" if e.group else e.resource
     login = kind in ("pods", "secrets", "serviceaccounts", "users.user.openshift.io")
     name, when = _name(e, item), _when(e, item)
-    ok = e.decision != "forbid" and (e.code is None or e.code < 400) and (e.verb == "create" or e.code == 201)
-    if ok and name and when and (login or _GROUPS.get(e.resource) == e.group or _OTHERS.match(kind)) and not (
-        _at(item, "requestObject", "metadata", "generateName")
-    ):  # fmt: skip
-        out[e.group, e.resource, e.ns, name].append(when)
+    key = (e.group, e.resource, e.ns, name)
+    if e.verb == "delete" and name and when and _GROUPS.get(e.resource) == e.group:
+        ended[key] = min(when, ended.get(key, when))
+    ends = login or _GROUPS.get(e.resource) == e.group or _OTHERS.match(kind)
+    given = _at(item, "requestObject", "metadata", "generateName")
+    if (e.verb == "create" or e.code == 201) and name and when and ends and not given:
+        out[key].append(when)
 
 
 _Row = tuple[datetime | None, str, Any, tuple[str, str]]
@@ -749,7 +826,10 @@ _Row = tuple[datetime | None, str, Any, tuple[str, str]]
 def _requests(e: runtime.Event, item: Obj, out: dict[str, list[_Row]]) -> None:
     """What the log has of certificate signing requests, whoever made them."""
     name = _name(e, item)
-    if (e.group, e.resource) != _CSR or not name or (e.code is not None and e.code >= 400) or _trial(e, item):
+    refused = e.decision == "forbid" or (e.code is not None and e.code >= 400)
+    if (e.group, e.resource) != _CSR or not name or refused or _trial(e, item):
+        return
+    if item.get("stage") == "RequestReceived":
         return
     when, body = _when(e, item), item.get("requestObject")
     if e.verb == "create" and not e.sub:
@@ -788,27 +868,33 @@ def _object(login: Login) -> Key | None:
     return "", "serviceaccounts", ns, name
 
 
-def follow(who: Sequence[Login], lines: Callable[[], Iterable[str]], since: datetime | None = None) -> Trail:
-    """Everything that he did and got, from the logins that are given. ``lines`` gives the log from its start again."""
+def follow(who: Sequence[Login], lines: Callable[[], Iterable[str]], since: datetime | None = None,
+           now: Now | None = None) -> Trail:  # fmt: skip
+    """Everything that he did and got, from the logins that are given. ``lines`` gives the log from its start again.
+    An export, if there is one, says when pods were made."""
     from kube_noob import limits
 
     since = _sane(since)
     seen: dict[str, list[_Row]] = defaultdict(list)
     bounds: dict[Key, list[datetime]] = defaultdict(list)
+    ended: dict[Key, datetime] = {}
+    births = Births(now)
 
     def first(e: runtime.Event, item: Obj) -> None:
         _requests(e, item, seen)
-        _made(e, item, bounds)
+        _made(e, item, bounds, ended, births)
 
     log = accounts.read_log(limits.timed_lines(lines(), "reading the audit log"), first)
     asked = _paired(seen)
-    for times in bounds.values():
+    for key, times in bounds.items():
         times.sort()
+        if len(times) > 1 or (key in ended and ended[key] <= times[0]):
+            births.shared.add(key)
     given = {login: _Got(since, key=_object(login)) for login in who}
     known = {login: [got] for login, got in given.items()}
     watch = {got.key for got in given.values() if got.key}
     for _ in range(MAX_STEPS):
-        reader = _Reader(given, known, bounds, watch, since, asked)
+        reader = _Reader(given, known, bounds, watch, since, asked, births)
         accounts.read_log(limits.timed_lines(lines(), "following the intruder"), reader.event)
         reader.end()
         t = reader.t
@@ -963,7 +1049,8 @@ class _Report:
         self.findings: list[Obj] = []
         self.opened: list[Obj] = []
         self.gone: list[str] = []
-        self.unknown: list[str] = []
+        #: What the export cannot tell of, with the last time that he did something to it
+        self.unknown: dict[str, datetime | None] = {}
 
     def open(self, key: str, what: str, every: Sequence[str] = ()) -> None:
         self.opened.append(
@@ -1003,11 +1090,14 @@ class _Report:
             label = _label(key)
             if there is None:
                 if self.now is None:
-                    (self.gone if x.gone else self.unknown).append(f"{label}: {x.gone}" if x.gone else label)
+                    if x.gone:
+                        self.gone.append(f"{label}: {x.gone}")
+                    else:
+                        self.unknown[label] = x.last
                 elif self.now.lacks(key, _later(_later(x.last, x.done), x.gone_at)):
                     self.gone.append(f"{label}: {x.gone or 'not in the export'}")
                 else:
-                    self.unknown.append(label)
+                    self.unknown[label] = x.last
                 continue
             sure, note, own = x.sure, "", x.made
             if x.by.kind == "pods" and self.now and x.by.shape in _GROUPS:
@@ -1018,7 +1108,7 @@ class _Report:
                 continue  # it was there before, and nothing came of what he asked for
             if x.gone:
                 if born and x.gone_at and born > x.gone_at - _SLACK:
-                    if "made it again" in x.gone:
+                    if "made it" in x.gone:
                         self.gone.append(f"{label}: {x.gone}")
                         continue
                     sure, note = False, f"The log says that {x.gone}, and not who made it again"
@@ -1051,8 +1141,9 @@ class _Report:
         if self.unknown:
             what = "the export is older, or holds nothing of the kind or the namespace" if self.now else (
                 "give an export of today with -f")  # fmt: skip
+            names = list(self.unknown)
             self.open(f"not-exported={_digest(self.unknown)}", f"not known whether still there, {what}: "
-                      f"{_some(self.unknown)}", self.unknown)  # fmt: skip
+                      f"{_some(names)}", names)  # fmt: skip
         if self.now is None and things and not self.unknown:
             self.open(
                 "no-export", "no export was given, so that what the log says was removed is gone was not looked at"
@@ -1060,15 +1151,17 @@ class _Report:
 
     def missing(self, things: dict[Key, Thing]) -> None:
         """What he took away and nobody put back. Pods are made anew by what they belong to."""
-        unknown = []
+        unknown, own = {}, {}
         for key, x in sorted(self.t.removed.items(), key=lambda kv: (_said(kv[1].when), kv[0])):
             weight = firstseen._weigh(("delete", _kind(key), ""), key[2]) or ("low", "")
             fresh = self.now is not None and self.now.taken is not None and (x.when is None or self.now.taken >= x.when)
-            if key[1] in _MADE_ANEW or (self.now and fresh and self.now.find(key)):
+            if x.back or key[1] in _MADE_ANEW or (self.now and fresh and self.now.find(key)):
                 continue
             if self.now is None or not self.now.lacks(key, x.when):
-                if not (x.back and self.now is None):
-                    unknown.append(_label(key))
+                unknown[_label(key)] = x.when
+                continue
+            if x.own:
+                own[_label(key)] = x.when
                 continue
             self.findings.append({
                 "id": "still-missing", "severity": weight[0] if x.sure else firstseen._down(weight[0], 1) or "low",
@@ -1079,39 +1172,49 @@ class _Report:
         if unknown:
             what = "the export does not tell" if self.now else "without an export of today (-f) it is not known"
             self.open(f"put-back={_digest(unknown)}", f"he removed these, and {what} whether they were put back: "
-                      f"{_some(unknown)}", unknown)  # fmt: skip
+                      f"{_some(list(unknown))}", list(unknown))  # fmt: skip
+        if own:
+            self.open(f"own={_digest(own)}", "he removed these, and by their names they may be what he had made "
+                      f"himself or not: {_some(list(own))}", list(own))  # fmt: skip
 
     def children(self, things: dict[Key, Thing]) -> None:
         """Pods, Jobs and ReplicaSets that something of his made, and that are still there without it."""
         if self.now is None:
             return
-        for group, kind in (("", "pod"), ("batch", "job"), ("apps", "replicaset")):
+        told: set[str] = set()
+        for group, kind in (("apps", "replicaset"), ("batch", "job"), ("", "pod")):
             names = _Names(self.t.logins, _shape if kind == "pod" else functools.partial(_between, kind=kind))
             for (g, k, ns, name), o in self.now.held.items():
                 key = (group, f"{kind}s", ns, name)
                 if (g, k) != (group, kind) or key in things:
                     continue
-                born, owners = self.now.born(key), _dicts(_at(o, "metadata", "ownerReferences"))
-                logins = [
-                    (x, got)
-                    for x in names.of(ns, name)
-                    for got in self.t.logins[x]
-                    if not (born and got.since and born < got.since - _SLACK)
-                    and not (born and got.until and born > got.until)
-                ]
-                # What is there with what made it is told with that.
-                logins = [(x, got) for x, got in logins if not (got.key and self.now.find(got.key))]
-                if not logins or any(str(w.get("uid")) in self.now.uids for w in owners):
-                    continue
-                login, got = logins[0]
-                self.findings.append({
-                    "id": "still-there", "severity": "medium", "objects": [_label(key)],
-                    "title": f"{_label(key)} is still there: maybe made for him by {login}", "when": _said(born),
-                    "why": f"{got.by} {got.how}, and what made this is gone", "remove": "",
-                    "acceptAs": f"there={_digest(key, _said(born))}"})  # fmt: skip
+                born = self.now.born(key)
+                owners = {str(w.get("uid")) for w in _dicts(_at(o, "metadata", "ownerReferences"))}
+                for login in names.of(ns, name):
+                    got = next((x for x in self.t.logins[login] if self._left(x, born, owners - told)), None)
+                    if got is None or owners & told:
+                        continue
+                    told.add(str(_at(o, "metadata", "uid")))
+                    self.findings.append({
+                        "id": "still-there", "severity": "medium", "objects": [_label(key)],
+                        "title": f"{_label(key)} is still there: maybe made for him by {login}", "when": _said(born),
+                        "why": f"{got.by} {got.how}, and what made this is gone", "remove": "",
+                        "acceptAs": f"there={_digest(key, _said(born))}"})  # fmt: skip
+                    break
+
+    def _left(self, got: _Got, born: datetime | None, owners: set[str]) -> bool:
+        """Whether something is left of what he had made at a time, and is not told with that or with its owner. An
+        object of the same name that somebody else made later may have taken it over."""
+        if self.now is None or (born is not None and not _within(born, got)):
+            return False
+        root = self.now.find(got.key) if got.key else None
+        since = self.now.born(got.key) if got.key else None
+        if root is not None and (got.until is None or since is None or _within(since, replace(got, since=None))):
+            return False
+        return not (owners - {str(_at(root, "metadata", "uid"))}) & self.now.uids
 
     def entered(self) -> None:
-        still = []
+        still = {}
         for (ns, name), x in sorted(self.t.entered.items(), key=lambda kv: (_said(kv[1].when), kv[0])):
             key = ("", "pods", ns, name)
             own = self.t.things.get(key)
@@ -1126,12 +1229,12 @@ class _Report:
                     "why": f"{x.by} ran a command in it, and what that started goes on until the pod is made anew",
                     "remove": "", "acceptAs": f"inside={_digest(key, _said(born), _said(x.last))}"})  # fmt: skip
             elif there is None and (self.now is None or not self.now.lacks(key, x.last)):
-                still.append(f"{ns}/{name}")
+                still[f"{ns}/{name}"] = x.last
         if still:
             self.open(
                 f"pods={_digest(still)}",
-                f"not known whether these pods still run, in which he was: {_some(still)}",
-                still,
+                f"not known whether these pods still run, in which he was: {_some(list(still))}",
+                list(still),
             )
 
     def logins(self, end: datetime | None) -> None:
@@ -1166,21 +1269,41 @@ class _Report:
                 "why": f"{got.by} {'' if sure else '(maybe not he) '}{got.how}. {why}", "remove": "",
                 "acceptAs": f"login={_digest(str(login), _said(got.since))}"})  # fmt: skip
 
+    def came_with(self) -> None:
+        """The login that he had before all of this."""
+        for login, who in self.t.given.items():
+            if not self.t.requests:
+                continue
+            key, since = _object(Login("user", who or login.what)), self.t.since
+            why = "take its rights away, or its token or certificate"
+            if key is not None:
+                born = self.now.born(key) if self.now else None
+                removed = [o for o in self.t.history.get(key, ()) if o.what == "removed" and not o.unsure and o.when]
+                if (
+                    any(since is None or (o.when and o.when >= since) for o in removed)
+                    or (born and since and born > since + _SLACK)
+                    or (self.now is not None and self.now.find(key) is None and self.now.lacks(key, since))
+                ):
+                    self.gone.append(f"{login}: account {key[2]}/{key[3]} was removed since, which ends its tokens")
+                    continue
+                why = f"it ends with account {key[2]}/{key[3]}: remove that, or make it again"
+            self.open(f"came-with={_digest(str(login))}", f"he came with {login}, and whether that still works is not "
+                      f"known: {why}")  # fmt: skip
+
     def rest(self) -> None:
         from kube_noob.detections import _count
 
         t = self.t
         his = {str(x) for x, g in t.each() if g.sure}
-        for key, (when, login, told) in sorted(t.gave.items()):
-            names = [s for s in told or () if s.partition(" ")[2] not in his and (
+        for key, x in sorted(t.gave.items()):
+            names = sorted(s for s in x.told if s.partition(" ")[2] not in his and (
                 s.partition(" ")[0] != "ServiceAccount" or _ACCOUNT + s.partition(" ")[2].replace("/", ":") not in his
-            )]  # fmt: skip
-            if told is None or names:
-                whom = (
-                    f"rights to {_some(names)}" if told is not None else "rights to somebody that the log does not name"
-                )
-                self.open(f"gave={_digest(key, names)}", f"{login} gave {whom} at {_said(when)} ({_label(key)}). "
-                          "What was done with them is not followed: ask again with --who")  # fmt: skip
+            ))  # fmt: skip
+            if names or x.unknown:
+                whom = [*names, *(["somebody that the log does not name"] if x.unknown else [])]
+                self.open(f"gave={_digest(key, names, x.last)}", f"{x.by} gave rights to {_some(whom)} at "
+                          f"{_said(x.when)} ({_label(key)}). What was done with them is not followed: ask again with "
+                          "--who")  # fmt: skip
         for k, (what, last) in sorted(t.lost.items()):
             self.open(f"lost={_digest(k, last)}", what)
         if t.unseen:
@@ -1246,13 +1369,15 @@ def report(t: Trail, now: Now | None, accepted: Iterable[str] = ()) -> Obj:
     r.objects()
     r.entered()
     r.logins(end)
+    r.came_with()
     r.rest()
     r.evidence()
     steps = [{"login": str(k), "how": g.how, "by": str(g.by) if g.by else "", "since": _said(g.since),
               "surelyHis": g.sure, "requests": len(g.requests)} for k, g in t.each()]  # fmt: skip
 
     def listed(held: dict[Any, _Deed], label: Callable[[Any], str]) -> list[Obj]:
-        return [{"what": label(k), "when": _said(x.when), "last": _said(x.last), "by": str(x.by), "surelyHis": x.sure}
+        return [{"what": label(k), "when": _said(x.when), "last": _said(x.last), "by": str(x.by),
+                 "surelyHis": x.sure and not x.own}
                 for k, x in sorted(held.items(), key=lambda kv: (_said(kv[1].when), kv[0]))]  # fmt: skip
 
     return _answer(r.findings, r.opened, accepted, {

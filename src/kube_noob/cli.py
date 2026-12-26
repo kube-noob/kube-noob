@@ -4705,7 +4705,12 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         help="whom to follow: an account, account@address, or the number of a token (JTI=...); repeat",
     )
     plb.add_argument("--audit-log", action="append", required=True, metavar="FILE", help="the audit log; repeat")
-    plb.add_argument("--since", default="", metavar="TIME", help="when he got in: 2026-12-26T00:00:00Z")
+    plb.add_argument(
+        "--since",
+        default="",
+        metavar="TIME",
+        help="when he got in: 2026-12-26T00:00:00Z. Without it all that the account did in the log is his",
+    )
     plb.add_argument(
         "-f", "--file", action="append", default=[], help="an export of today: file, directory or '-'; repeat"
     )
@@ -10516,7 +10521,7 @@ def _posture_left_behind(a: argparse.Namespace, fmt: str) -> int:
     now = leftbehind.Now([{"items": held} for held in lists.values()]) if a.file else None
     if now is not None:
         now.taken = parse_time(a.taken) if a.taken else tokens._taken(list(now.held.values()))
-    trail = leftbehind.follow(who, lambda: (line for f in a.audit_log for line in _lines(f)), since)
+    trail = leftbehind.follow(who, lambda: (line for f in a.audit_log for line in _lines(f)), since, now)
     report = leftbehind.report(trail, now, a.accept)
     _tprint(leftbehind.text(report)) if a.format == "text" else _emit(report, fmt)
     return leftbehind.exit_code(report)
