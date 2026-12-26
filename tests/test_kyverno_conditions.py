@@ -664,3 +664,17 @@ def test_a_list_of_lists_is_flattened_without_a_function_only_newer_api_servers_
     word, why = kc.status(held, vap.Request(_probe(a=[{"b": [{"k": "v"}]}] * 40)))
     assert word == "fail" and "cannot tell" in why  # refused on purpose, and no maps are lost on the way
     assert says([[], []]) == "pass" and says([]) == "pass"
+
+
+def test_a_deletion_is_refused_where_a_precondition_reads_what_cannot_be_told() -> None:
+    """A run against Kyverno's webhook found it: the object that goes holds a text with a variable in it, Kyverno works
+    that out as well and has an error, and the policy written for the rule was not asked about deletions at all."""
+    asks = _one("{{ request.object.[a, b] || '1' }}", "LessThan", [])
+    rule = {"name": "r", "match": _rule(asks)["match"], "preconditions": asks,
+            "validate": {"message": "no", "pattern": {"=(b)": ["1.0"]}}}  # fmt: skip
+    assert _webhook(_policy(rule), None, _probe(b="x{{ request.object.a }}", d=2), "DELETE") == {"r": "denied"}
+    assert _webhook(_policy(rule), None, _probe(b="x", d=2), "DELETE") == {"r": "allowed"}
+    # Where nothing of the object is read nothing can be untold, and the policy is not asked about a deletion.
+    plain = {**rule, "preconditions": _one("{{ request.operation }}", "Equals", "CREATE")}
+    asked = kc.compile_policy(_policy(plain))[0].objects[0]["spec"]["matchConstraints"]["resourceRules"][0]
+    assert asked["operations"] == ["CREATE", "UPDATE"]

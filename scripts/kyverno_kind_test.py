@@ -361,7 +361,7 @@ def one_made_up(parity: Any, seed: int, t: Counter[str], listed: list[Any]) -> N
         if code and "denied the request" not in err:
             t["made-up objects the API server does not take at all"] += 1
             continue
-        refused = set(re.findall(r"^\s+(r\d+):", err, re.MULTILINE)) if code else set()
+        refused = dict(re.findall(r"^\s+(r\d+):\s*(.*)", err, re.MULTILINE)) if code else {}
         for rule, c in compiled.items():
             if not c.objects:
                 continue
@@ -371,7 +371,7 @@ def one_made_up(parity: Any, seed: int, t: Counter[str], listed: list[Any]) -> N
             t["made-up pairs Kyverno in the cluster " + ("refused" if rule in refused else "let through")] += 1
             row = [name, json.dumps(next(r for r in rules if r["name"] == rule)["validate"]["pattern"]),
                    json.dumps({k: v for k, v in o.items() if k not in {"apiVersion", "kind", "metadata"}}),
-                   "refused" if rule in refused else "let through", word, why[:160]]  # fmt: skip
+                   f"refused: {refused[rule][:99]}" if rule in refused else "let through", word, why[:160]]  # fmt: skip
             if word == "undetermined":
                 # kube-noob's own reader does not follow the value; it says so and decides nothing.
                 t["made-up pairs kube-noob's reader does not follow"] += 1
@@ -467,7 +467,7 @@ def one_made_up_conditions(parity: Any, seed: int, t: Counter[str], listed: list
             continue
         t[f"made-up requests with conditions: {operation}"] += 1
         t[f"made-up requests with conditions Kyverno refused: {operation}"] += bool(code)
-        refused = set(re.findall(r"^\s+(r\d+):", err, re.MULTILINE)) if code else set()
+        refused = dict(re.findall(r"^\s+(r\d+):\s*(.*)", err, re.MULTILINE)) if code else {}
         for rule, (c, written) in taken.items():
             if not c.objects:
                 continue
@@ -479,7 +479,7 @@ def one_made_up_conditions(parity: Any, seed: int, t: Counter[str], listed: list
             shown = {k: written[k] for k in ("preconditions", "validate") if k in written}
             about = [{k: v for k, v in (x or {}).items() if k in parity.KEYS} for x in (new, was)]
             row = [f"seed {seed}", rule, json.dumps(shown), operation, json.dumps(about),
-                   "refused" if rule in refused else "let through", word, why[:160]]  # fmt: skip
+                   f"refused: {refused[rule][:99]}" if rule in refused else "let through", word, why[:160]]  # fmt: skip
             if word == "undetermined":
                 t["made-up condition pairs kube-noob's reader does not follow"] += 1
                 listed.append(["NOT FOLLOWED", *row])
