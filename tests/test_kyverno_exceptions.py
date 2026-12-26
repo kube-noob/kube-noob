@@ -409,6 +409,30 @@ def test_an_exception_that_reads_the_images_has_them_whatever_the_rule_is_made_o
         assert any(re.search(r"\bdocker\.io\b", n) for n in c.notes)
 
 
+@pytest.mark.parametrize(
+    ("containers", "theirs"),
+    [([{"name": "c", "image": "nginx"}], "excepted"), ([{"name": "c"}], "excepted"),
+     ([{"name": "", "image": "nginx"}], "excepted"), ([{"name": "c"}, "x"], "excepted"), (None, "excepted"),
+     ([{"name": "c", "image": "nginx"}, {"a": "x"}], "error"), ([{"image": "nginx"}], "error"),
+     ([{"name": 3}], "error"), ("x", "error")],
+)  # fmt: skip
+def test_no_image_is_known_of_an_object_with_a_container_that_has_no_name(containers: Any, theirs: str) -> None:
+    """Asked of Kyverno 1.19.2: it stops at such a container, so the question about the images of *another* list of the
+    same object is an error, also under ``||``, and the exception that asks it does not apply."""
+    asks = {"all": [{"key": "{{ images.initContainers.a.tag || '' }}", "operator": "NotEquals", "value": "latest"}]}
+    o = _pod(hostPID=True, containers=containers)
+    assert _says(NO_HOST, _exception(), o) == "skip"  # as long as the exception asks nothing about images
+    said = _says(NO_HOST, _exception(conditions=asks), o)
+    assert (said == "skip") is (theirs == "excepted"), said
+    left = _left(_policy(LABEL), _exception(conditions=asks), o)
+    assert left.outcome == ("unchanged" if theirs == "excepted" else "refused"), left
+    rule = {**NO_HOST, "validate": {"message": "no", "deny": {"conditions": {"any": [
+        {"key": "{{ images.initContainers.a.tag || '' }}", "operator": "Equals", "value": "latest"}]}}}}  # fmt: skip
+    asked = vap.Request(o)
+    word = kc.status(kc.compile_policy(_policy(rule))[0], asked)[0]
+    assert (word == "pass") is (theirs == "excepted"), word
+
+
 def test_an_exception_that_reads_the_images_an_earlier_rule_wrote_leaves_the_rule_out() -> None:
     """Kyverno has the images as they were sent. Read as they are by then, the exception would be for every pod."""
     image = {"spec": {"containers": [{"(name)": "{{ element.name }}", "image": "my.reg/{{ element.image }}"}]}}

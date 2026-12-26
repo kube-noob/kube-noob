@@ -3,7 +3,7 @@ name: kyverno-native
 # Kyverno's legacy validate rules, compiled to ValidatingAdmissionPolicies (G649), and the CEL they are written in
 # (G648), held to the three things they must agree with: an API server, Kyverno's own command line, and Kyverno's
 # webhook in a cluster. Its own workflow, because each job needs something the unit tests do not have. The mutate
-# rules, compiled to MutatingAdmissionPolicies (G670), are held to the command line and to an API server. What needs no
+# rules, compiled to MutatingAdmissionPolicies (G665), are held to the command line and to an API server. What needs no
 # admission policy, the answers about what is there (G662), what a generate rule makes (G658) and the signatures of
 # images (G663), is held to the command line, and the lookups of a rule to one that asks a cluster.
 on:

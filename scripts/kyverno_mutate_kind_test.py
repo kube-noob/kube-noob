@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Hold the compiled mutate rules to a real API server: what it makes of an object, and what the files say (G670).
+"""Hold the compiled mutate rules to a real API server: what it makes of an object, and what the files say (G665).
 
 `scripts/kyverno_mutate_parity.py` holds the compiled policies, applied from files, to Kyverno. This holds the same
 compiled policies to the API server that will run them: made-up Kyverno policies are compiled to
