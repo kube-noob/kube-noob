@@ -232,6 +232,9 @@ def test_a_guard_that_refuses_everything() -> None:
     # One that looks at the object lets something in, and what that is was not found.
     looks = policy("looks", "'ticket' in object.metadata.?annotations.orValue({})")
     assert "refuses the harmless pods too" in dark(ask(make, looks))
+    # Nor where what it refuses for is nothing that somebody writes or chooses by name
+    looks = policy("looks", "!object.spec.?hostUsers.orValue(true)")
+    assert "refuses the harmless pods too" in dark(ask(make, looks))
     picks = policy("picks", "false")
     picks[0]["spec"]["matchConstraints"]["objectSelector"] = {"matchLabels": {"app": "tools"}}
     assert the(ask(make, picks))[0] == "open"
@@ -254,7 +257,20 @@ def test_connections_have_no_labels() -> None:
     no[0]["spec"]["matchConstraints"]["objectSelector"] = {"matchLabels": {"app": "app"}}
     assert the(ask(enter, no))[0] == "open"
     assert the(ask(enter, hook("theirs", "pods/exec", objectSelector={"matchLabels": {"app": "app"}})))[0] == "open"
+    absent = {"matchExpressions": [{"key": "skip", "operator": "DoesNotExist"}]}
+    assert the(ask(enter, hook("theirs", "pods/exec", objectSelector=absent)))[0] == "open"
     assert "theirs" in dark(ask(enter, hook("theirs", "pods/exec")))
+
+
+def test_namespaces_that_are_not_in_the_files_are_told_apart() -> None:
+    held = full()
+    for o in held:
+        if o["kind"].endswith("Binding"):
+            o["spec"]["matchResources"] = {"namespaceSelector": {"matchExpressions": [
+                {"key": "kubernetes.io/metadata.name", "operator": "NotIn", "values": ["kube-public"]}]}}  # fmt: skip
+    front = [o for o in web() if o["kind"] != "Namespace"]
+    r = ask(front, account("default", "apps"), account("default", "kube-public"), rights(MAKE), held)
+    assert r["verdict"] != "ok" and "kube-public" in json.dumps(r["notDetermined"] + r["findings"])
 
 
 def test_a_guard_with_a_parameter_in_each_namespace() -> None:
@@ -542,6 +558,34 @@ def test_a_role_that_somebody_may_bind_is_known_by_what_it_adds() -> None:
     other = rights(rule("get", "secrets"), who="ops", role="reader")
     assert "itself added to ClusterRoleBinding reader-all, which gives: read Secrets" in the(
         ask(web(), rights(bind[1], join), ours, other))[1]  # fmt: skip
+    # More of a right that it has in part, a guard, and a right that nobody judges
+    more = {**rights(rule("bind escalate update", "clusterroles", RBAC))[0],
+            "metadata": {"name": "manager"}}  # fmt: skip
+    assert "to manager, which gives: escalate, bind" in the(ask(web(), named("manager"), more))[1]
+    wide = {**rights(rule("create", "deployments", "apps"))[0], "metadata": {"name": "deployer"}}
+    one = rights(bind[0], rule("bind", "clusterroles", RBAC, resourceNames=["deployer"]),
+                 rule("patch", "deployments", "apps", resourceNames=["web"]))  # fmt: skip
+    r = ask(web(), one, wide)
+    assert "to deployer, which gives: create or change workloads" in ways(r)["escalate, bind or impersonate"][1]
+    off = {**rights(rule("delete", "validatingadmissionpolicybindings", ADMISSION))[0], "metadata": {"name": "off"}}
+    assert "to off, which gives: take a guard away" in the(ask(web(), named("off"), off))[1]
+    strange = {**rights(rule("*", "applications", "argoproj.io"))[0], "metadata": {"name": "apps"}}
+    assert "to apps, which gives: rights that nobody here judges" in dark(ask(web(), named("apps"), strange))
+    assert "none" in closed(ask(web(), named("apps"), strange, no))
+    # What it has in the whole cluster a role gives it once more, whatever way that is written.
+    same = {**rights(rule("get list", "pods"), rule("bind", "clusterroles", RBAC, resourceNames=["same"]))[0],
+            "metadata": {"name": "same"}}  # fmt: skip
+    assert closed(ask(web(), rights(bind[0], rule("bind get list", "clusterroles", RBAC, resourceNames=["same"])),
+                      same)) == ""  # fmt: skip
+    # What it has in one namespace it does not have in the next.
+    near = [rights(rule("create", "rolebindings", RBAC), rule("bind", "clusterroles", RBAC, resourceNames=["enter"])),
+            rights(rule("create", "pods/exec"), at="shop", role="enter"), pod("app")]  # fmt: skip
+    assert "escalate, bind or impersonate" not in ways(ask(web(), near))
+    assert "to enter in b, which gives: exec into pods" in ways(ask(web(), near, space("b")))[
+        "escalate, bind or impersonate"][1]  # fmt: skip
+    # Only the roles that it may bind count in a binding that is there.
+    few = rights(join, rule("bind", "clusterroles", RBAC, resourceNames=["weak"]))
+    assert closed(ask(web(), few, weak, other)) == ""
     # The roles of a namespace are bound there alone.
     role = {"apiVersion": f"{RBAC}/v1", "kind": "Role", "metadata": {"name": "keys", "namespace": "shop"},
             "rules": [rule("get", "secrets")]}  # fmt: skip
@@ -847,29 +891,32 @@ def test_kyverno_rules_that_are_not_compiled() -> None:
 
 
 def test_an_answer_that_is_used_again_is_the_right_one(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The guards keep their answers. Random clusters, with that and without it."""
+    """Answers are kept in four places. Random clusters, with that and without it."""
 
     class Never(dict[Any, Any]):
         def __contains__(self, key: object) -> bool:
             return False
 
-    makes = unguarded.Guards.__init__
+    makes, builds = unguarded.Guards.__init__, unguarded._World.__init__
     said = [
         "request.namespace != 'n1'", "object.metadata.namespace in ['n0', 'n2']", PRIVILEGED, PATHS,
         "namespaceObject.metadata.?labels.?team.orValue('') == 'b'", "request.userInfo.username.endsWith(':web')",
         "params.data.on == 'a'", f"request.namespace == 'n2' || {CAPABILITIES}",
         "namespaceObject.metadata.?annotations.?level.orValue('') == 'x'",
     ]  # fmt: skip
-    selectors = [None, {"matchLabels": {"kubernetes.io/metadata.name": "n1"}}, {"matchLabels": {"team": "a"}}]
+    by_name = {"key": "kubernetes.io/metadata.name", "operator": "NotIn", "values": ["n2", "kube-public"]}
+    selectors = [None, {"matchLabels": {"kubernetes.io/metadata.name": "n1"}}, {"matchLabels": {"team": "a"}},
+                 {"matchExpressions": [by_name]}]  # fmt: skip
     seen = set()
     for seed in range(24):
         dice = random.Random(seed)
         items: list[Any] = [web()]
+        there = dice.choice([1.0, 0.9, 0.3])
         for i in range(3):
             s = space(f"n{i}", **dice.choice([{}, {"enforce": "baseline"}, {"warn": "baseline"}]))
             s["metadata"]["labels"].update(dice.choice([{}, {"team": "a"}, {"team": "b"}]))
             s["metadata"]["annotations"] = dice.choice([{}, {"level": "x"}])
-            items += [s] if dice.random() < 0.9 else []
+            items += [s if dice.random() < there else account("default", f"n{i}")]
             items += [pod("app", f"n{i}")] if dice.random() < 0.5 else []
             items.append({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "p", "namespace": f"n{i}"},
                           "data": {"on": dice.choice("ab")}})  # fmt: skip
@@ -884,14 +931,21 @@ def test_an_answer_that_is_used_again_is_the_right_one(monkeypatch: pytest.Monke
             items += made
         items += [kyverno(), hook()] if dice.random() < 0.3 else []
         items.append(rights(MAKE, rule("create", "deployments", "apps"), rule("create", "pods/exec")))
+        second = json.loads(json.dumps(web()[:2]).replace('"web"', '"api"'))
+        items += [second, account("api"), rights(MAKE, rule("create", "jobs", "batch"), who="api", role="s")]
         kept = ask(items)
         with monkeypatch.context() as m:
 
             def blank(self: Any, *a: Any, **k: Any) -> None:
                 makes(self, *a, **k)
-                self.said = Never()
+                self.said, self.decided = Never(), Never()
+
+            def bare(self: Any, *a: Any, **k: Any) -> None:
+                builds(self, *a, **k)
+                self.along = Never()
 
             m.setattr(unguarded.Guards, "__init__", blank)
+            m.setattr(unguarded._World, "__init__", bare)
             assert ask(items) == kept, seed
         seen |= {s for f in kept["findings"] for w in f["ways"] for s in w.get("namespaces", {})}
     assert {"open", "only-reported"} <= seen
