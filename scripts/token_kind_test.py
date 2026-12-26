@@ -122,7 +122,7 @@ def main() -> int:
         time.sleep(3)
         r = ask(home)
         expect("nothing is found while each token is where it belongs", r["verdict"] == "ok", r)
-        r = ask(home, without="issued-credential-id")  # as if each token had been made before the log begins
+        r = ask(home, without='"subresource":"token"')  # as if each token had been made before the log begins
         said = [x["what"] for x in r["notDetermined"]]
         expect("a log that begins later", len(said) == 1 and "no token being made" in said[0] and not r["findings"], r)
         made = run(KUBECTL, "-n", "shop", "create", "token", "reader").strip()

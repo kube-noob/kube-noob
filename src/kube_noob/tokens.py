@@ -26,7 +26,7 @@ import json
 import re
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -234,12 +234,12 @@ def _sane(t: datetime | None) -> datetime | None:
 
 @dataclass
 class _Known:
-    """A Pod of the files: its addresses, since when it has them, and when it ended."""
+    """A Pod of the files: its addresses and since when it has each, since when it has the last, and when it ended."""
 
     who: str
     node: str
     uid: str
-    own: set[str]
+    own: dict[str, datetime | None]
     since: datetime | None
     ended: datetime | None
     finished: bool
@@ -261,12 +261,13 @@ def _pod(d: Obj) -> _Known:
     finished = status.get("phase") in ("Succeeded", "Failed")
     ends = [_when(x, "state", "terminated", "finishedAt") for x in boxes]
     over = [t for t in ends if t]
+    since = ready[0] if ready else max([t for t in (started, min(began, default=None)) if t], default=None)
     return _Known(
         f"{ap._ns(d)}/{ap._name(d)}",
         str(ap._get(d, "spec", "nodeName") or ""),
         str(ap._get(d, "metadata", "uid") or ""),
-        {runtime._address(x) for x in held if isinstance(x, str) and x},
-        ready[0] if ready else max([t for t in (started, min(began, default=None)) if t], default=None),
+        {runtime._address(x): since for x in held if isinstance(x, str) and x},
+        since,
         max(over) if finished and over and len(over) == len(ends) else None,
         finished,
         ap._get(d, "spec", "hostNetwork") is True,
@@ -278,7 +279,10 @@ class _Addresses:
 
     def __init__(self, docs: Sequence[Obj]) -> None:
         pods = [_pod(d) for d in docs if d.get("kind") == "Pod"]
-        self.pods = {(p.who, p.uid): p for p in pods}
+        self.pods: dict[tuple[str, str], _Known] = {}
+        for p in sorted(pods, key=lambda p: (p.since is not None, p.since or 0)):
+            was = self.pods.get((p.who, p.uid))  # in an earlier export, maybe at another address
+            self.pods[p.who, p.uid] = p if was is None else replace(p, own={**p.own, **was.own})
         self.nodes: dict[str, set[str]] = {}
         self.uids: dict[str, str] = {}
         self.since: dict[str, datetime | None] = {}
@@ -317,16 +321,31 @@ class _Addresses:
         for name in self.ranged:
             for n in ranges[name]:
                 self.ranges[n.version, n.prefixlen][int(n.network_address)] = name
+        #: The networks of 64 bits that Pods and nodes have global IPv6 addresses of
+        self.near = {n[1] >> 64 for ip in (*(ip for p in pods for ip in p.own), *self.of) if (n := _number(ip))
+                     and n[0] == 6}  # fmt: skip
         self.control_plane = {ip for name in self.masters for ip in self.nodes[name]}
 
     def pod(self, who: str, uid: str) -> _Known | None:
         """The Pod with this name and uid. Another one with the same name is not this one."""
         return self.pods.get((who, uid)) or self.pods.get((who, ""))
 
-    def holders(self, ip: str, at: _Place) -> list[tuple[str, str]]:
-        """The Pods and nodes that had the address when it was last used. One that came later only has it now."""
-        return [(kind, name) for kind, name, since, ended in self.of.get(ip, []) if at.last is None or (
-            (since is None or since <= at.last) and (ended is None or at.last <= ended + _SLACK))]  # fmt: skip
+    def holders(self, ip: str, at: _Place, me: str = "") -> list[tuple[str, str]]:
+        """The Pods and nodes that had the address when it was last used. One that came later only has it now. The
+        clocks may differ in favour of the Pod that asks, and not against it."""
+        out = []
+        for kind, name, since, ended in self.of.get(ip, []):
+            slack = _SLACK if name == me else timedelta(0)
+            if at.last is None or (
+                (since is None or since - slack <= at.last) and (ended is None or at.last <= ended + slack)
+            ):
+                out.append((kind, name))
+        return out
+
+    def inside(self, ip: str) -> bool:
+        """Whether an address can be one of the cluster or of the machines around it."""
+        n = _number(ip)
+        return n is None or _within(ip, _INSIDE) or (n[0] == 6 and n[1] >> 64 in self.near)
 
     def whose(self, ip: str, at: _Place) -> tuple[str, str]:
         """The Pod or node that had the address then, or the node whose Pods have such addresses, or two empty words."""
@@ -373,6 +392,12 @@ def _number(ip: str) -> tuple[int, int] | None:
     except ValueError:
         return None
     return at.version, int(at)
+
+
+def _network_of(ip: str) -> str:
+    """The address, or of an IPv6 address the network of 64 bits: whoever has one of it has all."""
+    n = _number(ip)
+    return f"{n[1] >> 64:x}" if n is not None and n[0] == 6 else ip
 
 
 def _within(ip: str, networks: Sequence[Any]) -> bool:
@@ -498,7 +523,7 @@ def _home(st: _Answer, h: _Holder, ip: str, at: _Place) -> str:
     if ip in (known.node(h.node, at, h.node_uid) or ()) or (_loops(ip) and h.node in known.masters):
         return "node"
     if h.at is not None and ip in h.at.own:
-        held = known.holders(ip, at)
+        held = known.holders(ip, at, h.who)
         return "" if held and ("Pod", h.who) not in held else "Pod"
     if h.at is None and known.whose(ip, at) == ("a Pod of node", h.node):
         return "range"
@@ -537,9 +562,10 @@ def _pods(st: _Answer, doubtful: set[tuple[str, str]]) -> None:
                 crowd[ip].add(f"{h.who} {h.uid}")
     ways = {ip for ip in _crowds(crowd, len(holders)) if len({h.node for h in never[ip]}) > 1}
     for ip in sorted(ways):
-        st.open(f"way={ip}", f"the tokens of {len(crowd[ip])} Pods, most of all that were used, come from "
+        by = {h.who for h in holders if ip in h.places and not near(h)}
+        st.open(f"way=pods:{ip}", f"the tokens of {len(by)} Pods, most of all that were used, come from "
                 f"{ip} ({st.named(ip, never[ip][0].places[ip]) or 'nobody in the files'}): {_WAY}",
-                [ip], (x.partition(" ")[0] for x in crowd[ip]))  # fmt: skip
+                [ip], by)  # fmt: skip
     gone: dict[tuple[str, str, str], dict[str, list[tuple[_Holder, _Place]]]] = defaultdict(lambda: defaultdict(list))
     for h in holders:
         away: dict[str, str] = {}
@@ -549,7 +575,8 @@ def _pods(st: _Answer, doubtful: set[tuple[str, str]]) -> None:
             where = homes[id(h)].get(ip, "")
             kind, name = known.whose(ip, at)
             home = known.node(h.node, at, h.node_uid)
-            here = (h.at.own if h.at is not None else set()) | (home or set())
+            here = set(h.at.own if h.at is not None else ()) | (home or set())
+            since = h.at.own.get(ip) if h.at is not None else None
             ended = h.at.ended if h.at is not None else None
             unsure = ""
             if ended is not None and at.last is not None and at.last > ended + _SLACK:
@@ -558,7 +585,7 @@ def _pods(st: _Answer, doubtful: set[tuple[str, str]]) -> None:
                 unsure = "its node passed it on, and names another address that asked"
             elif where == "range" and ranged[(_number(ip) or (0, 0))[0]] > 1:
                 unsure = "a Pod has one address, and these are several of the range of its node"
-            elif where == "Pod" and h.at and h.at.since and at.last and at.last + _SLACK < h.at.since:
+            elif where == "Pod" and since is not None and at.last is not None and at.last + _SLACK < since:
                 unsure = "the Pod got this address later than that"
             elif where:
                 continue
@@ -588,8 +615,7 @@ def _pods(st: _Answer, doubtful: set[tuple[str, str]]) -> None:
                 unsure = "no Pod of its node is ever seen at its own address, so something may stand between"
             if unsure:
                 # One that is somewhere else is said alone, or it would be lost among those of ordinary Pods.
-                inside = not _number(ip) or _within(ip, _INSIDE)
-                gone[(account, "", unsure) if inside else ("", ip, unsure)][ip].append((h, at))
+                gone[(account, "", unsure) if known.inside(ip) else ("", _network_of(ip), unsure)][ip].append((h, at))
         if away:
             where = _cut([f"{ip or 'no address'} ({whose})" for ip, whose in away.items()], 3)
             st.find(f"elsewhere={h.who}@{_digest(h.account, sorted(away))}", "used-elsewhere", "high",
@@ -599,18 +625,23 @@ def _pods(st: _Answer, doubtful: set[tuple[str, str]]) -> None:
                     f"Take it for stolen until you know better: delete Pod {h.who}, which ends the token, find out how "
                     "it got out, and look at everything that address asked for (kube-noob respond).",
                     [f"Pod {h.who}"], away)  # fmt: skip
-    for (account, only, why), at_ in sorted(gone.items()):
+    # Many of them that the same Pods were seen at are one thing.
+    alike: dict[tuple[str, tuple[str, ...], str], dict[str, list[tuple[_Holder, _Place]]]] = defaultdict(dict)
+    for (account, only, why), at_ in gone.items():
+        same = tuple(sorted({h.who for held in at_.values() for h, _ in held})) if only else ()
+        alike[account, same, why].update(at_)
+    for (account, _, why), at_ in sorted(alike.items()):
         names = sorted({h.who for held in at_.values() for h, _ in held})
         where_ = [f"{ip or 'no address'}{f' ({x})' if (x := st.named(ip, held[0][1])) else ''}"
                   for ip, held in sorted(at_.items())]  # fmt: skip
         did: Counter[str] = Counter()
-        for held in at_.values() if only else ():
+        for held in at_.values():
             for _, at in held:
                 did += at.did
-        asked = f" ({_cut(sorted((d for d in did if d), key=_weight), 5)})" if did else ""
-        st.open(f"pods={only or account}@{_digest(why, sorted(at_), names if only else [])}",
+        asked = f". Asked for: {_cut(sorted((d for d in did if d), key=_weight), 5)}"
+        st.open(f"pods={account or min(at_)}@{_digest(why, sorted(at_), names)}",
                 f"the token of {_cut(names, 3)}{f' (account {account})' if account else ''} was used from "
-                f"{_cut(where_, 20)}{asked}: {why}", at_, names)  # fmt: skip
+                f"{_cut(where_, 20)}: {why}{asked}", at_, names)  # fmt: skip
 
 
 def _nodes(st: _Answer) -> set[tuple[str, str]]:
@@ -632,9 +663,20 @@ def _nodes(st: _Answer) -> set[tuple[str, str]]:
             if known.node(node, at) and known.whose(ip, at)[0] != "Pod" and instead(node, at):
                 crowd[ip].add(node)
     ways = _crowds(crowd, len(homes))
-    for ip in sorted(ways):
-        st.open(f"way={ip}", f"the credentials of {len(crowd[ip])} nodes, most of all that were seen, come from {ip}, "
-                f"where none of them was seen at its own address at that time: {_WAY}", [ip], crowd[ip])  # fmt: skip
+    # An address that a control-plane node shares with others moves between them, and takes the kubelets along.
+    seen: dict[str, set[str]] = defaultdict(set)
+    for node, places in st.trail.kubelets.items():
+        for ip in places if known.nodes.get(node) else ():
+            seen[ip].add(node)
+    moves = {ip for ip, nodes in seen.items() if ip in known.control_plane and len(nodes) > 1}
+    for ip in moves:
+        crowd[ip] = {n for n in seen[ip] if ip not in known.nodes[n]}
+    for ip in sorted(ways | moves):
+        why = "an address of the control plane" if ip in moves else (
+            "most of all that were seen, where none of them was seen at its own address at that time")  # fmt: skip
+        st.open(f"way=nodes:{ip}", f"the credentials of {len(crowd[ip])} nodes were used from {ip}, {why}: {_WAY}",
+                [ip], crowd[ip])  # fmt: skip
+    ways |= moves
     for node, places in sorted(st.trail.kubelets.items()):
         begins = min((at.first for at in homes[node] if at.first), default=None)
         away: dict[str, str] = {}
@@ -723,7 +765,7 @@ def _makers(st: _Answer, good_for: Any) -> None:
             key_ = f"{a}@{who}@{_digest(bound, sources, sorted(places))}"
             if makes:
                 holds = f"for Pod {account[0]}/{bound}, which its kubelet does" if bound else (
-                    "that no Pod holds" if uses else "and what for is not known")  # fmt: skip
+                    "that no Pod holds" if uses else "that no request in the log shows")  # fmt: skip
                 st.find(f"made={key_}", "made-by-hand",
                         severity if severity == "high" else "medium" if severity else "low",
                         f"{who} made {len(numbers)} token(s) of {a} {holds}", told,

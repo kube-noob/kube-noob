@@ -2257,6 +2257,8 @@ HIGH the token of Pod shop/web was used from 203.0.113.9 (nobody in the files)
   somebody else: accept it once you know it.
 - A Pod that is gone left no address in the export, so what its token did is not determined, except where the nodes'
   `podCIDRs` say it. Export soon after the log ends.
+- Several exports can be given with more `-f`, so a Pod that is gone from the last one is still known by an earlier one.
+- It was held to real clusters of kind (Kubernetes 1.33 and 1.37). OpenShift and the managed clusters were not tried.
 - Give the logs of the kube-apiserver. Behind it, OpenShift's own API server writes the kube-apiserver's address for
   everybody.
 - It needs the nodes and Pods of the export, and an audit policy that keeps the user's extra fields, which `Metadata` does.
