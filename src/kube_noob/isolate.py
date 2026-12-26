@@ -673,7 +673,8 @@ def _by_name(world: _World, left: running._Report) -> None:
                         if other.on_host and None in ports:  # the port alone names it, so it takes one
                             spelled = re.compile(rf"{re.escape(name)}[\w.-]*:(\d{{1,5}})(?!\d)")
                             numbers = {int(m) for _, v in found for m in spelled.findall(v)}
-                            some = [*_ports(world, *at, w)[0], *(("TCP", n) for n in sorted(numbers) if 0 < n < 65536)]
+                            spelt = [*_ports(world, *at, w)[0], *(("TCP", n) for n in sorted(numbers) if 0 < n < 65536)]
+                            some = list(dict.fromkeys(spelt))
                         if not some:
                             me.sides[way].why.append(f"{caller.ref} names Service {ns}/{name} in {where} and no port, "
                                                      f"and {other.ref} is on the host's network")  # fmt: skip
