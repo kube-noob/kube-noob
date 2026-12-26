@@ -4036,6 +4036,69 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         metavar="ID",
         help="one you looked into, exactly as the report prints it: shown and not counted; repeat",
     )
+    pdd = psub.add_parser(
+        "default-deny",
+        help="Switch on default-deny NetworkPolicies one namespace after the other, and cut nothing that is needed",
+        description="Reads what is there and what Hubble saw, and writes one file for each namespace: a policy for "
+        "each workload that keeps what it needs, and the default-deny. Kept is each connection that was seen, and what "
+        "a manifest declares, seen or not: the ports of LoadBalancer and NodePort Services, of Ingresses and routes, "
+        "of webhooks and aggregated APIs, and the Services that another workload's configuration names. A "
+        "workload whose traffic was not watched for the whole window is left open by name, so the namespace "
+        "can be closed around it. The files are read back and asked about every connection that was seen before they "
+        "are written. Nothing is applied. Exit codes: 0 every step closes everything, or nothing is left to do, 5 "
+        "something is left open or not known, 2 a usage error, 4 refused. Example: kubectl get nodes,namespaces,pods,"
+        "deployments,statefulsets,daemonsets,replicasets,jobs,cronjobs,services,endpointslices,networkpolicies,"
+        "ingresses,validatingwebhookconfigurations,mutatingwebhookconfigurations,apiservices,customresourcedefinitions "
+        "-A -o yaml > export.yaml && kube-noob policy default-deny -f export.yaml --complete --flows flows.json "
+        "--flows-unfiltered --window-start 2026-12-01T00:00:00Z --window-end 2026-12-08T00:00:00Z -o steps/. Add the "
+        "routes of your cluster (routes.route.openshift.io, httproutes.gateway.networking.k8s.io) and its own "
+        "workloads (deploymentconfigs, rollouts)",
+    )
+    pdd.add_argument("-f", "--file", action="append", required=True, help="the export: YAML, a directory or -")
+    pdd.add_argument(
+        "--flows",
+        action="append",
+        required=True,
+        metavar="FILE",
+        help="the output of `hubble observe -o json` for the window, from every node; repeat for several",
+    )
+    pdd.add_argument(
+        "--flows-unfiltered",
+        action="store_true",
+        help="you made --flows without a filter of hubble observe. No file shows that, so without it everything is "
+        "left open",
+    )
+    pdd.add_argument(
+        "--window-start", required=True, metavar="TIME", help="when the watching began (2026-12-01T00:00:00Z)"
+    )
+    pdd.add_argument("--window-end", required=True, metavar="TIME", help="when it ended")
+    pdd.add_argument(
+        "-n",
+        "--namespace",
+        dest="only_namespaces",
+        action="append",
+        default=[],
+        help="only this namespace; repeat for several. Default: every one but those of the cluster itself",
+    )
+    pdd.add_argument(
+        "--egress", action="store_true", help="close what goes out as well; first see the incoming side work"
+    )
+    pdd.add_argument(
+        "--complete",
+        action="store_true",
+        help="the files hold every object of the kinds in the example, so a kind that is not in them does not exist",
+    )
+    pdd.add_argument(
+        "--cni", default=None, help="the network plugin as NAME or NAME:VERSION, where admin policies exist"
+    )
+    pdd.add_argument("-o", "--output-dir", default=None, help="write the files here: a directory that is new or empty")
+    pdd.add_argument(
+        "--accept",
+        action="append",
+        default=[],
+        metavar="ID",
+        help="one you looked into, exactly as the report prints it: shown and not counted; repeat",
+    )
     pma = psub.add_parser(
         "materialize",
         help="Kyverno's generate rules as files for Git, and a check for what is missing or has drifted",
@@ -7138,6 +7201,8 @@ def _policy(a: argparse.Namespace, s: Settings, kit: Any, fmt: str) -> int:
         return _policy_scan(a, s, fmt)
     if a.policy_cmd == "ready":
         return _policy_ready(a, fmt)
+    if a.policy_cmd == "default-deny":
+        return _policy_default_deny(a, fmt)
     if a.policy_cmd == "materialize":
         return _policy_materialize(a, s, fmt)
     if a.policy_cmd == "cleanup":
@@ -7951,6 +8016,49 @@ def _policy_ready(a: argparse.Namespace, fmt: str) -> int:
         report = policy_ready.report(read, seen, a.days, a.every_api_server, a.complete, a.accept)
     _tprint(policy_ready.text(report)) if a.format == "text" else _emit(report, fmt)
     return policy_ready.exit_code(report)
+
+
+def _policy_default_deny(a: argparse.Namespace, fmt: str) -> int:
+    """`kube-noob policy default-deny` (G674)."""
+    from kube_noob import isolate
+    from kube_noob.attack_paths import refuse_if_no_objects
+    from kube_noob.containment import observed
+    from kube_noob.yamlio import load_documents
+
+    _check_cni(a.cni)
+    target = Path(a.output_dir) if a.output_dir else None
+    if target is not None and target.exists() and (not target.is_dir() or any(target.iterdir())):
+        raise ConfigError(
+            f"-o {target} is there and not empty: give a new directory, so that no old step is among them"
+        )
+    for f in a.flows:
+        if not Path(f).is_file():
+            raise ConfigError(f"--flows names one file of flow records: {f}")
+    with _whole_cluster("policy default-deny"):
+        read = [(name, load_documents(text)) for name, text in _yaml_files(a.file)]
+        refuse_if_no_objects([d for _, docs in read for d in docs])
+        logs = []
+        for f in a.flows:
+            with Path(f).open("rb") as handle:
+                logs.append(observed.read(f, handle))
+        report, files = isolate.report(
+            read,
+            logs,
+            (a.window_start, a.window_end),
+            a.flows_unfiltered,
+            a.egress,
+            a.only_namespaces,
+            a.cni,
+            a.complete,
+            a.accept,
+        )
+    if target is not None and files:
+        (target / "undo").mkdir(parents=True, exist_ok=True)
+        for name, body in files.items():
+            (target / name).write_text(body, encoding="utf-8")
+    where = str(target) if target is not None and files else ""
+    _tprint(isolate.text(report, where)) if a.format == "text" else _emit({**report, "written": where or None}, fmt)
+    return isolate.exit_code(report)
 
 
 def _kyverno_inputs(a: argparse.Namespace, s: Settings) -> tuple[list[Any], Any, tuple[str, ...], str]:

@@ -87,6 +87,7 @@ need() { command -v "$1" >/dev/null 2>&1 || { notrun+=("$2 -- $1 is not installe
 "$py" scripts/permissions_doc.py --check
 "$py" scripts/kyverno_doc.py --check
 "$py" scripts/accuracy_doc.py --check
+"$py" scripts/readme_recording.py --check
 "$py" scripts/build_skill.py --check
 "$py" scripts/safety_contract.py --check
 "$py" scripts/compliance_doc.py --check

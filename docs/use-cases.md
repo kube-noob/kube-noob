@@ -3320,6 +3320,44 @@ kube-noob policy generate --mode enforce --spare-existing -o enforce.yaml
 - What makes objects with an account of its own is judged like any user: an Argo Rollout with a new ReplicaSet, and the
   hook Pods of an OpenShift DeploymentConfig.
 
+**How do we get to default-deny without an outage?** `policy default-deny` reads an export of the cluster and what Hubble
+saw, and writes one file for each namespace, the one that fewest others ask first:
+
+```bash
+kubectl get nodes,namespaces,pods,deployments,statefulsets,daemonsets,replicasets,jobs,cronjobs,services,endpointslices,networkpolicies,ingresses,validatingwebhookconfigurations,mutatingwebhookconfigurations,apiservices,customresourcedefinitions \
+  -A -o yaml > export.yaml
+kube-noob policy default-deny -f export.yaml --complete --flows flows.json --flows-unfiltered \
+  --window-start 2026-12-01T00:00:00Z --window-end 2026-12-08T00:00:00Z -o steps/
+```
+
+```text
+step 1: web (2 closed, 0 left open)
+  kept because it is declared, whether it was seen or not: Deployment/web/front: TCP 8080 for everybody: NodePort Service front
+  apply: kubectl apply -f steps/01-web.yaml
+  watch: hubble observe --namespace web --verdict DROPPED --follow
+  undo:  kubectl delete --ignore-not-found -f steps/undo/01-web.yaml
+step 2: shop (3 closed, 1 left open)
+  left open: ingress of CronJob/shop/yearly: no Pod of it ran in the window
+```
+
+- Kept is every connection that was seen, and what a manifest declares, seen or not: the ports behind a LoadBalancer or
+  NodePort Service, an Ingress, a Route or a Gateway route, an admission or conversion webhook and an aggregated API, and
+  a Service that another workload names in a variable or an argument. A declaration that leads nowhere in the files is
+  said. Export the routes of your cluster too (`routes.route.openshift.io`, `httproutes.gateway.networking.k8s.io`).
+- A workload that was not watched for the whole window is left open, by name and with the reason (exit 5). The rest of its
+  namespace is closed around it. A namespace waits where a policy could open or cut something: labels that select
+  another workload's Pods, or a policy of today that holds only some of the Pods. `--accept` takes a line you looked into.
+- Apply the file as it is: each policy comes before those that also select its Pods. The undo has a file of its own,
+  because in the order of the first one it would cut before it opens.
+- Run it again whenever you like, for `--egress` or with the flows of another month. It keeps every rule of the earlier
+  run, and each one that you wrote into its policies by hand; delete a policy first to have it made from nothing. What a
+  policy dropped since then is asked about, and the undo of the later run puts the earlier policies back.
+- It closes what comes in. `--egress` closes what goes out as well; do that when the first side has held for a while.
+- `--flows` is `hubble observe -o json` from every node, made without a filter, with a record before and after the window
+  and none of its nodes silent for more than ten minutes. A window should hold what your cluster does in a week, and a
+  month end if it has one.
+- Nothing is applied. A direction that a policy already holds stays as it is, and `posture netpol` tightens those.
+
 **Which policies may refuse now?** Under `Audit` the API server writes each request a policy would refuse into its audit
 log. `policy ready` reads that, and asks about what is there as well, because a workload that nobody touched for a week
 leaves no line and stops all the same:

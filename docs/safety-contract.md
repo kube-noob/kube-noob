@@ -399,6 +399,7 @@ Where it is applied (found in the code):
 - `kube_noob/hook_proof.py` `_read` calls `sanitize.loads_bounded`
 - `kube_noob/insight.py` `_json` calls `sanitize.json_nesting_ok`
 - `kube_noob/insight.py` `insight` calls `sanitize.replace_surrogates`
+- `kube_noob/isolate.py` `_file` calls `sanitize.safe_load_all_bounded`
 - `kube_noob/knowledge_status.py` `_corpus_as_of` calls `sanitize.loads_bounded`
 - `kube_noob/known_issues.py` `_read_parts` calls `sanitize.loads_bounded`
 - `kube_noob/kyverno_conditions.py` `_as_json` calls `sanitize.loads_bounded`

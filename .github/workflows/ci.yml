@@ -230,6 +230,8 @@ jobs:
         run: python scripts/kyverno_doc.py --check
       - name: The accuracy page says what the record of real clusters holds (G614)
         run: python scripts/accuracy_doc.py --check
+      - name: The recording in the README says what the commands print
+        run: python scripts/readme_recording.py --check
       - name: Safety contract matches the code and its invariants hold
         run: python scripts/safety_contract.py --check
       - name: Agent Skill is valid and its tool reference matches the code
