@@ -2282,14 +2282,16 @@ TAKEN BACK `verify` allowed a command that prints the values of Secrets
   An agent could read them, and what it read is in its transcript. Change what was in them if the transcript goes anywhere.
 ```
 
-- Each answer has a case, and which versions give it is measured: CI installs every release from PyPI and asks it.
-- It reads the version and the command from a receipt, a gate report, SARIF or OSCAL. A plain audit report does not say which
-  version made it, so give `--version`.
+- Each answer has a case, and which versions give it is measured: CI installs every release from PyPI and asks it. The tests
+  hold the version that the list comes with to the right answer in every case.
+- It reads the version, and the command where it is said, from a receipt, a gate or containment report, SARIF, OSCAL and a
+  policy that `posture netpol` wrote. `audit --format json` does not say which version made it, so give `--version` as well.
+  A report that says nothing is named and is no pass, whatever the others say.
 - A version answers such a case wrongly. Whether your files had one is not known, so ask again with a version that is right.
 - Only a newer list can name a mistake that was found later. It is one file, `src/kube_noob/data/withdrawn.yaml` in the
   repository, and `--list FILE` reads it without a new version.
-- It exits 1 when an answer of that version is taken back, 5 when the list does not know the version, and 0 when nothing is
-  known. A mistake that nobody has found is not on it.
+- It exits 1 when an answer of that version is taken back, 5 when the list does not know the version or the command, and 0
+  when nothing is known. A mistake that nobody has found is not on it.
 
 ### Would my detection rules fire on a real attack?
 

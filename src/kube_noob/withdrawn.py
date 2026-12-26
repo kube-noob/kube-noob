@@ -6,7 +6,7 @@ measured and not remembered: ``scripts/withdrawn_versions.py`` installs every re
 mistake that no release ever made is not on the list, and one that is can be seen by anybody.
 
 A report says which version made it. Given one, this names the answers of that version that are taken back, and what to
-look at again. A version that the list does not know is not one without mistakes.
+look at again. A version, a command or a report that the list does not know is not one without mistakes.
 """
 
 from __future__ import annotations
@@ -17,13 +17,15 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from kube_noob import sanitize
+from kube_noob import __version__, sanitize
 from kube_noob.errors import ConfigError
 from kube_noob.yamlio import load_documents
 
 Obj = dict[str, Any]
 _VERSION = re.compile(r"\d{1,4}\.\d{1,4}\.\d{1,4}")
 _ENTRY = {"id": str, "title": str, "look": str, "fixed": str, "runs": list, "wrongIn": dict}
+_GROUPS = {"posture", "policy", "vuln", "build", "code", "hook"}
+_BY = re.compile(r"kube-noob (\S+) (posture [a-z-]+)")
 WHERE = "https://github.com/kube-noob/kube-noob/blob/main/src/kube_noob/data/withdrawn.yaml"
 
 
@@ -37,53 +39,65 @@ class Kept:
 
     releases: list[str]
     entries: list[Obj]
+    #: The version that the list came with. The tests hold it to a right answer in every case, and no release can be
+    #: asked before it is one.
+    here: str = ""
+
+    def knows(self, version: str) -> bool:
+        return version in self.releases or version == self.here
+
+    @property
+    def commands(self) -> list[str]:
+        return sorted({c for e in self.entries for c in e["wrongIn"]})
 
 
-def load(text: str = "") -> Kept:
+def load(text: str | None = None) -> Kept:
     """The list that comes with kube-noob, or the text of a newer one."""
-    text = text or (Path(__file__).parent / "data" / "withdrawn.yaml").read_text(encoding="utf-8")
+    here = __version__ if text is None else ""
+    if text is None:
+        text = (Path(__file__).parent / "data" / "withdrawn.yaml").read_text(encoding="utf-8")
     held = [d.data for d in load_documents(text)]
     top = held[0] if len(held) == 1 and isinstance(held[0], dict) else {}
     releases, entries = top.get("releases"), top.get("entries")
-    if not isinstance(releases, list) or not releases or not isinstance(entries, list):
+    if not isinstance(releases, list) or not releases or not isinstance(entries, list) or not entries:
         raise ConfigError("no list of answers that are taken back: it has `releases` and `entries`")
     if bad := [r for r in releases if not isinstance(r, str) or not _VERSION.fullmatch(r)]:
         raise ConfigError(f"{str(bad[0])[:40]!r} in `releases` is no version")
+    ids: set[str] = set()
     for n, e in enumerate(entries):
-        if not isinstance(e, dict) or any(not isinstance(e.get(k), t) for k, t in _ENTRY.items()):
+        if not isinstance(e, dict) or any(not isinstance(e.get(k), t) or not e[k] for k, t in _ENTRY.items()):
             raise ConfigError(f"entry {n + 1} of the list does not have {', '.join(_ENTRY)}, each as it should be")
-        for versions in e["wrongIn"].values():
-            if not isinstance(versions, list) or not versions or not set(map(str, versions)) <= set(releases):
-                raise ConfigError(f"entry {n + 1} of the list names a version that is not in `releases`")
-    return Kept(sorted(releases, key=order), entries)
+        if e["id"] in ids:
+            raise ConfigError(f"the list has {e['id']} twice")
+        ids.add(e["id"])
+        for command, versions in e["wrongIn"].items():
+            if not isinstance(command, str) or not isinstance(versions, list) or not versions or not all(
+                    isinstance(v, str) and v in releases for v in versions):  # fmt: skip
+                raise ConfigError(f"entry {n + 1} of the list names a command or a version that it does not have")
+    return Kept(sorted(set(releases), key=order), entries, here)
 
 
 def command_of(run: Sequence[str]) -> str:
     """What a run is called: the command, and the one below it where there is one."""
-    return " ".join(run[: 2 if len(run) > 1 and run[0] in {"posture", "policy", "vuln", "build"} else 1])
+    return " ".join(run[: 2 if len(run) > 1 and run[0] in _GROUPS else 1])
 
 
 def spans(versions: Iterable[str], releases: Sequence[str]) -> str:
     """`0.10.0 to 0.16.0`: neighbours among the releases as one."""
-    out: list[list[str]] = []
+    wanted = set(versions)
+    out: list[list[str]] = [[]]
     for r in releases:
-        if r not in versions:
-            out.append([])
-        elif out and out[-1]:
+        if r in wanted:
             out[-1].append(r)
-        else:
-            out.append([r])
+        elif out[-1]:
+            out.append([])
     return ", ".join(x[0] if len(x) == 1 else f"{x[0]} to {x[-1]}" for x in out if x)
 
 
-def _wrong_in(e: Obj) -> set[str]:
-    return {str(v) for versions in e["wrongIn"].values() for v in versions}
-
-
-def right_from(e: Obj, releases: Sequence[str]) -> str:
+def right_from(e: Obj, kept: Kept) -> str:
     """The first release after the last wrong one, or nothing where there is none yet."""
-    last = max(order(v) for v in _wrong_in(e))
-    return next((r for r in releases if order(r) > last), "")
+    last = max(order(v) for versions in e["wrongIn"].values() for v in versions)
+    return next((r for r in [*kept.releases, *([kept.here] if kept.here else [])] if order(r) > last), "")
 
 
 # ------------------------------------------------------------------------------------------------- whose answer
@@ -91,74 +105,110 @@ def right_from(e: Obj, releases: Sequence[str]) -> str:
 
 @dataclass(frozen=True)
 class Made:
-    """Where an answer is from: a version, and the command, if the report says it."""
+    """Where an answer is from: a version, and the commands that it may be from, or none where it does not say."""
 
     what: str
     version: str
-    command: str = ""
+    commands: tuple[str, ...] = ()
 
 
 def made_by(name: str, doc: Any) -> list[Made]:
-    """What a saved report says of who made it: a receipt, a gate report, SARIF, OSCAL and whatever else names the tool
-    and its version beside each other."""
-    out: dict[Made, None] = {}
+    """Who made a saved report. Only what kube-noob writes is read as a report of it, each kind by its own marks: a
+    chart or another scanner's report may name kube-noob and a version as well."""
+    if not isinstance(doc, dict):
+        return []
+    tool, schema = _map(doc.get("tool")), str(doc.get("schema") or "")
+    ours = str(tool.get("name")) == "kube-noob" and "version" in tool
+    if schema.startswith("kube-noob.receipt/"):
+        payload = _map(doc.get("payload"))
+        tool = _map(payload.get("tool"))
+        said = payload.get("command")
+        return [Made(name, str(tool.get("version")), (said,) if isinstance(said, str) else ())] if tool else []
+    if ours and schema.startswith("kube-noob/containment "):
+        return [Made(name, str(tool["version"]), ("posture contain",))]
+    if ours and {"failOn", "passed"} <= set(doc):
+        return [Made(name, str(tool["version"]), ("gate",))]
+    if isinstance(doc.get("runs"), list):
+        return [m for r in doc["runs"] for m in _sarif(name, _map(r))]
+    if results := _map(doc.get("assessment-results")):
+        about = _map(results.get("metadata"))
+        title = str(about.get("title") or "")
+        commands = ("posture contain",) if title.startswith("kube-noob posture contain") else ("audit", "gate")
+        return [Made(name, str(about.get("version")), commands)] if title.startswith("kube-noob ") else []
+    objects = doc["items"] if isinstance(doc.get("items"), list) else [doc]
+    notes = [_map(_map(_map(o).get("metadata")).get("annotations")) for o in objects]
+    found = [_BY.fullmatch(str(n.get("kube-noob.io/generated-by") or "")) for n in notes]
+    return list(dict.fromkeys(Made(name, m[1], (m[2],)) for m in found if m))
 
-    def walk(node: Any, command: str, depth: int) -> None:
-        if depth > 40:
-            return
-        if isinstance(node, list):
-            for x in node[:2000]:
-                walk(x, command, depth + 1)
-        elif isinstance(node, dict):
-            said = node.get("command")
-            command = said if isinstance(said, str) and "tool" in node else command
-            if "failOn" in node and "passed" in node and "tool" in node:
-                command = "gate"
-            version = str(node.get("version") or node.get("semanticVersion") or "")
-            if str(node.get("name") or "").lower() == "kube-noob" and _VERSION.fullmatch(version):
-                out.setdefault(Made(name, version, command))
-            for x in node.values():
-                walk(x, command, depth + 1)
 
-    walk(doc, "", 0)
-    return list(out)
+def _map(v: Any) -> Obj:
+    return v if isinstance(v, dict) else {}
+
+
+def _sarif(name: str, run: Obj) -> Iterator[Made]:
+    driver = _map(_map(run.get("tool")).get("driver"))
+    if str(driver.get("name")) != "kube-noob":
+        return
+    calls = run.get("invocations")
+    schemas = (
+        [str(_map(_map(c).get("properties")).get("schema") or "") for c in calls] if isinstance(calls, list) else []
+    )
+    commands: tuple[str, ...] = ("audit", "gate")
+    if any(s.startswith("kube-noob/containment ") for s in schemas):
+        commands = ("posture contain",)
+    elif any(s.startswith("kube-noob/observed-policy ") for s in schemas):
+        commands = ("posture netpol",)
+    yield Made(name, str(driver.get("version")), commands)
+
+
+def from_files(files: Iterable[tuple[str, str]]) -> Iterator[tuple[str, list[Made], bool]]:
+    """Each file with what it says of who made it, and whether a part of it does not say it."""
+    for name, held in files:
+        docs = [sanitize.loads_bounded(held)] if held.lstrip()[:1] in ("{", "[") else [
+            d.data for d in load_documents(held)]  # fmt: skip
+        each = [made_by(name, d) for d in docs if d is not None]
+        yield name, list(dict.fromkeys(m for x in each for m in x)), not each or not all(each)
 
 
 def _asked(e: Obj, m: Made) -> list[str]:
     """The commands of an entry that answer wrongly in that version, of those that the report may be from."""
-    return [c for c, versions in e["wrongIn"].items()
-            if m.version in map(str, versions) and (not m.command or c == m.command or c.startswith(f"{m.command} "))
-            ]  # fmt: skip
+    return [c for c, versions in e["wrongIn"].items() if m.version in versions and (not m.commands or c in m.commands)]
 
 
-def report(kept: Kept, asked: Sequence[Made], unread: Sequence[str] = (), accepted: Iterable[str] = ()) -> Obj:
+def report(kept: Kept, asked: Sequence[Made], unread: Sequence[str] = (), accepted: Iterable[str] = (),
+           only: str = "") -> Obj:  # fmt: skip
     """What is taken back of the answers that are asked about, or the whole list where none is."""
     from kube_noob.detections import _answer
 
     findings: list[Obj] = []
     opened: list[Obj] = [{"what": f"{x} does not say which version of kube-noob made it: give it with --version"}
                          for x in unread]  # fmt: skip
+    known = set(kept.commands)
     for m in asked:
-        if m.version not in kept.releases:
-            newer = order(m.version) > order(kept.releases[-1])
+        if not kept.knows(m.version):
+            newer = bool(_VERSION.fullmatch(m.version)) and order(m.version) > order(kept.releases[-1])
             more = f": take a newer one, {WHERE}" if newer else ""
-            opened.append({"what": f"{m.what}: this list does not know {m.version}. It was made with the releases up "
-                           f"to {kept.releases[-1]}{more}"})  # fmt: skip
+            opened.append({"what": f"{m.what}: this list does not know {m.version[:40]}. It was made with the releases "
+                           f"up to {kept.releases[-1]}{more}"})  # fmt: skip
+        if m.commands and not known & set(m.commands):
+            opened.append(
+                {"what": f"{m.what}: the list has nothing about {' or '.join(m.commands)[:80]}, right or wrong"}
+            )
     for e in kept.entries:
         hits = {m: c for m in asked if (c := _asked(e, m))}
         if hits:
-            to = right_from(e, kept.releases)
             findings.append({
                 "id": e["id"], "severity": "high", "title": e["title"],
                 "objects": list(dict.fromkeys(m.what for m in hits)),
                 "commands": sorted({x for c in hits.values() for x in c}),
-                "look": e["look"], "rightFrom": to or None, "fixed": e["fixed"],
+                "look": e["look"], "rightFrom": right_from(e, kept) or None, "fixed": e["fixed"],
                 "acceptAs": e["id"]})  # fmt: skip
     answers = [{"id": e["id"], "title": e["title"], "look": e["look"], "fixed": e["fixed"],
-                "wrongIn": {c: [str(v) for v in versions] for c, versions in e["wrongIn"].items()},
-                "rightFrom": right_from(e, kept.releases) or None} for e in kept.entries]  # fmt: skip
+                "wrongIn": {c: v for c, v in e["wrongIn"].items() if not only or c == only},
+                "rightFrom": right_from(e, kept) or None}
+               for e in kept.entries if not only or only in e["wrongIn"]]  # fmt: skip
     return _answer(findings, opened, accepted, {
-        "releases": kept.releases, "asked": [{"what": m.what, "version": m.version, "command": m.command or None}
+        "releases": kept.releases, "asked": [{"what": m.what, "version": m.version, "commands": list(m.commands)}
                                              for m in asked],
         **({} if asked or unread else {"answers": answers}), "limits": _LIMITS})  # fmt: skip
 
@@ -178,6 +228,13 @@ def _right(a: Obj) -> str:
     return f"  right from: {a['rightFrom'] or 'the next release'} ({a['fixed']})"
 
 
+def _made(x: Obj) -> str:
+    said = " or ".join(x["commands"])
+    if x["what"] == x["version"]:
+        return f"  {x['version']}" + (f", {said}" if said else "")
+    return f"  {x['what']}: made by {x['version']}, {said or 'and it does not say with which command'}"
+
+
 def text(r: Obj) -> str:
     import shlex
 
@@ -185,28 +242,19 @@ def text(r: Obj) -> str:
     if "answers" in r:
         lines = [f"{len(r['answers'])} answers of kube-noob are taken back, tried on {len(releases)} releases, "
                  f"{releases[0]} to {releases[-1]}:"]  # fmt: skip
-        for a in sorted(r["answers"], key=lambda a: max(map(order, _wrong_in(a))), reverse=True):
+        latest = {a["id"]: max(order(v) for vs in a["wrongIn"].values() for v in vs) for a in r["answers"]}
+        for a in sorted(r["answers"], key=lambda a: latest[a["id"]], reverse=True):
             lines += [a["title"], *(f"  {c}: {spans(v, releases)}" for c, v in a["wrongIn"].items()), _right(a),
                       f"  {a['look']}"]  # fmt: skip
         lines.append("Whether a report of yours is among them: kube-noob withdrawn REPORT, or --version 0.14.0")
         return "\n".join(lines)
-    lines = [f"kube-noob withdrawn: {r['verdict']}"]
-    lines += [f"  {x['what']}" + (f": made by {x['version']}" + (f", {x['command']}" if x["command"] else "")
-                                  if x["what"] != x["version"] else "") for x in r["asked"]]  # fmt: skip
+    lines = [f"kube-noob withdrawn: {r['verdict']}", *map(_made, r["asked"])]
     for f in r["findings"]:
-        lines.append(f"{'accepted' if f['accepted'] else 'TAKEN BACK'} {f['title']}")
-        lines += [f"  by: {', '.join(f['commands'])}", _right(f), f"  {f['look']}"]
+        lines += [f"{'accepted' if f['accepted'] else 'TAKEN BACK'} {f['title']}",
+                  f"  by: {', '.join(f['commands'])}", _right(f), f"  {f['look']}"]  # fmt: skip
         if not f["accepted"]:
             lines.append(f"  looked at? --accept {shlex.quote(f['acceptAs'])}")
     lines += [f"not determined: {x['what']}" for x in r["notDetermined"]]
     if r["verdict"] == "ok" and not r["findings"]:
         lines.append("nothing that is known of")
     return "\n".join([*lines, "what this does not say:", *(f"  {x}" for x in r["limits"])])
-
-
-def from_files(files: Iterable[tuple[str, str]]) -> Iterator[tuple[str, list[Made]]]:
-    """Each file with what it says of who made it. A report is JSON or YAML."""
-    for name, held in files:
-        docs = [sanitize.loads_bounded(held)] if held.lstrip()[:1] in ("{", "[") else [
-            d.data for d in load_documents(held)]  # fmt: skip
-        yield name, [m for d in docs for m in made_by(name, d)]

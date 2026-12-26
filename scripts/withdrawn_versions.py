@@ -4,7 +4,8 @@
     python scripts/withdrawn_versions.py --write    # and write it there
 
 A case is wrong in a release when a run of it ends with 0 and, where the entry has `says`, prints that. The code at hand
-is asked as well, and has to be right in all of them.
+is asked as well, and has to give the right answer, and not only another one: a crash is none. After a release the list
+does not have it, and this says so until somebody writes it.
 """
 
 from __future__ import annotations
@@ -52,21 +53,34 @@ def install(version: str, at: Path) -> list[str]:
     return [str(program)]
 
 
-def wrong(entry: Obj, run: list[str], program: list[str]) -> bool:
+def answer(entry: Obj, run: list[str], program: list[str]) -> str:
+    """`wrong`, `right`, or `other`: an old release may not have the command at all."""
     with tempfile.TemporaryDirectory() as tmp:
         home, work = Path(tmp) / "home", Path(tmp) / "work"
         home.mkdir()
         work.mkdir()
-        for name, text in (entry.get("files") or {}).items():
-            (work / name).parent.mkdir(parents=True, exist_ok=True)
-            (work / name).write_text(text, encoding="utf-8")
-        for name, target in (entry.get("links") or {}).items():
-            (work / name).symlink_to(target)
+        lay_out(entry, work)
         env = {"HOME": str(home), "PATH": "/usr/bin:/bin", "PYTHONPATH": str(ROOT / "src") if program[1:] else ""}
-        p = subprocess.run(
-            [*program, *run], cwd=work, env=env, capture_output=True, text=True, timeout=180, check=False
-        )
-    return p.returncode == 0 and (not entry.get("says") or bool(re.search(entry["says"], p.stdout)))
+        given = str(entry.get("stdin") or "")
+        p = subprocess.run([*program, *run], cwd=work, env=env, input=given, capture_output=True, text=True,
+                           timeout=180, check=False)  # fmt: skip
+    return judged(entry, p.returncode, p.stdout)
+
+
+def lay_out(entry: Obj, work: Path) -> None:
+    for name, text in (entry.get("files") or {}).items():
+        (work / name).parent.mkdir(parents=True, exist_ok=True)
+        (work / name).write_text(text, encoding="utf-8")
+    for name, target in (entry.get("links") or {}).items():
+        (work / name).symlink_to(target)
+
+
+def judged(entry: Obj, code: int, out: str) -> str:
+    if "says" in entry:
+        if code == 0 and re.search(entry["says"], out):
+            return "wrong"
+        return "right" if code == 0 and re.search(entry["now"], out) else "other"
+    return "wrong" if code == 0 else "right" if code in entry.get("right", (1, 5)) else "other"
 
 
 def measured(entries: list[Obj], versions: list[str], at: Path) -> list[dict[str, list[str]]]:
@@ -75,9 +89,12 @@ def measured(entries: list[Obj], versions: list[str], at: Path) -> list[dict[str
         out = []
         for e in entries:
             found: dict[str, list[str]] = {}
+            if len({command_of(run) for run in e["runs"]}) != len(e["runs"]):
+                raise SystemExit(f"{e['id']} has two runs of one command, and only one can be told")
             for run in e["runs"]:
-                said = list(pool.map(lambda v, e=e, run=run: wrong(e, run, programs[v]), [*versions, HERE]))
-                found[command_of(run)] = [v for v, bad in zip([*versions, HERE], said, strict=True) if bad]
+                said = list(pool.map(lambda v, e=e, run=run: answer(e, run, programs[v]), [*versions, HERE]))
+                found[command_of(run)] = [v for v, x in zip([*versions, HERE], said, strict=True)
+                                          if x == "wrong" or (v == HERE and x != "right")]  # fmt: skip
             print(f"{e['id']}: " + "; ".join(f"{c}: {' '.join(v) or 'nowhere'}" for c, v in found.items()), flush=True)
             out.append(found)
         return out
@@ -112,17 +129,16 @@ def main() -> int:
     problems = []
     known = set(top["releases"])
     if new := [v for v in versions if v not in known]:
-        print(f"not in the list yet: {', '.join(new)}")
+        problems.append(f"the list does not have {', '.join(new)}: write it again with --write")
     if gone := sorted(known - set(versions)):
         problems.append(f"the list has {', '.join(gone)}, which PyPI does not")
     for e, now in zip(top["entries"], found, strict=True):
         if bad := [c for c, v in now.items() if HERE in v]:
-            problems.append(f"{e['id']}: {', '.join(bad)} is still wrong in the code at hand")
+            problems.append(f"{e['id']}: {', '.join(bad)} is not right in the code at hand")
         there = {c: [v for v in vs if v != HERE] for c, vs in now.items()}
         if none := [c for c, v in there.items() if not v]:
             problems.append(f"{e['id']}: {', '.join(none)} is wrong in no release, so there is nothing to take back")
-        old = {c: [v for v in vs if v in known] for c, vs in there.items()}
-        if old != e.get("wrongIn") or old != there:
+        if there != e.get("wrongIn"):
             problems.append(f"{e['id']}: the list says {e.get('wrongIn')}, and measured is {there}")
         e["wrongIn"] = there
     top["releases"] = versions
