@@ -1397,7 +1397,8 @@ def main() -> int:
             path.write_text(text + "\n", encoding="utf-8")
 
     for ask, times, path in ((fuzz_conditions, args.conditions, args.record_conditions),
-                             (fuzz_operations, args.operations, args.record_operations)):  # fmt: skip
+                             (fuzz_operations, args.operations, args.record_operations),
+                             (fuzz_standards, args.standards, args.record_standards)):  # fmt: skip
         held: list[Any] | None = [] if path else None
         ask(args.kyverno, times, args.seed, totals, listed, held)
         write(path, held)
