@@ -312,6 +312,10 @@ def yaml_keys(text: str) -> list[set[str]]:
     return out
 
 
+#: What stands in the annotations of an audit event whose objects could not be read and were left out (G686)
+UNREADABLE = "kube-noob.com/unreadable"
+
+
 class DuplicateKey(ValueError):
     """A JSON object gave one key twice (G542): an evidence reader names it apart from a line that is not JSON."""
 

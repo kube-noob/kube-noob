@@ -10660,7 +10660,9 @@ def _posture_detections(a: argparse.Namespace, fmt: str) -> int:
     files = [(n, load_documents(text)) for n, text in _yaml_files(a.rules)] if a.rules else [
         ("rules.yml", load_documents(detections.own_rules()))]  # fmt: skip
     if a.follow:
-        return _follow(a, detections.rules(files, detections._Names(names))[0])
+        asked = detections._Names(names)
+        held = detections.rules(files, asked)[0]
+        return _follow(a, held, set(names) - asked.used)
     if a.log:
         report = detections.on_a_log(files, names, (line for f in a.log for line in _lines(f)), a.accept)
     else:
@@ -10702,9 +10704,9 @@ def _withdrawn(a: argparse.Namespace, fmt: str) -> int:
     return withdrawn.exit_code(report)
 
 
-def _follow(a: argparse.Namespace, held: Any) -> int:
+def _follow(a: argparse.Namespace, held: Any, unused: set[str]) -> int:
     """`kube-noob posture detections --follow` (G686)."""
-    import signal
+    import io
     import time
     from datetime import UTC, datetime
 
@@ -10717,17 +10719,17 @@ def _follow(a: argparse.Namespace, held: Any) -> int:
         _write_document((json_document(x) if a.format == "json" else follow.text(x)) + "\n")
         sys.stdout.flush()
 
-    def ended(*_: Any) -> None:
-        raise KeyboardInterrupt
-
     if not any(not r.unread for r in held):
         raise ConfigError("no rule in the files can be run")
     source = follow.Source(a.log[0])
-    signal.signal(signal.SIGTERM, ended)
-    first = follow.begin(held, source)
+    out = _raw_stdout()
+    if isinstance(out, io.TextIOWrapper):
+        out.reconfigure(errors="backslashreplace")  # a name that the terminal cannot show ends nothing
+    ending = follow.Ending()
+    first = follow.begin(held, source, unused)
     follower = follow.Follower(held, say, time.monotonic, wall, a.again, a.silence)
     follower.say(first)
-    return follow.run(follower, source)
+    return follow.run(follower, source, ending)
 
 
 def _posture_queries(a: argparse.Namespace, fmt: str) -> int:

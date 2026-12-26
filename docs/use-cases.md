@@ -2351,12 +2351,17 @@ ssh cp1 sudo tail -n 0 -F /var/log/kubernetes/audit.log | kube-noob posture dete
 - What one account does again is counted and told every five minutes (`--again SECONDS`), with up to 50 names and the number
   of the others. Beyond 20 accounts and deeds at once, the rest of that rule is told together. Another rule that fires is
   told at once all the same, so noise does not hide it.
-- It goes over to the new file when the API server starts one. A log that is emptied in its place can lose what was written
-  just before, and that is said.
+- It goes over to the new file when the API server starts one, and reads those that came and went meanwhile. A log that is
+  emptied in its place can lose what was written just before, and a file that was packed or deleted before it was read is
+  lost to it. Both are said.
+- The address is the one that the API server saw. A client can name others before it, and JSON has them under `claimed`.
+- A client can choose the number of its request (`Audit-ID`) and send a body that is too deep to be read. Neither hides the
+  request: it is told apart by who, what and when, and judged by the rest of the event.
 - `--format json` writes one record in each line, for whatever sends your alerts. It keeps nothing itself and sends nothing.
 - With several control planes, each API server writes its own log: follow each of them.
-- It ends with the log or with Ctrl-C, and says what it saw. It exits 1 when a rule fired, 5 when the log fell silent or
-  something was not judged, and 0 otherwise.
+- It ends with the log, or with Ctrl-C or SIGTERM after it has read what is written by then, and says what it saw. It exits
+  1 when a rule fired; 5 when none did but the log fell silent, was not read whole or not to its end in time, or a rule
+  could not run or judge; and 0 otherwise.
 
 It is one process that somebody has to keep running, and whoever has root on the control plane can write what he likes into
 the log. CI holds it to a real API server that starts new files while the recorded attacks run: every event is read, every

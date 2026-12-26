@@ -18,8 +18,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections import defaultdict
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any
@@ -83,6 +84,65 @@ class _Log:
         return out
 
 
+_TOKEN = re.compile(r'"[^"\\]*(?:\\.[^"\\]*)*"|[{}\[\],:]')
+
+
+def without_objects(text: str) -> Obj | None:
+    """An event without the objects that make it unreadable. The API server writes the body of a patch as it was
+    sent, so whoever sends one can nest it deeper than anybody reads, or give a number of ten thousand digits. What he
+    did, to what and as whom is in the rest."""
+    parts: dict[str, str] = {}
+    depth, key, start, end = 0, "", -1, -1
+    for m in _TOKEN.finditer(text):
+        t = m[0]
+        if t in "{[":
+            depth += 1
+        elif depth == 1 and t in "}," and start >= 0:
+            if key in parts:
+                return None
+            parts[key], start = text[start : m.start()], -1
+        elif depth == 1 and t == ":":
+            start = m.end()
+        elif depth == 1 and start < 0 and t[0] == '"':
+            key = t
+        if t in "}]":
+            depth -= 1
+            if not depth:
+                end = m.end()
+                break
+    if end < 0 or text[end:].strip() or not text.startswith("{"):
+        return None
+    event: Obj = {}
+    bad = False
+    for name, raw in parts.items():
+        try:
+            event[str(sanitize.loads_bounded(name))] = sanitize.loads_bounded(raw)
+        except (ValueError, RecursionError):
+            if name not in ('"requestObject"', '"responseObject"'):
+                return None
+            bad = True
+    notes = event.get("annotations")
+    event["annotations"] = {**(notes if isinstance(notes, dict) else {}), sanitize.UNREADABLE: "true"}
+    return event if bad else None
+
+
+def events(text: str, notes: set[str]) -> Iterator[tuple[Obj | None, bool]]:
+    """The events in one line of a log, and whether something in each cannot be read. None is no event."""
+    from kube_noob.containment import runtime
+
+    start = text.find("{")
+    try:
+        body = sanitize.loads_bounded(text[start:]) if start >= 0 else None
+    except (ValueError, RecursionError):
+        body = without_objects(text[start:].strip())
+    for item in runtime._unwrapped(body, notes=notes, rescue=without_objects):
+        if not isinstance(item, dict) or not isinstance(item.get("verb"), str) or "auditID" not in item:
+            yield None, True
+        else:
+            said = item.get("annotations")
+            yield item, isinstance(said, dict) and sanitize.UNREADABLE in said
+
+
 def read_log(lines: Iterable[str], each: Callable[[Any, Obj], None] | None = None) -> _Log:
     """An audit log, one event a line, in any of the wrappings `posture contain` reads. ``each`` is given every event,
     with what the log holds of it."""
@@ -93,18 +153,13 @@ def read_log(lines: Iterable[str], each: Callable[[Any, Obj], None] | None = Non
         text = line.strip()
         if not text:
             continue
-        start = text.find("{")
-        try:
-            body = sanitize.loads_bounded(text[start:]) if start >= 0 else None
-        except (ValueError, RecursionError):
-            body = None
         said: set[str] = set()
-        held = runtime._unwrapped(body, notes=said)
+        held = list(events(text, said))
         log.notes |= said
         partial = runtime._ADMIN_ONLY in said
-        for item in held:
-            if not isinstance(item, dict) or not isinstance(item.get("verb"), str) or "auditID" not in item:
-                log.unread += 1
+        for item, bad in held:
+            log.unread += bad
+            if item is None:
                 continue
             e = runtime._event(item)
             log.events += 1

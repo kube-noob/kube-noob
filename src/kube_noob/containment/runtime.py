@@ -34,7 +34,7 @@ import posixpath
 import re
 import statistics
 from array import array
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
@@ -820,7 +820,9 @@ _ADMIN_ONLY = "kube-audit-admin"
 _MORE = ("nextToken", "NextToken", "nextForwardToken")
 
 
-def _unwrapped(body: Any, depth: int = 0, notes: set[str] | None = None) -> list[Any]:
+def _unwrapped(
+    body: Any, depth: int = 0, notes: set[str] | None = None, rescue: Callable[[str], Any] | None = None
+) -> list[Any]:
     """The audit events one parsed line holds (G501). A managed control plane's export wraps each event:
 
     - an `EventList` (`kubectl get --raw` and some collectors): `items`;
@@ -834,7 +836,8 @@ def _unwrapped(body: Any, depth: int = 0, notes: set[str] | None = None) -> list
     unread: reading the first would drop the rest (rt15 F1). A forwarder's line from a container other than the API
     server is unread: a pod's own output could otherwise write events (rt15 F4). ``notes`` collects what the envelopes
     say about the log as a whole (an admin-only category, a page of a longer answer). Anything that unwraps to
-    something that is not an event is kept as it is, so the reader counts it unread."""
+    something that is not an event is kept as it is, so the reader counts it unread. ``rescue`` is given the text of an
+    event that cannot be read whole."""
     if depth >= _MAX_WRAPPING or not isinstance(body, dict):
         return [body] if depth < _MAX_WRAPPING else [None]
     if notes is not None:
@@ -854,7 +857,7 @@ def _unwrapped(body: Any, depth: int = 0, notes: set[str] | None = None) -> list
     if len(lists) + len(strings) > 1:
         return [None]
     if lists:
-        return [e for item in body[lists[0]] for e in _unwrapped(item, depth + 1, notes)]
+        return [e for item in body[lists[0]] for e in _unwrapped(item, depth + 1, notes, rescue)]
     if strings:
         kube = body.get("kubernetes")
         container = kube.get("container_name") if isinstance(kube, dict) else None
@@ -866,10 +869,10 @@ def _unwrapped(body: Any, depth: int = 0, notes: set[str] | None = None) -> list
         try:
             inner = loads_bounded(raw, object_pairs_hook=unique_keys)
         except DuplicateKey:
-            return [_TWICE]
+            return [rescue(raw) if rescue else _TWICE]
         except (ValueError, RecursionError):
-            return [None]
-        return _unwrapped(inner, depth + 1, notes)
+            return [rescue(raw) if rescue else None]
+        return _unwrapped(inner, depth + 1, notes, rescue)
     return [body]
 
 

@@ -9,6 +9,11 @@ on:
       - "scripts/record_attacks.py"
       - "src/kube_noob/follow.py"
       - "src/kube_noob/detections.py"
+      - "src/kube_noob/accounts.py"
+      - "src/kube_noob/sanitize.py"
+      - "src/kube_noob/containment/runtime.py"
+      - "src/kube_noob/data/recordings/**"
+      - "scripts/unseen_kind_test.py"
       - ".github/workflows/follow.yml"
   workflow_dispatch:
 

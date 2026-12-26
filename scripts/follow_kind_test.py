@@ -4,7 +4,8 @@
 The recorded attacks run again on a throwaway cluster whose API server starts a new file after each megabyte. One
 follower reads that file and goes over to each new one, and another reads the same log through a pipe. Then the cluster
 is stopped for a while. Afterwards the whole log is read once more, at rest, and what the followers told has to be the
-same: every event, every time a rule fires, and none twice.
+same: every event, every time a rule fires, and none twice. Among them are requests whose sender chose their number or
+their body to hide them.
 
 Usage: python scripts/follow_kind_test.py --image kindest/node:...   (needs kind, kubectl, openssl, Docker and sudo)
 """
@@ -32,7 +33,7 @@ from kube_noob import detections
 from kube_noob.yamlio import load_documents
 
 Obj = dict[str, Any]
-SILENCE = 20
+SILENCE = 30
 SOON = 10  # seconds from a request to its line
 NODE = f"{CLUSTER}-control-plane"
 
@@ -68,28 +69,52 @@ def files(at: Path) -> list[str]:
     return sorted(n for n in names if n != "audit.log" and n.startswith("audit-")) + ["audit.log"]
 
 
-def at_rest(lines: list[bytes]) -> tuple[int, dict[str, int], int]:
-    """What the rules say of the same lines when they are read once, without the code that follows."""
+def depth(line: bytes) -> int:
+    """How deep a line goes, counted here and not by the code under test."""
+    here = most = 0
+    text = quoted = False
+    for c in line:
+        if quoted:
+            quoted = False
+        elif text:
+            quoted, text = c == 0x5C, c != 0x22
+        elif c == 0x22:
+            text = True
+        elif c in b"{[":
+            here += 1
+            most = max(most, here)
+        elif c in b"}]":
+            here -= 1
+    return most
+
+
+def at_rest(lines: list[bytes]) -> Obj:
+    """What the rules say of the same lines when they are read once, without the code that follows. A request is told
+    from another one by everything that its lines have in common, since the client chooses its auditID."""
     held = detections.rules([("rules.yml", load_documents(detections.own_rules()))], detections._Names({}))[0]
-    pairs: dict[tuple[str, str], None] = {}
-    blind = 0
+    fired: dict[str, set[str]] = {}
+    blind: set[tuple[str, str]] = set()
+    unread = 0
     for line in lines:
         event = json.loads(line)
+        one = json.dumps([event.get(k) for k in ("auditID", "user", "impersonatedUser", "verb", "requestURI",
+                                                 "requestReceivedTimestamp")])  # fmt: skip
+        if depth(line) > 64:  # nobody reads its object, and it is judged without it
+            unread += 1
+            event = {**event, "requestObject": None, "annotations": {"audit.k8s.io/truncated": "true"}}
         for r in held:
             said = r.on(detections._Line(event))
-            blind += said is None
             if said:
-                pairs[r.name, event["auditID"]] = None
-    count: dict[str, int] = {}
-    for name, _ in pairs:
-        count[name] = count.get(name, 0) + 1
-    return len(lines), count, blind
+                fired.setdefault(r.name, set()).add(one)
+            elif said is None:
+                blind.add((r.name, one))
+    return {"events": len(lines), "fired": {k: len(v) for k, v in fired.items()}, "blind": len(blind),
+            "unread": unread}  # fmt: skip
 
 
-def judged(f: Followed, truth: tuple[int, dict[str, int], int], first: set[str]) -> list[str]:
+def judged(f: Followed, truth: Obj, rules: set[str]) -> list[str]:
     """What a follower told, held to the log at rest."""
     out = []
-    events, fired, blind = truth
     end = f.of("end")
     if not end:
         return [f"{f.name}: it did not say how it ended"]
@@ -103,23 +128,40 @@ def judged(f: Followed, truth: tuple[int, dict[str, int], int], first: set[str])
     print(f"{f.name}: {end[0]['events']} events, {sum(counted.values())} times a rule fired in {len(f.of('fired'))} "
           f"lines and {len(f.of('again'))} that count, at the latest {slow[-1] if slow else 0:.0f} seconds after the "
           f"request; {len(f.of('changed'))} new files", flush=True)  # fmt: skip
-    if end[0]["events"] != events:
-        out.append(f"{f.name}: {end[0]['events']} events, and the log has {events}")
-    if counted != fired:
-        out.append(f"{f.name}: it counts {counted}, and at rest it is {fired}")
-    if told != fired:
-        out.append(f"{f.name}: its lines say {told}, and at rest it is {fired}")
-    if missing := first - set(told):
+    has = {"events": end[0]["events"], "fired": counted, "blind": sum(r["count"] for r in end[0]["blind"]),
+           "unread": end[0]["unread"]}  # fmt: skip
+    if has != truth:
+        out.append(f"{f.name}: it says {has}, and at rest it is {truth}")
+    if told != truth["fired"]:
+        out.append(f"{f.name}: its lines say {told}, and at rest it is {truth['fired']}")
+    if missing := rules - set(told):
         out.append(f"{f.name}: these never fired, though their attack was made: {sorted(missing)}")
-    if sum(r["count"] for r in end[0]["blind"]) != blind:
-        out.append(f"{f.name}: {end[0]['blind']} not judged, and at rest it is {blind}")
-    if end[0]["unread"] or f.of("unread") or f.of("late"):
-        out.append(f"{f.name}: {end[0]['unread']} lines not read, late: {f.of('late')}")
+    if odd := [x for k in ("late", "broken", "emptied", "part") for x in f.of(k)]:
+        out.append(f"{f.name}: {odd}")
     if slow and slow[-1] > SOON:
         out.append(f"{f.name}: a line came {slow[-1]:.0f} seconds after the request")
     if len(f.of("silent")) != 1 or len(f.of("back")) != 1:
         out.append(f"{f.name}: the cluster stood still once, and it says {f.of('silent')} and {f.of('back')}")
     return out
+
+
+def tricks(lab: tape.Lab) -> int:
+    """What an attacker may choose about his own requests, to hide one of them. How many bodies nobody can read."""
+    token = run(KUBECTL, "-n", "build", "create", "token", "ci").strip()
+    curl = ["curl", "-sk", "-w", "\\n%{http_code}", "-H", f"Authorization: Bearer {token}"]
+    for who in ("first", "second", "third"):  # one number for three requests
+        got = run(*curl, "-H", "Audit-ID: 11111111-2222-3333-4444-555555555555", "-H",
+                  "X-Forwarded-For: 10.0.0.1, 10.0.0.2", f"{lab.server}/api/v1/secrets?limit=1&fieldManager={who}")  # fmt: skip
+        if not got.endswith("200"):
+            raise RuntimeError(f"tricks: {got[-300:]}")
+    pod = lab.pod("web")
+    more = {"name": "x", "image": tape.IMAGE, "command": ["sleep", "1"], "targetContainerName": "web"}
+    nested = "[" * 500 + "]" * 500
+    body = json.dumps({"spec": {"ephemeralContainers": [more]}, "z": 0}).replace('"z": 0', f'"z": {nested}')
+    got = run(*curl, "-X", "PATCH", "-H", "Content-Type: application/strategic-merge-patch+json", "--data-binary", "@-",
+              f"{lab.server}/api/v1/namespaces/shop/pods/{pod}/ephemeralcontainers", stdin=body)  # fmt: skip
+    print(f"tricks: a body of 500 levels is answered with {got[-3:]}: {got[:200]}", flush=True)
+    return 1
 
 
 def main() -> int:
@@ -151,8 +193,10 @@ def main() -> int:
         log = logs / "audit.log"
         before = len(files(logs)) - 1
         by_file = Followed("the file", ["sudo", "-n", *noob, str(log)])
-        tail = subprocess.Popen([DOCKER, "exec", NODE, "tail", "-n", "0", "-F", LOG], stdout=subprocess.PIPE,
-                                stderr=subprocess.DEVNULL)  # fmt: skip
+        # what goes into the pipe is kept, to hold the follower to that
+        kept = home / "piped"
+        line = f"{DOCKER} exec {NODE} tail -n 0 -F {LOG} 2> /dev/null | tee {kept}"
+        tail = subprocess.Popen(["/bin/sh", "-c", line], stdout=subprocess.PIPE)
         by_pipe = Followed("the pipe", [*noob, "-"], tail)
         for f in (by_file, by_pipe):
             if not f.wait("begin", 60):
@@ -171,6 +215,7 @@ def main() -> int:
                     time.sleep(2)
                     run(KUBECTL, *after)
                 print(f"done {one['id']}", flush=True)
+            tricks(lab)
         finally:
             stop.set()
             beside.join(timeout=120)
@@ -182,9 +227,7 @@ def main() -> int:
         for f in (by_file, by_pipe):
             f.wait("back", 60)
         time.sleep(5)
-        # the log stands still from here on, and both have read it to its end
-        run(DOCKER, "exec", NODE, "sh", "-c", "mv /etc/kubernetes/manifests/kube-apiserver.yaml /root/ && "
-            "while pgrep kube-apiserver > /dev/null; do sleep 1; done")  # fmt: skip
+        run(DOCKER, "pause", NODE)  # the log stands still from here on
         time.sleep(3)
         run(
             "sudo",
@@ -204,16 +247,21 @@ def main() -> int:
         whole = [run("sudo", "-n", "cat", str(logs / n)).encode() for n in names]
         since = b"".join([whole[before][by_file.of("begin")[0]["from"]:], *whole[before + 1:]])  # fmt: skip
         truth = at_rest([x for x in since.split(b"\n") if x])
-        print(f"at rest: {truth[0]} events in {len(names)} files, {truth[1]}", flush=True)
+        print(f"at rest: {truth} in {len(names)} files", flush=True)
         if len(names) - 1 == before:
             problems.append("the API server began no new file, so nothing was seen of that")
         elif len(by_file.of("changed")) != len(names) - 1 - before:
             problems.append(f"the file: {len(names) - 1 - before} new files, and it says {len(by_file.of('changed'))}")
         rules = {r["id"] for r in _own()}
         problems += judged(by_file, truth, rules)
-        # the pipe begins a moment later than the file: it may lack what was written in between, and nothing after it
-        ids = {json.loads(x)["auditID"] for x in since.split(b"\n") if x}
-        problems += _pipe(by_pipe, truth, rules, ids)
+        # The pipe began a moment later, and may not have been given the last lines before the cluster was stopped
+        lines, piped = since.split(b"\n")[:-1], kept.read_bytes().split(b"\n")[:-1]
+        start = lines.index(piped[0]) if piped and piped[0] in lines else len(lines)
+        if start > 60 or lines[start : start + len(piped)] != piped or len(lines) - start - len(piped) > 5:
+            problems.append(f"tail gave {len(piped)} lines from {start} of {len(lines)}, and not each one after it")
+        problems += judged(by_pipe, at_rest(piped), rules)
+        if not truth["unread"]:
+            problems.append("the body that nobody can read is not in the log")
     finally:
         if tail:
             tail.kill()
@@ -227,18 +275,6 @@ def main() -> int:
 
 def _own() -> list[Obj]:
     return [dict(d.data) for d in load_documents(detections.own_rules()) if isinstance(d.data, dict)]
-
-
-def _pipe(f: Followed, truth: tuple[int, dict[str, int], int], rules: set[str], ids: set[str]) -> list[str]:
-    end = f.of("end")
-    if not end:
-        return [f"{f.name}: it did not say how it ended"]
-    short = truth[0] - end[0]["events"]
-    out = [f"{f.name}: it tells of {x['auditID']}, which is not in the log" for x in f.of("fired")
-           if x["auditID"] not in ids]  # fmt: skip
-    if not 0 <= short <= 60:
-        out.append(f"{f.name}: {end[0]['events']} events, and the log has {truth[0]}")
-    return out + judged(f, (end[0]["events"], truth[1], truth[2]), rules)
 
 
 if __name__ == "__main__":
