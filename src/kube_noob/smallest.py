@@ -228,8 +228,6 @@ class Held:
     ref: Ref
     binding: Obj
     rules: list[Rule]
-    #: The other subjects of the binding
-    others: int = 0
 
 
 class _Roles:
@@ -269,9 +267,8 @@ class _Roles:
             if self.side.role_of(b, key) is None:
                 absent.append(f"{_at(b, 'roleRef', 'kind')} {_at(b, 'roleRef', 'name')}")
             rules = self.side.rules_by(key)
-            subjects = rights._subjects(b, key[1])
-            if account in subjects:
-                own.append(Held(key, b, rules, len([s for s in subjects if s != account])))
+            if account in rights._subjects(b, key[1]):
+                own.append(Held(key, b, rules))
             else:
                 group += rules
         return own, group, absent
@@ -330,7 +327,11 @@ def _shrink(own: list[Held], group: list[Rule], did: Did, unread: set[str]) -> t
             need.setdefault(Atom(r.space, a.verb, a.group, a.resource, a.name if r.names else "", a.url), why)
         return bool(found)
 
+    times: dict[Atom, int] = defaultdict(int)
     for a, n in did.asked.items():
+        times[_bare(a)] += n
+    for a in did.asked:
+        n = times[_bare(a)]
         take(a, f"{n} request{'s' if n != 1 else ''}")
         if a.verb in ("list", "watch"):  # one program does the one and then the other, and the log can hold one of them
             other = "watch" if a.verb == "list" else "list"
@@ -546,24 +547,22 @@ def _where(power: Sequence[tuple[str, str]]) -> str:
                      for space, words in sorted(by.items())[:_SHOWN])  # fmt: skip
 
 
-def _steps(s: Smaller) -> list[str]:
-    """The commands that take the old rights away, once the new ones are there."""
+def _steps(bindings: Iterable[tuple[Ref, Obj]], accounts: set[Account]) -> list[str]:
+    """The commands that take the old rights away, once the new ones are there. Those of a binding are one command,
+    since a place in its list of subjects is another one after the first is gone."""
     import shlex
 
     out = []
-    for h in s.held:
-        kind, ns, name = h.ref
+    for (kind, ns, name), binding in bindings:
+        subjects = binding.get("subjects") or []
+        mine = [i for i, x in enumerate(subjects) if set(rights._subjects({"subjects": [x]}, ns)) & accounts]
         where = ["-n", ns] if ns else []
-        if not h.others:
+        if len(mine) == len(subjects):
             out.append(shlex.join(["kubectl", "delete", kind.lower(), name, *where]))
             continue
-        subjects = h.binding.get("subjects") or []
-        for i in reversed(range(len(subjects))):
-            if rights._subjects({"subjects": [subjects[i]]}, ns) == [s.account]:
-                patch = [{"op": "test", "path": f"/subjects/{i}", "value": subjects[i]},
-                         {"op": "remove", "path": f"/subjects/{i}"}]  # fmt: skip
-                out.append(shlex.join(["kubectl", "patch", kind.lower(), name, *where, "--type=json", "-p",
-                                       json.dumps(patch)]))  # fmt: skip
+        patch = [{"op": op, "path": f"/subjects/{i}", **({"value": subjects[i]} if op == "test" else {})}
+                 for i in reversed(mine) for op in ("test", "remove")]  # fmt: skip
+        out.append(shlex.join(["kubectl", "patch", kind.lower(), name, *where, "--type=json", "-p", json.dumps(patch)]))
     return out
 
 
@@ -621,7 +620,8 @@ def report(files: Sequence[tuple[str, Sequence[Document]]], t: Trail, only: set[
             if whole:
                 findings.append({"id": "rights-unused", "severity": level, "objects": [label], "title": title,
                                  "why": why,
-                                 "steps": _steps(s), "acceptAs": key})  # fmt: skip
+                                 "steps": _steps([(h.ref, h.binding) for h in s.held], {account}),
+                                 "acceptAs": key})  # fmt: skip
         else:
             opened.append(
                 {"what": f"{title}, but whether it needs more is not known: {'; '.join(s.waits)}", "acceptAs": key}
@@ -656,7 +656,8 @@ def _row(s: Smaller, state: str) -> Obj:
         "holds": _held_count(s), "used": _count(s.did.asked), "refused": s.did.refused,
         "needs": [{**row, "why": s.need[a]} for a in sorted(s.need, key=_sorting) for row in rights._listed([a])],
         "unused": rights._listed(s.unused), "unusedPower": [{"can": w, "namespace": ns} for w, ns in s.power],
-        "waits": s.waits, "notes": [*s.notes, *writers], "objects": s.objects, "steps": _steps(s),
+        "waits": s.waits, "notes": [*s.notes, *writers], "objects": s.objects,
+        "steps": _steps([(h.ref, h.binding) for h in s.held], {s.account}),
         "before": [_bare_binding(h.binding) for h in s.held]}  # fmt: skip
 
 
@@ -695,8 +696,6 @@ def text(r: Obj) -> str:
 def written(r: Obj) -> dict[str, str]:
     """The files of --output-dir: the new rights, what takes the old ones away, and the way back. For accounts that the
     log says enough about, and that nobody accepted as they are."""
-    import shlex
-
     from kube_noob.detections import _count as counted
     from kube_noob.yamlio import dump_documents
 
@@ -705,14 +704,21 @@ def written(r: Obj) -> dict[str, str]:
     if not rows:
         return {}
     head = f"# Written by kube-noob posture rights for {counted(len(rows), 'account')}. Read it before you use it.\n"
-    away = ["#!/bin/sh", "# Run it after 1-new-rights.yaml was applied.", "set -eu"]
-    for x in rows:
-        away += [f"echo {shlex.quote(x['account'])}", *x["steps"]]
+    bindings: dict[Ref, Obj] = {}
+    for b in (b for x in rows for b in x["before"]):
+        bindings[b["kind"], str(_at(b, "metadata", "namespace") or ""), str(_at(b, "metadata", "name"))] = b
+    accounts_ = wanted(x["account"] for x in rows)
+    away = [
+        "#!/bin/sh",
+        "# Run it after 1-new-rights.yaml was applied.",
+        "set -eu",
+        *_steps(bindings.items(), accounts_),
+    ]
     return {
         "1-new-rights.yaml": head + dump_documents([o for x in rows for o in x["objects"]]),
         "2-take-away.sh": "\n".join(away) + "\n",
-        "3-way-back.yaml": f"{head}# kubectl auth reconcile -f 3-way-back.yaml gives the old rights again.\n"
-        + dump_documents(list({json.dumps(b, sort_keys=True): b for x in rows for b in x["before"]}.values())),
+        "3-way-back.yaml": f"{head}# kubectl auth reconcile -f 3-way-back.yaml gives the old rights again, and then\n"
+        "# kubectl delete -f 1-new-rights.yaml takes the new ones away.\n" + dump_documents(list(bindings.values())),
     }
 
 

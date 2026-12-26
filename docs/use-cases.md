@@ -2347,6 +2347,46 @@ It exits 0 when it has no finding, 1 when it has one, and 5 when part of the log
 log only, and not again with the next one. With 0, still read what it names as new. CI records 21 attacks on real clusters (Kubernetes 1.33 and 1.37) and holds this to finding the attacker in each. The past is
 a minute of ordinary work there, so how much it says on a cluster of yours in a month is not measured.
 
+### Which rights can I take away without breaking anything?
+
+Every scanner says that an account has too many rights, and nobody takes them away, because nobody can say what breaks.
+The API server's audit log has every request that the account made. This holds it against what the account may do, and
+writes the smaller role that still does the work:
+
+```bash
+kubectl get pods,replicasets,deployments,daemonsets,statefulsets,jobs,cronjobs,serviceaccounts,roles,clusterroles,\
+rolebindings,clusterrolebindings -A -o yaml > export.yaml
+kube-noob posture rights -f export.yaml --audit-log audit.log --every-api-server --output-dir smaller
+```
+
+```text
+HIGH shop/reporter holds a wildcard and used 3 rights
+    What it did not use lets it do anything in the whole cluster
+not determined:
+  - shop/billing holds 24 rights and used 2 rights, but whether it needs more is not known:
+    CronJob/shop/month-end did not run while the log was written
+```
+
+The folder has three files: `1-new-rights.yaml` with the new roles, `2-take-away.sh` with the commands that end the old
+bindings, and `3-way-back.yaml`, which gives the old rights again. Nothing is changed until you run them. Then watch the
+log for refusals of the account.
+
+- Some rights are used and no request shows it, and a role made from a log alone breaks there. `use` of a
+  SecurityContextConstraints, `bind`, `escalate` and an owner's `finalizers` stay if the account holds them. `create` is
+  added where an apply made something new, and beside `get` for a command in a pod. The metrics of a kubelet are kept
+  where the log shows that the kubelet asked about them, or where it does not say.
+- An account that writes roles or bindings has to hold everything that it gives, so nothing is proposed for it.
+- The answer for an account is "not determined", and nothing is written, when the log is shorter than `--days` (7), when
+  a workload of it did not start in that time or a CronJob did not run, when a role is not in the files, or when the
+  account did something that the files do not allow.
+- Accounts in `kube-*`, `openshift-*` and other namespaces of the platform are only counted. Name one with `--for`.
+- A binding that Helm, an operator, Argo CD or Flux wrote is named with its writer, who would put it back.
+
+It exits 0 when every account uses what it holds, 1 when one does not, and 5 when that could not be told. CI applies the
+roles on a real cluster (Kubernetes 1.33 and 1.37), also for CoreDNS, the network and the storage of the cluster, takes
+the old rights away, restarts everything and lets it work again: no request may be refused, and what was taken away has
+to be.
+
 ### What did the intruder leave behind?
 
 The stolen token is revoked, the pod is deleted, and he comes back: through an account that he made, a token that he made
