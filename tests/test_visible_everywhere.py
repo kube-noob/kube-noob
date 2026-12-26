@@ -1153,6 +1153,7 @@ NOT_DRIVEN: dict[str, str] = {
             "vuln compare",
             "vuln coverage",
             "vuln report",
+            "vuln rollback",
         ],
         "takes an input shape (a chart, a must-gather, SARIF, a scanner report, a snapshot, a policy export, an "
         "AdmissionReview) this table has no hostile fixture for; its writers are covered by the module tests above",

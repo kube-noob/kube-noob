@@ -1638,6 +1638,31 @@ HIGH registry.example.com/web:1.4 has CVE-2026-1234
   into an older version, so an older version of one of its packages is not determined and no finding. Where a gem and a
   package of the distribution have one name, `--ecosystem gem` or `--ecosystem distribution` says which you mean.
 
+### What would a rollback bring back?
+
+Ten earlier versions of a Deployment wait in the cluster, and `kubectl rollout undo` starts the last one. A scan of what
+runs says nothing of them.
+
+```bash
+kubectl get deploy,rs,rc,sts,ds,controllerrevisions,pods,nodes -A -o yaml > export.yaml
+kube-noob vuln rollback -f export.yaml -r scans/
+```
+
+```text
+HIGH `kubectl rollout undo` of Deployment shop/web brings back 14 holes that it does not have now
+  Revision 7 (web-6d5f7c9b4) starts registry.example.com/web:1.3. CVE-2026-1234 (critical, openssl 3.0.11-1) and 13 more.
+```
+
+- Scan the images of the earlier revisions as well, with the same scanner and for the platform of your nodes:
+  `kubectl get rs,controllerrevisions -A -o yaml | grep image: | sort -u` lists them.
+- What a workload has now is what its pods run. In the middle of a rollout that hangs, that is the old version.
+- A hole that today's report does not list can also be newer than that report. It counts when the package is gone or has
+  the version with the fix, and otherwise only when today's report is the later one and left nothing out.
+- That nothing comes back is only said when a report could have shown it: it is of a digest or your registry fixes its
+  tags (`--fixed-tags`), it left nothing out (`--unfiltered`), and it is not older than `--max-age` days.
+- An old revision is worth keeping for the day you need it. Build that version again on a patched base, or delete the
+  ReplicaSet that has no pods, so nobody starts it in a hurry.
+
 ### Two scanners disagree. Which one is right?
 
 Usually neither is wrong. One did not see a package, read another version of it, counts the source package where the
