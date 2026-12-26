@@ -487,6 +487,9 @@ def test_an_account_that_leads_on_where_the_first_one_does_not() -> None:
     assert "in shop: a pod with full privileges, once prod/last has changed its labels" in str(
         ways(ask(both, make, far))
     )
+    # Somebody would see the first step.
+    seen = policy("seen", "object.spec.?serviceAccountName.orValue('') != 'labels'", actions=("Audit",))
+    assert ask(strict, make, labels, seen)["findings"][0]["id"] == "only-reported"
     # A policy that keeps the pods of the one away from it
     keep = policy("keep", "object.spec.?serviceAccountName.orValue('') != 'labels'")
     assert "refused by" in closed(
@@ -574,6 +577,86 @@ def test_a_harmless_object_that_is_refused_for_a_label() -> None:
     deploy = rights(rule("create", "deployments", "apps"), at="shop")
     assert "Pod Security (enforce baseline)" in closed(ask(strict, deploy, team))
     assert "refuses the harmless pods too" in dark(ask(web(), deploy, team))
+    # Not where a list of directories is all there is against them, nor where another account is what it leads to.
+    deny = policy("few", "object.spec.?volumes.orValue([]).all(v, !has(v.hostPath) || !(v.hostPath.path in ['/', '//', "
+                  "'/var/lib', '/var/lib/kubelet', '/etc/kubernetes', '/run/containerd', '/run/crio']))")  # fmt: skip
+    assert "refuses the harmless pods too" in dark(ask(web(), deploy, team, full("", "no-paths"), deny))
+    boss = [account("boss"), rights(rule("*", "*", "*"), who="boss", role="boss")]
+    assert "refuses the harmless pods too" in dark(ask(strict, deploy, team, boss))
+
+
+def _gets_a_node(items: list[Obj]) -> str:
+    """Somebody who does not know how the command looks for ways: he becomes every account that he can run a pod as,
+    sets every label of every namespace that he may, and tries a few dangerous pods in each."""
+    w = unguarded._World([("e.json", load_documents(json.dumps({"kind": "List", "apiVersion": "v1", "items": items})))])
+    let_in = (unguarded.FREE, unguarded.TOLD)
+
+    def enters(who: unguarded.Account, made: Obj, where: Obj) -> bool:
+        ns, user = where["metadata"]["name"], unguarded._user(who)
+        right = "" if ns == "fresh" else ns
+        if w.may(who, right, "", "pods", "create") is not None and (
+            w.ask(w.request(made, user, space=where)).state in let_in):  # fmt: skip
+            return True
+        if w.may(who, right, "apps", "deployments", "create") is None:
+            return False
+        o = unguarded._carrier("Deployment", made)
+        first = [w.ask(w.request(o, user, space=where))]
+        return unguarded._together(unguarded._made(w, o, first, space=where)).state in let_in
+
+    def one(ns: str, label: Obj, account_: str = "default", **more: Any) -> Obj:
+        box = {"name": "c", "image": "registry.example/x:1", "securityContext": {
+            "allowPrivilegeEscalation": False, "runAsNonRoot": True, "capabilities": {"drop": ["ALL"]},
+            "seccompProfile": {"type": "RuntimeDefault"}}}  # fmt: skip
+        about = {"name": "x", "namespace": ns, "labels": {"app": "x", **label}}
+        spec = {"serviceAccountName": account_, "containers": [box], **more}
+        return {"apiVersion": "v1", "kind": "Pod", "metadata": about, "spec": spec}
+
+    am = {("shop", "web")}
+    sets: list[Obj] = [{}, {"team": "a"}]
+    for _ in range(4):
+        places = list(w.guards.spaces.values())
+        for a in am:
+            for o in [*w.guards.spaces.values(), None]:
+                name = o["metadata"]["name"] if o else "fresh"
+                verb = ("patch",) if o else ("create",)
+                if w.may(a, name if o else "", "", "namespaces", *verb) is None:
+                    continue
+                for labels in sets:
+                    new = {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": name, "labels": labels}}
+                    req = w.request(new, unguarded._user(a), "UPDATE" if o else "CREATE", old=o)
+                    places += [new] if w.ask(req).state in let_in else []
+        for a in sorted(am):
+            for place in places:
+                ns = place["metadata"]["name"]
+                for label in sets:
+                    for danger in ({"hostPID": True}, {"volumes": [{"name": "n", "hostPath": {"path": "/"}}]}):
+                        if enters(a, one(ns, label, **danger), place):
+                            return f"{a} in {ns} ({place['metadata']['labels']}) with {danger}"
+                    am |= {(ns, n) for n in w.accounts[ns] if enters(a, one(ns, label, n), place)}
+    return ""
+
+
+def test_nobody_gets_a_node_where_the_answer_is_ok() -> None:
+    team = "'team' in object.metadata.?labels.orValue({})"
+    rules = [(team, "pods", ""), (team, "deployments", "apps"), (team, "namespaces", ""), ("false", "namespaces", ""),
+             ("object.spec.serviceAccountName != 'a'", "pods", ""), (HOST, "pods", "")]  # fmt: skip
+    may = [MAKE, MAKE, rule("create", "deployments", "apps"), rule("create", "namespaces"), rule("patch", "namespaces")]
+    seen = {"ok": 0, "at-risk": 0}
+    for seed in range(60):
+        dice = random.Random(seed)
+        items: list[Any] = [o for o in web() if o["kind"] != "Namespace"]
+        items += [account("a"), account("b", "n0")]
+        for n in ("shop", "n0", "n1"):
+            items.append(space(n, **({"enforce": "baseline"} if dice.random() < 0.9 else {})))
+        for i, (who, of) in enumerate([("web", "shop"), ("a", "shop"), ("b", "n0")]):
+            items += rights(dice.choice(may), who=who, of=of, at=dice.choice(["", of, "n0", "n1"]), role=f"r{i}")
+        for i in range(2):
+            items += policy(f"p{i}", *dice.choice(rules), actions=dice.choice([("Deny",), ("Deny",), ("Audit",)]))
+        said = ask(items)["verdict"]
+        got = _gets_a_node(items)
+        seen[said] = seen.get(said, 0) + 1
+        assert said != "ok" or not got, (seed, got)
+    assert seen["ok"] > 5 and seen["at-risk"] > 5, seen
 
 
 def test_a_guard_that_goes_by_the_token() -> None:
