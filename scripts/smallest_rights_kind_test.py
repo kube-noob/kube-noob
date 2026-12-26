@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """Hold `kube-noob posture rights` to a real cluster (G683).
 
-Accounts with far too many rights do their work: a program that lists pods and reads one ConfigMap as cluster-admin, one
-that applies and removes objects, one that runs a command in a pod, one that acts as somebody else, one that reads the
-metrics of a kubelet, and three parts of the cluster itself (CoreDNS, the network of kind and its storage). The
-command writes smaller roles from the audit log. They are applied, the old rights are taken away by the script that it wrote,
-and everything does its work again, after a restart. Then no account may have been refused anything, and what it did not use
-has to be refused. The way back has to give the old rights again.
+Accounts with far too many rights do their work: a program that lists pods and reads one ConfigMap as cluster-admin,
+one that applies and removes objects, one that runs a command in a pod, one that acts as somebody else, one that reads
+the metrics of a kubelet, and three parts of the cluster itself (CoreDNS, the network of kind and its storage). The
+command writes smaller roles from the audit log. They are applied, the old rights are taken away by the script that it
+wrote, and everything does its work again, after a restart. Then no account may have been refused anything, and what
+it did not use has to be refused. The way back has to give the old rights again.
 
 Usage: python scripts/smallest_rights_kind_test.py --image kindest/node:...   (needs kind, kubectl and Docker)
 """
