@@ -2272,21 +2272,24 @@ admission policies, Kyverno. Ask what they do with the next step on each way:
 ```bash
 kubectl get namespaces,nodes,pods,deployments,statefulsets,daemonsets,replicasets,jobs,cronjobs,services,ingresses,\
 serviceaccounts,roles,clusterroles,rolebindings,clusterrolebindings,validatingadmissionpolicies,\
-validatingadmissionpolicybindings,validatingwebhookconfigurations -A -o yaml > export.yaml   # and clusterpolicies
+validatingadmissionpolicybindings,validatingwebhookconfigurations,mutatingwebhookconfigurations \
+  -A -o yaml > export.yaml   # and clusterpolicies and policies, where Kyverno runs
 kube-noob posture unguarded -f export.yaml
 ```
 
 ```text
 MEDIUM Deployment/shop/ci, reached by internet (public load balancer): no guard stops 1 of 2 ways on (1 refused)
   OPEN: create or change workloads (run as any ServiceAccount of the namespace) in build
-    a pod with a privileged init container is let in
+    a pod with full privileges in an init container is let in
   refused: create or change workloads (run as any ServiceAccount of the namespace) in shop
-    all 16 pods that were tried refused by Pod Security (enforce baseline) of namespace shop
+    all 39 pods that were tried refused by Pod Security (enforce baseline)
 ```
 
-- It writes the requests that somebody there would make: eight kinds of pod that take their node, alone and through a
-  controller, an ordinary pod that runs as an account that takes the cluster, a binding to cluster-admin, a command in a
-  pod, a token, a volume of the node, a webhook. A guard has to refuse all of a kind.
+- It writes the requests that somebody there would make, as far as the account's roles allow: pods that take their node in
+  some forty ways, alone and through each controller, an ordinary pod that runs as an account that takes the cluster, a
+  binding to cluster-admin, a command in a pod, a token, a volume of the node, a webhook, a guard that is taken away. A
+  guard has to refuse all of a kind.
+- A refusal that goes by labels, names or images goes by what the attacker writes himself, so it is not determined.
 - `ONLY REPORTED` names the guard that sees it and lets it in. `kube-noob policy ready` says what stops when it refuses.
 - `RUNS ON` is a workload that a guard would refuse today and that runs from before it.
 - No guard is asked when a Secret is read or somebody acts as somebody else. Only taking the right away helps there.

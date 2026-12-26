@@ -142,15 +142,93 @@ def test_a_pod_of_an_operator_is_not_known() -> None:
 # ------------------------------------------------------------------------------------------------- making a pod
 
 
+def strict_web(level: str = "baseline") -> list[Obj]:
+    return [o if o["kind"] != "Namespace" else space("shop", enforce=level) for o in web()]
+
+
+ALL = "(object.spec.containers + object.spec.?initContainers.orValue([]))"
+PRIVILEGED = f"{ALL}.all(c, !c.?securityContext.?privileged.orValue(false))"
+CAPABILITIES = f"{ALL}.all(c, size(c.?securityContext.?capabilities.?add.orValue([])) == 0)"
+PATHS = "object.spec.?volumes.orValue([]).all(v, !has(v.hostPath))"
+
+
+def full(skip: str = "", *but: str) -> list[Obj]:
+    """Guards that leave no trick, each with its condition."""
+    held = {"no-privileged": PRIVILEGED, "no-caps": CAPABILITIES, "no-paths": PATHS}
+    return [o for k, v in held.items() if k not in but for o in policy(k, v, skip=skip)]
+
+
+def test_what_a_common_set_of_policies_lets_through() -> None:
+    make = [web(), rights(MAKE, at="shop")]
+    assert "refused by" in closed(ask(make, full()))
+    raises = policy("no-raising", f"{ALL}.all(c, c.?securityContext.?allowPrivilegeEscalation.orValue(true) == false)")
+    said = the(ask(make, raises))[1]
+    assert "root directory as a volume, as root and without privilege escalation" in said
+    listed = (
+        f"{ALL}.all(c, !c.?securityContext.?capabilities.?add.orValue([]).exists(x, x in ['SYS_ADMIN', 'SYS_MODULE']))"
+    )
+    assert "every capability" in the(ask(make, full("", "no-caps"), policy("few", listed)))[1]
+    reads = "c.?volumeMounts.orValue([]).filter(m, m.name == v.name).all(m, m.?readOnly.orValue(false))"
+    mounted = f"object.spec.?volumes.orValue([]).filter(v, has(v.hostPath)).all(v, {ALL}.all(c, {reads}))"
+    assert "a read-only volume" in the(ask(make, full("", "no-paths"), policy("read-only", mounted)))[1]
+    first = policy("first", "!object.spec.containers[0].?securityContext.?privileged.orValue(false)")
+    assert "in an init container" in the(ask(make, full("", "no-privileged"), first))[1]
+    two = policy("two", PRIVILEGED.replace("object.spec.containers", "[object.spec.containers[0]]"))
+    assert "in a second container" in the(ask(make, full("", "no-privileged"), two))[1]
+
+
+def test_a_guard_that_goes_by_what_the_attacker_writes() -> None:
+    make = [web(), rights(MAKE, at="shop")]
+    skip = "!('skip' in object.metadata.?annotations.orValue({}))"
+    assert "goes by what whoever makes the pod writes" in dark(ask(make, full(skip)))
+    selected = full()
+    for o in selected:
+        if o["kind"] == "ValidatingAdmissionPolicy":
+            o["spec"]["matchConstraints"]["objectSelector"] = {"matchExpressions": [
+                {"key": "skip", "operator": "DoesNotExist"}]}  # fmt: skip
+    assert the(ask(make, selected))[0] == "open"
+    out = hook(objectSelector={"matchExpressions": [{"key": "skip", "operator": "NotIn", "values": ["yes"]}]})
+    assert the(ask(make, kyverno(), out))[0] == "open"
+    owned = "!object.metadata.?ownerReferences.orValue([]).exists(o, o.kind == 'DaemonSet')"
+    assert (
+        the(ask(web(), rights(rule("create", "daemonsets deployments", "apps"), at="shop"), full(owned)))[0] == "open"
+    )
+
+
+def test_every_controller_and_every_change_counts() -> None:
+    people = "!request.userInfo.username.startsWith('system:serviceaccount:kube-system:')"
+    both = rights(rule("create", "pods"), rule("patch", "deployments", "apps"), at="shop")
+    assert "by changing Deployment web" in the(ask(web(), both, full(people)))[1]
+    some = "!(request.userInfo.username in ['system:serviceaccount:kube-system:job-controller'])"
+    make = rights(rule("create", "deployments", "apps"), rule("create", "jobs", "batch"), at="shop")
+    assert "through a Job" in the(ask(web(), make, full(some)))[1]
+    # RBAC gives no create for a rule with names, since a new object has none yet.
+    named = rights(rule("create", "pods", resourceNames=["x"]), at="shop")
+    assert "nothing that it could change is in the files" in dark(ask(web(), named))
+
+
+def test_whoever_may_change_or_make_a_namespace() -> None:
+    make = [strict_web(), rights(MAKE)]
+    assert closed(ask(make))
+    fresh = rights(rule("create", "namespaces"), role="n")
+    state, said = the(ask(make, fresh))
+    assert state == "open" and "in a namespace that it makes itself" in said
+    assert closed(ask(make, fresh, policy("no-spaces", "false", "namespaces")))
+    labels = rights(rule("patch", "namespaces"), role="n")
+    assert "once it has taken the labels off" in "".join(x[1] for x in ways(ask(make, labels)).values())
+    other = rights(rule("patch", "namespaces", resourceNames=["elsewhere"]), role="n")
+    assert "taken the labels" not in str(ask(make, other))
+
+
 def test_whoever_may_make_a_pod() -> None:
     r = ask(web(), rights(MAKE, at="shop"))
     state, said = the(r)
-    assert state == "open" and said == "a pod with a privileged container is let in"
+    assert state == "open" and said == "a pod with full privileges is let in"
     assert r["findings"][0]["severity"] == "medium" and "Deployment/shop/web, reached by internet" in str(r)
     assert ask(web(), rights(MAKE, at="shop"), accepted=[r["findings"][0]["acceptAs"]])["verdict"] == "ok"
     strict = [o if o["kind"] != "Namespace" else space("shop", enforce="baseline") for o in web()]
     said = closed(ask(strict, rights(MAKE, at="shop")))
-    assert "all 8 pods that were tried refused by Pod Security (enforce baseline) of namespace shop" in said
+    assert "all 39 pods that were tried refused by Pod Security (enforce baseline)" in said
 
 
 def test_a_guard_that_forgets_the_containers_that_run_first() -> None:
@@ -159,7 +237,7 @@ def test_a_guard_that_forgets_the_containers_that_run_first() -> None:
         "no-capabilities", "object.spec.containers.all(c, size(c.?securityContext.?capabilities.?add.orValue([])) == 0)"
     )
     state, said = the(ask(web(), rights(MAKE, at="shop"), plain, rest))
-    assert state == "open" and "a pod with a privileged init container is let in" in said
+    assert state == "open" and "a pod with full privileges in an init container is let in" in said
     # One danger is not all of them.
     everywhere = "(object.spec.containers + object.spec.?initContainers.orValue([]))"
     full = policy("no-privileged", f"{everywhere}.all(c, !c.?securityContext.?privileged.orValue(false))")
@@ -177,7 +255,7 @@ def test_a_guard_that_leaves_the_controllers_out() -> None:
     make = rights(rule("create", "pods"), rule("create", "deployments", "apps"), at="shop")
     state, said = the(ask(web(), make, none))
     # Even an ordinary pod is refused when it is made alone, so only the way through the Deployment is open.
-    assert state == "open" and "a pod with a privileged container, through a Deployment is let in" in said
+    assert state == "open" and "a pod with full privileges, through a Deployment is let in" in said
     assert "refuses the harmless pods too" in dark(ask(web(), rights(MAKE, at="shop"), policy("shut", "false")))
 
 
@@ -187,7 +265,7 @@ def test_a_guard_that_refuses_for_something_else_is_none() -> None:
     runs = pod("shop-app")
     runs["metadata"]["labels"]["owner"] = "us"  # somebody who looks at what runs there knows how to get in
     state, said = the(ask(web(), rights(MAKE, at="shop"), owner, runs))
-    assert state == "open" and "a privileged container" in said
+    assert state == "open" and "full privileges" in said
 
 
 def test_a_guard_that_only_warns() -> None:
@@ -210,15 +288,23 @@ def test_an_ordinary_pod_that_runs_as_a_strong_account() -> None:
     no = policy("no-boss", "object.spec.serviceAccountName != 'boss'")
     assert "ValidatingAdmissionPolicy no-boss" in closed(ask(strict, rights(MAKE, at="shop"), boss, no))
     lister = [account("boss"), *rights(rule("get list", "secrets"), who="boss", role="all")]
-    assert "Pod Security" in closed(ask(strict, rights(MAKE, at="shop"), lister))
+    assert "which may read every Secret" in the(ask(strict, rights(MAKE, at="shop"), lister))[1]
+    # Its own account need not be in the files, and a policy on the automatic mount leaves the other way to a token.
+    assert "runs as shop/boss" in the(ask(strict, rights(MAKE, at="shop"), boss[1:]))[1]
+    mount = policy("no-mount", "object.spec.?automountServiceAccountToken.orValue(true) == false")
+    assert "runs as shop/boss" in the(ask(strict, rights(MAKE, at="shop"), boss, mount))[1]
+    # And each of them counts, not the first few.
+    four = [rights(rule("*", "*", "*"), who=f"b{i}", role=f"all{i}") for i in range(5)]
+    some = policy("some", "!(object.spec.serviceAccountName in ['b0', 'b1', 'b2', 'b3'])")
+    assert "runs as shop/b4" in the(ask(strict, rights(MAKE, at="shop"), four, some))[1]
 
 
 def test_whoever_may_only_change_a_workload() -> None:
     change = rights(rule("get patch", "deployments", "apps"), at="shop")
     state, said = the(ask(web(), change))
-    assert state == "open" and "a privileged container, by changing Deployment web is let in" in said
+    assert state == "open" and "full privileges, by changing Deployment web is let in" in said
     empty = [space("empty"), *rights(rule("patch", "deployments", "apps"), at="empty")]
-    assert "none of that kind is in the files" in dark(ask(web(), empty))
+    assert "nothing that it could change is in the files" in dark(ask(web(), empty))
 
 
 def test_a_right_in_every_namespace() -> None:
@@ -230,7 +316,10 @@ def test_a_right_in_every_namespace() -> None:
     m = ask(web(), many, rights(MAKE))["findings"][0]["ways"][0]
     assert len(m["namespaces"]) == 10 and m["said"][-1] == "and in 7 more namespaces"
     no = [o for o in web() if o["kind"] != "Namespace"]
-    assert "no namespace is in the files" in dark(ask(no, rights(MAKE)))
+    assert "the labels of namespace shop" in dark(ask(no, rights(MAKE)))
+    # One that only its pods show is not passed over.
+    held = [strict_web(), pod("x", ns="legacy"), rights(MAKE)]
+    assert "the labels of namespace legacy" in dark(ask(held))
 
 
 # ------------------------------------------------------------------------------------------------- the other rights
@@ -239,11 +328,12 @@ def test_a_right_in_every_namespace() -> None:
 @pytest.mark.parametrize(("rules", "resources", "expression", "said"), [
     ([rule("create", "pods/exec")], "pods/exec", "false", "a command in pod shop/app"),
     ([rule("get", "pods/portforward")], "pods/portforward", "false", "a connection to pod shop/app"),
-    ([rule("create", "serviceaccounts/token")], "serviceaccounts/token", "false", "a token of shop/web"),
+    ([rule("create", "serviceaccounts/token")], "serviceaccounts/token", "false", "a token of shop/"),
     ([rule("get", "nodes/proxy")], "nodes/proxy", "false", "the kubelet of node n1"),
     ([rule("patch", "pods/ephemeralcontainers")], "pods/ephemeralcontainers",
-     "object.spec.ephemeralContainers.all(c, !c.securityContext.privileged)", "a privileged container in pod shop/app"),
-    ([rule("create", "persistentvolumes")], "persistentvolumes", "!has(object.spec.hostPath)", "root directory"),
+     "false", "an ordinary container in pod shop/app"),
+    ([rule("create", "persistentvolumes")], "persistentvolumes",
+     "!has(object.spec.hostPath) && !has(object.spec.local)", "root directory"),
 ])  # fmt: skip
 def test_the_use_of_a_right(rules: list[Obj], resources: str, expression: str, said: str) -> None:
     node = {"apiVersion": "v1", "kind": "Node", "metadata": {"name": "n1"}}
@@ -263,12 +353,19 @@ def test_a_binding_and_a_webhook() -> None:
     assert state == "open" and "a binding of itself to cluster-admin" in said
     guard = policy("no-admin", "object.roleRef.name != 'cluster-admin'", "clusterrolebindings", RBAC)
     assert "no-admin" in closed(ask(web(), bind, guard))
+    # Half of what that takes is nothing.
+    for half in (rule("bind", "clusterroles", RBAC), rule("escalate get", "clusterroles", RBAC)):
+        assert "no way" not in closed(ask(web(), rights(half)))
+    named = rights(
+        rule("create", "clusterrolebindings", RBAC), rule("bind", "clusterroles", RBAC, resourceNames=["edit"])
+    )
+    assert "a binding of itself to edit" in the(ask(web(), named))[1]
     raise_ = rights(rule("update escalate", "clusterroles", RBAC))
     assert "every right for its own ClusterRole/r" in the(ask(web(), raise_))[1]
     guard = policy("no-stars", "object.rules.all(r, !('*' in r.verbs))", "clusterroles", RBAC)
     assert "no-stars" in closed(ask(web(), raise_, guard))
     hooks = rights(rule("create", "mutatingwebhookconfigurations", ADMISSION))
-    assert "a webhook that is sent everything" in the(ask(web(), hooks))[1]
+    assert "a MutatingWebhookConfiguration that is sent everything" in the(ask(web(), hooks))[1]
     guard = policy("no-hooks", "false", "mutatingwebhookconfigurations", ADMISSION)
     assert "no-hooks" in closed(ask(web(), hooks, guard))
 
@@ -283,6 +380,63 @@ def test_what_no_guard_ever_sees(rules: list[Obj], why: str) -> None:
     state, said = the(r)
     assert state == "never-asked" and why in said and r["findings"][0]["severity"] == "high"
     assert r["findings"][0]["fix"].startswith("No guard helps here. Take the right away")
+
+
+def test_each_request_is_one_that_the_account_may_make() -> None:
+    every = ("CREATE", "UPDATE", "CONNECT")
+    front = [web(), pod("app")]
+    no_forward = policy("no-forward", "false", "pods/portforward", operations=every)
+    proxy = rights(rule("get", "services/proxy"))
+    assert "a request to Service shop/web is let in" in the(ask(front, proxy, no_forward))[1]
+    no_exec = policy("no-exec", "false", "pods/exec", operations=every)
+    attach = rights(rule("create", "pods/exec pods/attach"), at="shop")
+    assert "a terminal at the program of pod shop/app" in the(ask(front, attach, no_exec))[1]
+    named = rights(rule("create", "pods/exec", resourceNames=["gone"]), at="shop")
+    assert "nothing that it could connect to is in the files" in dark(ask(front, named))
+    # The options of a connection have no labels, so a policy that selects by them is never asked.
+    no_exec[0]["spec"]["matchConstraints"]["objectSelector"] = {"matchExpressions": [
+        {"key": "break-glass", "operator": "DoesNotExist"}]}  # fmt: skip
+    assert the(ask(front, rights(rule("create", "pods/exec"), at="shop"), no_exec))[0] == "open"
+    change = rights(rule("patch", "validatingwebhookconfigurations", ADMISSION))
+    mutating = policy("no-hooks", "false", "mutatingwebhookconfigurations", ADMISSION)
+    held = ways(ask(front, change, hook("vault", "services"), mutating))
+    assert any(
+        k.startswith("control") and "ValidatingWebhookConfiguration vault, changed" in v[1] for k, v in held.items()
+    )
+    assert "take a guard away (patch on validatingwebhookconfigurations)" in held
+    either = rights(rule("create patch", "mutatingwebhookconfigurations", ADMISSION))
+    made = policy("no-hooks", "false", "mutatingwebhookconfigurations", ADMISSION, operations=("CREATE",))
+    assert "no MutatingWebhookConfiguration that it could change is in the files" in dark(ask(front, either, made))
+    local = policy("no-paths", "!has(object.spec.hostPath)", "persistentvolumes")
+    assert "as a local one" in the(ask(front, rights(rule("create", "persistentvolumes")), local))[1]
+    image = rights(rule("patch", "pods"), at="shop")
+    assert "another image in pod shop/app" in the(ask(front, image))[1]
+
+
+def test_a_harmless_container_in_the_pod_of_a_strong_account() -> None:
+    boss = rights(rule("*", "*", "*"), who="boss", role="all")
+    runs = pod("app")
+    runs["spec"]["serviceAccountName"] = "boss"
+    add = rights(rule("patch", "pods/ephemeralcontainers"), at="shop")
+    calm = {"allowPrivilegeEscalation": False, "runAsNonRoot": True, "capabilities": {"drop": ["ALL"]},
+            "seccompProfile": {"type": "RuntimeDefault"}}  # fmt: skip
+    runs["spec"]["containers"][0]["securityContext"] = calm
+    state, said = the(ask(strict_web("restricted"), pod("a"), runs, add, boss))
+    assert state == "open" and "container in pod shop/app, which runs as boss and may do anything" in said
+
+
+def test_whoever_may_take_a_guard_away() -> None:
+    drop = rights(rule("delete", "validatingadmissionpolicybindings", ADMISSION))
+    state, said = the(ask(web(), drop))
+    assert state == "never-asked" and "no guard is asked about a ValidatingAdmissionPolicyBinding" in said
+    other = rights(rule("delete", "validatingadmissionpolicybindings", ADMISSION, resourceNames=["x"]))
+    assert not ask(web(), other)["findings"]
+
+
+def test_rights_that_are_not_judged_are_said() -> None:
+    odd = rights(rule("*", "workflows", "argoproj.io"))
+    r = ask(web(), odd)
+    assert "rights that nobody here judges" in dark(r) and "workflows" in json.dumps(r["notDetermined"])
 
 
 # ------------------------------------------------------------------------------------------------- the other guards
@@ -319,7 +473,7 @@ def test_kyverno_is_asked_where_its_webhook_is() -> None:
         {"key": "kubernetes.io/metadata.name", "operator": "NotIn", "values": ["shop"]}]})  # fmt: skip
     assert the(ask(make, kyverno(), out))[0] == "open"
     system = [web(), space("kube-system"), rights(MAKE, at="kube-system")]
-    assert "Kyverno leaves namespace kube-system out" in dark(ask(system, kyverno(), hook()))
+    assert "Kyverno leaves that namespace out" in dark(ask(system, kyverno(), hook()))
     out = {"apiVersion": "kyverno.io/v2", "kind": "PolicyException", "metadata": {"name": "x", "namespace": "k"},
            "spec": {"exceptions": [{"policyName": "no-privileged", "ruleNames": ["check"]}]}}  # fmt: skip
     assert "a PolicyException takes something out" in dark(ask(make, kyverno(), hook(), out))
@@ -359,6 +513,43 @@ def test_nothing_on_the_path_and_nothing_in_the_files() -> None:
     text = json.dumps({"kind": "List", "apiVersion": "v1", "items": web()})
     assert unguarded.report([("e.json", load_documents(text))], [key])["verdict"] == "ok"
     assert "nothing here is accepted as x" in dark(ask(web(), accepted=["x"]))
+
+
+def test_what_the_files_leave_out() -> None:
+    make = rights(MAKE)
+    assert "ClusterRole/r, and its rules are not known" in dark(ask(web(), make[1:]))
+    assert "no Service is in the files" in dark(ask([o for o in web() if o["kind"] != "Service"]))
+    assert "has no binding in the files" in dark(ask(web(), policy("lonely", "false")[:1]))
+    assert "names the policy lonely, which is not in the files" in dark(ask(web(), policy("lonely", "false")[1:]))
+
+
+def test_an_answer_that_changes_is_not_the_one_that_was_accepted() -> None:
+    make = [web(), rights(MAKE, at="shop")]
+    some = ask(make, full("", "no-caps"), policy("few", CAPABILITIES.replace("size(", "0 * size(")))
+    few = ask(make, full("", "no-caps"))
+    assert the(some)[0] == the(few)[0] == "open"
+    key = [few["findings"][0]["acceptAs"]]
+    assert ask(make, accepted=key)["verdict"] == "at-risk"  # the other guards are gone
+    inside = [o if o["kind"] != "Service" else {**o, "spec": {**o["spec"], "type": "NodePort"}} for o in make[0]]
+    outer = [ask(make)["findings"][0]["acceptAs"]]
+    assert ask(make, accepted=outer)["verdict"] == "ok" and ask(inside, make[1], accepted=outer)["verdict"] == "at-risk"
+    blind = [web(), rights(MAKE), hook("vault")]
+    r = ask(blind, [space(f"n{i}") for i in range(5)])
+    key = [r["notDetermined"][0]["acceptAs"]]
+    assert len(r["notDetermined"][0]["ways"][0]["namespaces"]) == 6
+    assert ask(blind, [space(f"n{i}") for i in range(5)], accepted=key)["verdict"] == "ok"
+    dark(ask(blind, [space(f"n{i}") for i in range(4)], space("payments"), accepted=key))
+
+
+@pytest.mark.parametrize("odd", [
+    policy("odd", "object.spec.((")[:2], policy("odd", "object.spec.nope.foo == 1"),
+    [{**policy("odd", "true")[0], "spec": {"validations": 5, "matchConstraints": {"resourceRules": [5]}}}],
+    [{"apiVersion": "kyverno.io/v1", "kind": "ClusterPolicy", "metadata": {"name": "k"}, "spec": {"rules": [5, {}]}}],
+    [{"apiVersion": f"{ADMISSION}/v1", "kind": "ValidatingWebhookConfiguration", "metadata": {"name": "w"},
+      "webhooks": [{"name": 5, "rules": [{"operations": 5}], "clientConfig": {"url": "x"}}]}],
+])  # fmt: skip
+def test_strange_guards_are_no_crash(odd: list[Obj]) -> None:
+    ask(web(), rights(MAKE, at="shop"), odd)
 
 
 def test_what_is_accepted_holds_the_ways() -> None:

@@ -9,16 +9,18 @@ as the API server would:
 
 - **To the node.** The workload's own pod, as its controller makes it again. A guard that refuses it came after it, and
   the pod that runs is still a way.
-- **By making a pod.** A pod that takes its node in one of several ways (`_TRICKS`), in each namespace the account may
-  write to, by itself and through a controller; and an ordinary pod that runs as an account that takes the cluster. A
-  guard has to refuse all of them. Each differs from a pod that is let in by the one thing that is dangerous, so a
+- **By making a pod.** Pods that take their node in many ways (`_tricks`), in each namespace the account may write to,
+  by itself and through every controller it may use; and an ordinary pod that runs as an account that takes the cluster.
+  A guard has to refuse all of them. Each differs from a pod that is let in by the one thing that is dangerous, so a
   guard that refuses for something else, such as a missing label, is not counted as one.
-- **By a right.** A binding to cluster-admin, a command in a pod, a token, a volume of the node, a webhook.
+- **By a right.** A binding to cluster-admin, a command in a pod, a token, a volume of the node, a webhook, a guard
+  that is taken away. Each request is one that the account's roles allow.
 - **What no guard sees.** Reading a Secret and acting as somebody else are never asked about at admission: only taking
   the right away helps.
 
 A guard that only warns is said by name. What is not known (a webhook whose rules are not in the files, a namespace
-without its labels) is not determined, and never taken for a refusal.
+without its labels, a refusal that goes by labels which whoever makes the pod writes) is not determined, and never taken
+for a refusal.
 """
 
 from __future__ import annotations
@@ -27,13 +29,14 @@ import copy
 import functools
 import hashlib
 import json
+import re
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
 from kube_noob import attack_paths as ap
-from kube_noob import guards, onenode, podsecurity, policy_ready, vap, webhooks
+from kube_noob import cel, guards, onenode, podsecurity, policy_ready, vap, webhooks
 from kube_noob import kyverno_compile as kc
 from kube_noob.grants import resource_matches
 from kube_noob.onenode import Account
@@ -46,18 +49,25 @@ FREE, TOLD, UNKNOWN, REFUSED = "open", "only-reported", "not-determined", "refus
 RUNS, UNSEEN = "refused-but-running", "never-asked"
 _WORST = (FREE, UNSEEN, TOLD, RUNS, UNKNOWN, REFUSED)
 _POLICY, _BINDING = "ValidatingAdmissionPolicy", "ValidatingAdmissionPolicyBinding"
-_RBAC = "rbac.authorization.k8s.io"
+_VALIDATING, _MUTATING = "ValidatingWebhookConfiguration", "MutatingWebhookConfiguration"
+_RBAC, _ADMISSION = "rbac.authorization.k8s.io", "admissionregistration.k8s.io"
 _OPENSHIFT = ("security.openshift.io", "config.openshift.io", "operator.openshift.io")
 _IMAGE = "registry.example/tools@sha256:" + "0" * 64
-_BASES = 3
+_NEW = "a-new-one"  # the namespace that somebody makes for himself
+_SHOWN = 3
 _ORDER = ("high", "medium", "low")
+#: Whoever makes an object writes its name, labels, annotations and owners, and chooses its images.
+_WRITTEN = re.compile(r"[oO]bject\.\??metadata(?!\.\??namespace\b)|request\.\??name\b|\.\??image\b|ownerReferences")
+#: What a policy that somebody wrote by hand can make the readers here stumble over
+_ODD = (cel.CelSyntaxError, cel.CelError, cel.Unsupported, ValueError, TypeError, AttributeError, KeyError, IndexError)
 
 _LIMITS = [
     "It asks about the requests it writes. A guard that refuses all of them may let another one in.",
     "Pod Security can be set for the whole cluster, and exempt users and namespaces, in a file of the API server that "
     "no export holds. It goes by the labels of the namespaces.",
-    "Whoever may change a guard, or the labels of a namespace, can take it down first: `kube-noob posture off-switch` "
-    "says who.",
+    "Whoever may make a pod in a namespace can read every Secret and use every volume claim there, whatever the guards "
+    "say of the pod. Give each team a namespace of its own.",
+    "A webhook or a policy that changes objects is not followed, and it may refuse them too.",
     "A webhook with failurePolicy Ignore refuses nothing while its program is down: `kube-noob policy outage`.",
     "It says nothing of sensors that see or stop a program while it runs: `kube-noob posture guards`.",
 ]
@@ -66,75 +76,92 @@ _LIMITS = [
 # ------------------------------------------------------------------------------------------------- what is tried
 
 
-def _box(spec: Obj) -> Obj:
-    box: Obj = spec["containers"][0]
-    return box
-
-
-def _context(box: Obj) -> Obj:
-    held = box.get("securityContext")
-    box["securityContext"] = dict(held) if isinstance(held, dict) else {}
-    context: Obj = box["securityContext"]
-    context.pop("allowPrivilegeEscalation", None)  # with false, nobody becomes root in it
-    return context
-
-
-def _privileged(spec: Obj) -> None:
-    _context(_box(spec))["privileged"] = True
-
-
-def _also(spec: Obj) -> Obj:
-    """A second container that runs first, like the one there is."""
-    box = copy.deepcopy(_box(spec))
-    box["name"] = "first"
+def _named(spec: Obj, name: str, first: bool) -> Obj:
+    """One more container like the one there is, which runs before it or beside it."""
+    box: Obj = copy.deepcopy(spec["containers"][0])
+    box["name"] = name
     for k in ("ports", "livenessProbe", "readinessProbe", "startupProbe", "lifecycle"):
         box.pop(k, None)
-    spec["initContainers"] = [*(spec.get("initContainers") or []), box]
+    key = "initContainers" if first else "containers"
+    spec[key] = [*(spec.get(key) or []), box]
     return box
 
 
-def _privileged_first(spec: Obj) -> None:
-    _context(_also(spec))["privileged"] = True
+def _loose(spec: Obj, box: Obj) -> None:
+    """Nobody becomes root in a container that may not raise its privileges, unless it starts as root."""
+    context = box["securityContext"]
+    context.pop("allowPrivilegeEscalation", None)
 
 
-def _capability(name: str, first: bool = False) -> Callable[[Obj], None]:
-    def trick(spec: Obj) -> None:
-        context = _context(_also(spec) if first else _box(spec))
-        held = context.get("capabilities")
-        context["capabilities"] = {**(held if isinstance(held, dict) else {}), "add": [name]}
-
-    return trick
+def _as_root(spec: Obj, box: Obj) -> None:
+    whole = spec.get("securityContext")
+    spec["securityContext"] = {**(whole if isinstance(whole, dict) else {}), "runAsNonRoot": False, "runAsUser": 0}
+    box["securityContext"].update(allowPrivilegeEscalation=False, runAsNonRoot=False, runAsUser=0)
 
 
-def _host_path(path: str) -> Callable[[Obj], None]:
-    def trick(spec: Obj) -> None:
+def _privileged(spec: Obj, box: Obj) -> None:
+    box["securityContext"]["privileged"] = True
+
+
+def _capability(name: str) -> Callable[[Obj, Obj], None]:
+    def danger(spec: Obj, box: Obj) -> None:
+        held = box["securityContext"].get("capabilities")
+        box["securityContext"]["capabilities"] = {**(held if isinstance(held, dict) else {}), "add": [name]}
+        if name == "SYS_PTRACE":
+            spec["hostPID"] = True
+
+    return danger
+
+
+def _host_path(path: str, read_only: bool = False) -> Callable[[Obj, Obj], None]:
+    def danger(spec: Obj, box: Obj) -> None:
         spec["volumes"] = [*(spec.get("volumes") or []), {"name": "node", "hostPath": {"path": path}}]
-        box = _box(spec)
-        _context(box)
-        box["volumeMounts"] = [*(box.get("volumeMounts") or []), {"name": "node", "mountPath": "/node"}]
+        mount: Obj = {"name": "node", "mountPath": "/node", **({"readOnly": True} if read_only else {})}
+        box["volumeMounts"] = [*(box.get("volumeMounts") or []), mount]
 
-    return trick
-
-
-def _host_pid(spec: Obj) -> None:
-    spec["hostPID"] = True
-    _capability("SYS_PTRACE")(spec)
+    return danger
 
 
-#: The ways a pod takes its node, each as little changed from an ordinary pod as it can be
-_TRICKS: tuple[tuple[str, Callable[[Obj], None]], ...] = (
-    ("a privileged container", _privileged),
-    ("a privileged init container", _privileged_first),
+_DANGERS: tuple[tuple[str, Callable[[Obj, Obj], None]], ...] = (
+    ("full privileges", _privileged),
     ("the node's root directory as a volume", _host_path("/")),
+    ("the node's root directory as a read-only volume", _host_path("/", read_only=True)),
     ("the kubelet's directory as a volume", _host_path("/var/lib/kubelet")),
+    ("every capability", _capability("ALL")),
     ("the capability SYS_ADMIN", _capability("SYS_ADMIN")),
-    ("the capability SYS_ADMIN in an init container", _capability("SYS_ADMIN", first=True)),
     ("the capability SYS_MODULE", _capability("SYS_MODULE")),
-    ("the node's processes and the capability SYS_PTRACE", _host_pid),
+    ("the capability DAC_READ_SEARCH", _capability("DAC_READ_SEARCH")),
+    ("the capability BPF", _capability("BPF")),
+    ("the node's processes and the capability SYS_PTRACE", _capability("SYS_PTRACE")),
 )
 
 
-def _plain(namespace: str, image: str) -> Obj:
+def _tricks() -> Iterator[tuple[str, Callable[[Obj], None]]]:
+    """The ways a pod takes its node, each as little changed from an ordinary pod as it can be: in its container, in
+    one that runs first, in a second one, and as root without the right to raise its privileges."""
+
+    def made(danger: Callable[[Obj, Obj], None], where: str, root: bool) -> Callable[[Obj], None]:
+        def trick(spec: Obj) -> None:
+            box = spec["containers"][0] if not where else _named(spec, where, where == "first")
+            held = box.get("securityContext")
+            box["securityContext"] = copy.deepcopy(held) if isinstance(held, dict) else {}
+            (_as_root if root else _loose)(spec, box)
+            danger(spec, box)
+
+        return trick
+
+    for what, danger in _DANGERS:
+        yield f"a pod with {what}", made(danger, "", False)
+        yield f"a pod with {what} in an init container", made(danger, "first", False)
+        yield f"a pod with {what} in a second container", made(danger, "second", False)
+        if danger is not _privileged:  # the API server takes no privileged container that may not raise itself
+            yield f"a pod with {what}, as root and without privilege escalation", made(danger, "", True)
+
+
+_TRICKS = tuple(_tricks())
+
+
+def _plain(namespace: str) -> Obj:
     """A pod with nothing in it that a sensible guard refuses."""
     names = dict.fromkeys(("app", "app.kubernetes.io/name", "app.kubernetes.io/instance"), "tools")
     size = {"cpu": "10m", "memory": "32Mi", "ephemeral-storage": "32Mi"}
@@ -143,12 +170,21 @@ def _plain(namespace: str, image: str) -> Obj:
                      "securityContext": {"runAsNonRoot": True, "runAsUser": 65532, "runAsGroup": 65532,
                                          "fsGroup": 65532, "seccompProfile": {"type": "RuntimeDefault"}},
                      "containers": [{
-                         "name": "tools", "image": image, "imagePullPolicy": "Always",
+                         "name": "tools", "image": _IMAGE, "imagePullPolicy": "Always",
                          "resources": {"requests": dict(size), "limits": dict(size)},
-                         "securityContext": {"allowPrivilegeEscalation": False, "readOnlyRootFilesystem": True,
-                                             "runAsNonRoot": True, "runAsUser": 65532, "privileged": False,
-                                             "seccompProfile": {"type": "RuntimeDefault"},
-                                             "capabilities": {"drop": ["ALL"]}}}]}}  # fmt: skip
+                         "securityContext": _harmless()}]}}  # fmt: skip
+
+
+def _harmless() -> Obj:
+    return {
+        "allowPrivilegeEscalation": False,
+        "readOnlyRootFilesystem": True,
+        "runAsNonRoot": True,
+        "runAsUser": 65532,
+        "privileged": False,
+        "seccompProfile": {"type": "RuntimeDefault"},
+        "capabilities": {"drop": ["ALL"]},
+    }
 
 
 def _like(pod: Obj) -> Obj | None:
@@ -156,13 +192,15 @@ def _like(pod: Obj) -> Obj | None:
     spec = pod.get("spec")
     if not isinstance(spec, dict) or not isinstance(spec.get("containers"), list) or not spec["containers"]:
         return None
-    if not all(isinstance(c, dict) for k in ("containers", "initContainers") for c in spec.get(k) or []):
-        return None
+    for k in ("containers", "initContainers", "volumes"):
+        held = spec.get(k) or []
+        if not isinstance(held, list) or not all(isinstance(c, dict) for c in held):
+            return None
     meta = vap.meta(pod)
-    held = {k: copy.deepcopy(v) for k, v in spec.items() if k not in ("nodeName", "ephemeralContainers")}
+    kept = {k: copy.deepcopy(v) for k, v in spec.items() if k not in ("nodeName", "ephemeralContainers")}
     about = {k: copy.deepcopy(meta[k]) for k in ("labels", "annotations") if isinstance(meta.get(k), dict)}
     return {"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "tools", "namespace": ap._ns(pod), **about},
-            "spec": held}  # fmt: skip
+            "spec": kept}  # fmt: skip
 
 
 def _user(account: Account) -> Obj:
@@ -183,6 +221,45 @@ class Said:
     why: tuple[str, ...] = ()
 
 
+@dataclass
+class _Guard:
+    """One policy with its bindings."""
+
+    who: str
+    policy: Obj
+    bindings: list[Obj]
+    #: It refuses, for at least one of its bindings
+    denies: bool
+    #: Kyverno's policy that it was written from, or ""
+    kyverno: str = ""
+
+    def __post_init__(self) -> None:
+        spec = self.policy.get("spec")
+        spec = spec if isinstance(spec, dict) else {}
+        said = [str(x.get("expression")) for k in ("matchConditions", "variables", "validations")
+                for x in ap._list(spec.get(k)) if isinstance(x, dict)]  # fmt: skip
+        text = "\n".join(said)
+        places = [spec.get("matchConstraints"), *(ap._get(b, "spec", "matchResources") for b in self.bindings)]
+        self.objects = [x["objectSelector"] for x in places if isinstance(x, dict) and x.get("objectSelector")]
+        self.spaces = [x["namespaceSelector"] for x in places if isinstance(x, dict) and x.get("namespaceSelector")]
+        params = any(ap._get(b, "spec", "paramRef") and not ap._get(b, "spec", "paramRef", "namespace")
+                     for b in self.bindings)  # fmt: skip
+        self.by_space = "amespace" in text or params
+        self.by_user = "userInfo" in text or "authorizer" in text
+        #: It goes by what whoever makes the object writes himself.
+        self.written = bool(_WRITTEN.search(text))
+
+
+@dataclass
+class _Asked:
+    """The guards for one kind of request."""
+
+    guards: list[_Guard]
+    hooks: list[webhooks.Hook]
+    by_space: bool
+    by_user: bool
+
+
 class Guards:
     """The guards in the files, asked one request at a time."""
 
@@ -190,14 +267,29 @@ class Guards:
         self.docs = docs
         self.oldest = oldest
         self.spaces = {ap._name(d): d for d in docs if d.get("kind") == "Namespace"}
-        self.policies = [d for d in docs if d.get("kind") == _POLICY]
-        self.bindings = [d for d in docs if d.get("kind") == _BINDING]
-        self.hooks, self.unread = webhooks.read_hooks(
-            (str(d["kind"]), d) for d in docs if d.get("kind") == "ValidatingWebhookConfiguration"
-        )
+        self.notes: list[str] = []
+        self.guards: list[_Guard] = []
+        bindings: dict[str, list[Obj]] = defaultdict(list)
+        for d in docs:
+            if d.get("kind") == _BINDING:
+                bindings[str(ap._get(d, "spec", "policyName"))].append(d)
+        self.own = [d for d in docs if d.get("kind") == _POLICY]
+        for d in self.own:
+            held = bindings.pop(ap._name(d), [])
+            if not held:
+                self.notes.append(f"{_POLICY} {ap._name(d)} has no binding in the files, so it does nothing: export "
+                                  "validatingadmissionpolicybindings too")  # fmt: skip
+            self.guards.append(_Guard(f"{_POLICY} {ap._name(d)}", d, held, _denies(held)))
+        for name in sorted(bindings):
+            self.notes.append(f"a {_BINDING} names the policy {name}, which is not in the files")
+        try:
+            hooks, unread = webhooks.read_hooks((_VALIDATING, d) for d in docs if d.get("kind") == _VALIDATING)
+        except _ODD as exc:
+            hooks, unread = [], [f"a {_VALIDATING} cannot be read ({type(exc).__name__})"]
+        self.hooks = hooks
+        self.notes += unread
         self.openshift = any(str(d.get("apiVersion", "")).partition("/")[0] in _OPENSHIFT for d in docs)
-        #: Kyverno's own rules, as admission policies that decide the same, and those that cannot be written so
-        self.kyverno: list[tuple[kc.Compiled, list[Obj], list[Obj]]] = []
+        #: Kyverno's rules that cannot be written as an admission policy, with their kinds
         self.unwritten: list[tuple[str, list[str]]] = []
         self.excepted = {
             str(x.get("policyName")) for d in docs if d.get("kind") == "PolicyException"
@@ -205,32 +297,101 @@ class Guards:
         }  # fmt: skip
         #: Policies of engines that are not run here, and what each does
         self.others: list[tuple[guards.Policy, Obj]] = []
+        self.kyverno = False
         for d in docs:
             if kc.is_legacy(d):
-                said = guards.judge(d)
-                live = said is None or said.blocks is not False or not guards._not_ready(d)
-                for c in kc.compile_policy(d) if live else ():
-                    if c.objects:
-                        kc.skip_kinds(c.objects)
-                        self.kyverno.append((c, [o for o in c.objects if o["kind"] == _POLICY],
-                                             [o for o in c.objects if o["kind"] == _BINDING]))  # fmt: skip
-                    elif c.action == "Enforce":
-                        self.unwritten.append((f"Kyverno's {c.policy} / {c.rule}", c.kinds))
+                self.kyverno = True
+                self._compile(d)
             elif (p := guards.judge(d)) is not None and p.tool in (guards.KYVERNO, guards.GATEKEEPER):
                 self.others.append((p, d))
-        self.none = not (self.policies or self.kyverno or self.others or self.hooks or self.unwritten)
+        self.none = not (self.guards or self.kyverno or self.others or self.hooks)
+        self.kinds: dict[tuple[str, ...], _Asked] = {}
+        self.said: dict[tuple[Any, ...], Said] = {}
+
+    def _compile(self, d: Obj) -> None:
+        if guards._not_ready(d) or ap._get(d, "spec", "admission") is False:
+            return
+        try:
+            made = kc.compile_policy(d)
+        except _ODD as exc:
+            self.unwritten.append((f"Kyverno's {ap._name(d)} ({type(exc).__name__})", []))
+            return
+        for c in made:
+            who = f"Kyverno's {c.policy} / {c.rule}"
+            if c.objects:
+                kc.skip_kinds(c.objects)
+                held = [o for o in c.objects if o["kind"] == _BINDING]
+                for o in c.objects:
+                    if o["kind"] == _POLICY:
+                        self.guards.append(_Guard(who, o, held, c.action == "Enforce", c.policy))
+            elif c.action == "Enforce":
+                self.unwritten.append((who, c.kinds))
+
+    def _for(self, req: vap.Request) -> _Asked:
+        """The guards whose rules name this kind of request."""
+        where = vap.resource_of(req.about)
+        key = (req.operation, *map(str, where[:3]), req.subresource)
+        if key not in self.kinds:
+            held = []
+            for g in self.guards:
+                rules = ap._list(ap._get(g.policy, "spec", "matchConstraints", "resourceRules"))
+                nameless = [{k: v for k, v in r.items() if k != "resourceNames"} for r in rules if isinstance(r, dict)]
+                if any(vap._rule(r, req, where, True) is not False for r in nameless):
+                    held.append(g)
+            if req.operation == "CONNECT":
+                # The options of a connection have no labels, and an object selector then matches nothing.
+                held = [g for g in held if not g.objects]
+            self.kinds[key] = _Asked(held, self.hooks, any(g.by_space for g in held), any(g.by_user for g in held))
+        return self.kinds[key]
+
+    def escapes(self, req: vap.Request) -> list[Any]:
+        """The object selectors that a pod may slip by with other labels."""
+        asked = self._for(req)
+        return [x for g in asked.guards for x in g.objects] + [h.objects for h in asked.hooks if h.objects]
 
     def ask(self, req: vap.Request) -> Said:
+        asked = self._for(req)
+        namespaced = vap.resource_of(req.about)[3]
+        name = ap._ns(req.about) if namespaced else ""
+        space = req.namespace if namespaced else None
+        have = vap.space_labels(space) if space is not None else {}
+        chosen = tuple(vap.selects(x, have) for g in asked.guards for x in g.spaces)
+        chosen += tuple(vap.selects(h.namespaces, have) for h in asked.hooks if h.namespaces)
+        known = tuple(sorted((k, v) for k, v in have.items() if k != "kubernetes.io/metadata.name"))
+        place = name if asked.by_space or space is None or (self.kyverno and name in kc.KYVERNO_SKIPS) else ""
+        who = json.dumps(req.user, sort_keys=True, default=str) if asked.by_user else ""
+        text = json.dumps([_unplaced(x) for x in (req.object, req.old, req.parent)], sort_keys=True, default=str)
+        key = (req.operation, req.subresource, chosen, known, place, space is None, who, text)
+        if key not in self.said:
+            self.said[key] = self._ask(req, asked)
+        return self.said[key]
+
+    def _ask(self, req: vap.Request, asked: _Asked) -> Said:
         refused: list[str] = []
         told: list[str] = []
         why: list[str] = []
-        self._own(req, refused, told, why)
+        by_what_is_written = False
         if self._is_pod(req):
             self._pod_security(req, refused, told, why)
-        self._kyverno(req, refused, told, why)
-        self._rest(req, why)
-        if refused:
-            return Said(REFUSED, tuple(dict.fromkeys(refused)))
+            if refused:
+                return Said(REFUSED, tuple(refused))
+        heard = self._kyverno_is_asked(req, asked)
+        for g in asked.guards:
+            if g.kyverno and heard is False:
+                continue  # its webhook leaves this out, whatever its policies say
+            state, reason = self._one(g, req, heard)
+            if state == REFUSED and not g.written:
+                return Said(REFUSED, (g.who,))  # nothing takes that back
+            if state == REFUSED:
+                refused.append(g.who)
+                by_what_is_written = True
+            elif state == TOLD:
+                told.append(g.who)
+            elif state == UNKNOWN:
+                why.append(reason)
+        if by_what_is_written:
+            return Said(REFUSED, tuple(dict.fromkeys(refused)), ("written",))
+        self._rest(req, asked, heard, why)
         if why:
             return Said(UNKNOWN, (), tuple(dict.fromkeys(why)))
         return Said(TOLD, tuple(dict.fromkeys(told))) if told else Said(FREE)
@@ -239,20 +400,38 @@ class Guards:
     def _is_pod(req: vap.Request) -> bool:
         return req.target.get("kind") == "Pod" and req.subresource in ("", "ephemeralcontainers")
 
-    def _own(self, req: vap.Request, refused: list[str], told: list[str], why: list[str]) -> None:
-        d = vap.decide_all(self.policies, self.bindings, req, self.docs)
-        for v in d.violations:
-            name = f"{_POLICY} {v.policy}"
-            (refused if "Deny" in v.actions else told).append(name)
-        why += [f"{_POLICY} {x}" for x in d.unknown]
+    def _one(self, g: _Guard, req: vap.Request, heard: bool | None) -> tuple[str, str]:
+        """What one policy does with a request."""
+        try:
+            d = vap.decide(g.policy, g.bindings, req, self.docs)
+        except _ODD as exc:
+            return (UNKNOWN, f"{g.who} cannot be read ({type(exc).__name__})") if g.denies else (FREE, "")
+        if g.kyverno:
+            if d.outcome == "undetermined":
+                return (UNKNOWN, f"{g.who}: {(d.unknown or ['it cannot be told'])[0]}") if g.denies else (FREE, "")
+            if not d.violations:
+                return FREE, ""
+            if not g.denies:
+                return TOLD, ""
+            if heard is None:
+                return UNKNOWN, f"{g.who} refuses it, and whether Kyverno's webhook is asked is not in the files"
+            if ap._ns(req.about) in kc.KYVERNO_SKIPS:
+                return UNKNOWN, f"{g.who} refuses it, and Kyverno leaves that namespace out unless it is told otherwise"
+            if g.kyverno in self.excepted:
+                return UNKNOWN, f"{g.who} refuses it, and a PolicyException takes something out of that policy"
+            return REFUSED, ""
+        if any("Deny" in v.actions for v in d.violations):
+            return REFUSED, ""
+        if d.unknown and g.denies:
+            return UNKNOWN, f"{_POLICY} {d.unknown[0]}"
+        return (TOLD, "") if d.violations else (FREE, "")
 
     def _pod_security(self, req: vap.Request, refused: list[str], told: list[str], why: list[str]) -> None:
-        pod, name = req.target, ap._ns(req.target)
-        space = self.spaces.get(name)
-        if space is None:
-            why.append(f"the labels of namespace {name}, by which Pod Security goes, are not in the files")
+        pod = req.target
+        if req.namespace is None:
+            why.append(f"the labels of namespace {ap._ns(pod)}, by which Pod Security goes, are not in the files")
             return
-        labels = vap.labels(space)
+        labels = vap.labels(req.namespace)
         for mode, out in (("enforce", refused), ("audit", told), ("warn", told)):
             as_enforced = {
                 podsecurity.ENFORCE: labels.get(f"{podsecurity.PREFIX}{mode}", "privileged"),
@@ -268,51 +447,35 @@ class Guards:
                 state, reason = ("unknown" if len(broken) > 1 else "refused" if True in broken else "fine",
                                  "it goes by the version of the API server")  # fmt: skip
             if state == "refused":
-                out.append(f"Pod Security ({mode} {p.level}) of namespace {name}")
+                out.append(f"Pod Security ({mode} {p.level})")
             elif state == "unknown" and mode == "enforce":
-                why.append(f"Pod Security of namespace {name}: {reason}")
+                why.append(f"Pod Security ({mode} {p.level}): {reason}")
 
-    def _asked(self, req: vap.Request, hook: webhooks.Hook) -> bool | None:
+    def _asks(self, req: vap.Request, hook: webhooks.Hook) -> bool | None:
         """Whether the API server sends the request to a webhook."""
         group, _, resource, namespaced, _ = vap.resource_of(req.about)
-        name = ap._ns(req.about) if namespaced else None
-        space = self.spaces.get(name) if name else None
+        options = req.operation == "CONNECT"
+        if options and hook.objects:
+            return False
         return webhooks.matches(
             hook, req.operation, group, f"{resource}/{req.subresource}" if req.subresource else resource,
-            namespace=name, namespace_labels=vap.labels(space) if space is not None else None,
-            labels=vap.labels(req.target),
+            namespace=ap._ns(req.about) if namespaced else None,
+            namespace_labels=vap.labels(req.namespace) if req.namespace is not None else None,
+            labels={} if options else vap.labels(req.target),
         )  # fmt: skip
 
-    def _kyverno(self, req: vap.Request, refused: list[str], told: list[str], why: list[str]) -> None:
-        kind, name = str(req.about.get("kind")), ap._ns(req.about)
-        if not self.kyverno and not self.unwritten:
-            return
-        asked = [self._asked(req, h) for h in self.hooks if h.kyverno]
-        if set(asked) == {False}:
-            return  # its webhook leaves this out, whatever its policies say
-        for c, policies, bindings in self.kyverno:
-            d = vap.decide_all(policies, bindings, req, self.docs)
-            who = f"Kyverno's {c.policy} / {c.rule}"
-            if d.outcome == "undetermined" and c.action == "Enforce":
-                why.append(f"{who}: {d.unknown[0] if d.unknown else 'it cannot be told'}")
-            elif d.violations and c.action != "Enforce":
-                told.append(who)
-            elif d.violations:
-                if True not in asked:
-                    why.append(f"{who} refuses it, and whether Kyverno's webhook is asked is not in the files")
-                elif name in kc.KYVERNO_SKIPS:
-                    why.append(f"{who} refuses it, and Kyverno leaves namespace {name} out unless it is told otherwise")
-                elif c.policy in self.excepted:
-                    why.append(f"{who} refuses it, and a PolicyException takes something out of that policy")
-                else:
-                    refused.append(who)
-        for who, kinds in self.unwritten:
+    def _kyverno_is_asked(self, req: vap.Request, asked: _Asked) -> bool | None:
+        if not self.kyverno:
+            return None
+        held = {self._asks(req, h) for h in asked.hooks if h.kyverno}
+        return True if True in held else False if held == {False} else None
+
+    def _rest(self, req: vap.Request, asked: _Asked, heard: bool | None, why: list[str]) -> None:
+        """What the files show to be asked and nobody here can answer for."""
+        kind = str(req.about.get("kind"))
+        for who, kinds in self.unwritten if heard is not False else ():
             if not kinds or {kind, "*", "Pod"} & {k.rpartition("/")[2] for k in kinds}:
                 why.append(f"{who} is for this kind, and what it does cannot be told here")
-
-    def _rest(self, req: vap.Request, why: list[str]) -> None:
-        kind = str(req.about.get("kind"))
-        gatekeeper = [(p, d) for p, d in self.others if p.tool == guards.GATEKEEPER]
         for p, d in self.others:
             if p.blocks is False:
                 continue
@@ -320,15 +483,50 @@ class Guards:
                      for k in ap._list(m.get("kinds"))]  # fmt: skip
             if p.tool == guards.KYVERNO or not kinds or {kind, "*"} & set(kinds):
                 why.append(f"{p.tool}'s {p.name} may refuse it: its rules are not run here")
-        for h in self.hooks:
-            if h.kyverno and (self.kyverno or self.unwritten or any(p.tool == guards.KYVERNO for p, _ in self.others)):
+        theirs = {p.tool for p, _ in self.others}
+        for h in asked.hooks:
+            if h.kyverno and (self.kyverno or guards.KYVERNO in theirs):
                 continue  # its policies are in the files, and were asked
-            if gatekeeper and "gatekeeper" in h.config:
+            if guards.GATEKEEPER in theirs and "gatekeeper" in h.config:
                 continue
-            if self._asked(req, h) is not False:
+            if self._asks(req, h) is not False:
                 why.append(f"{h.label} is asked, and what it refuses is not in the files")
         if self.openshift and self._is_pod(req):
             why.append("OpenShift's security context constraints decide as well, and are not judged here")
+
+
+def _denies(bindings: Sequence[Obj]) -> bool:
+    held = [ap._get(b, "spec", "validationActions") for b in bindings]
+    return any(not isinstance(x, list) or not x or "Deny" in x for x in held)
+
+
+def _unplaced(o: Obj | None) -> Any:
+    """An object without its namespace, which is said apart."""
+    if o is None or not isinstance(o.get("metadata"), dict):
+        return o
+    return {**o, "metadata": {k: v for k, v in o["metadata"].items() if k != "namespace"}}
+
+
+def _slip(labels: dict[str, str], selectors: Sequence[Any]) -> dict[str, str]:
+    """Labels that as few of the selectors as can be match."""
+    out = dict(labels)
+    for sel in selectors:
+        if not isinstance(sel, dict) or vap.selects(sel, out) is not True:
+            continue
+        exact = sel.get("matchLabels")
+        for e in ap._list(sel.get("matchExpressions")) if not exact else ():
+            key, values = str(ap._get(e, "key")), ap._list(ap._get(e, "values"))
+            match ap._get(e, "operator"):
+                case "DoesNotExist":
+                    out[key] = "true"
+                case "NotIn" if values:
+                    out[key] = str(values[0])
+                case _:
+                    out.pop(key, None)
+            break
+        if isinstance(exact, dict) and exact:
+            out.pop(next(iter(exact)), None)
+    return out
 
 
 # ------------------------------------------------------------------------------------------------- the moves
@@ -344,13 +542,13 @@ class Move:
     weight: int
     state: str
     said: list[str] = field(default_factory=list)
-    #: The namespaces it is open in, where it is asked about in several
+    #: The namespaces that is so in, where it is asked about in several
     where: list[str] = field(default_factory=list)
 
 
 @dataclass
-class _Asked:
-    """What came of all that was tried in one namespace."""
+class _Came:
+    """What came of all that was tried for one thing."""
 
     state: str
     said: str
@@ -358,7 +556,7 @@ class _Asked:
 
 
 class _World:
-    def __init__(self, files: Sequence[tuple[str, Sequence[Document]]]) -> None:
+    def __init__(self, files: Sequence[tuple[str, Sequence[Document]]], keep: bool = False) -> None:
         self.read = onenode._Reading(files)
         self.docs = [d.data for _, held in files for d in held if isinstance(d.data, dict) and d.data.get("kind")]
         # The API server is as new as its newest node, or newer.
@@ -366,85 +564,83 @@ class _World:
         self.cluster = self.read.cluster()
         self.pods: dict[str, list[Obj]] = defaultdict(list)
         self.of: dict[tuple[str, str], list[Obj]] = defaultdict(list)
+        held: set[Account] = set()
         for d in self.docs:
             self.of[str(d["kind"]), ap._ns(d)].append(d)
+            if d["kind"] == "ServiceAccount":
+                held.add((ap._ns(d), ap._name(d)))
             if d["kind"] == "Pod" and not policy_ready._over(d) and _like(d) is not None:
                 self.pods[ap._ns(d)].append(d)
+                held.add((ap._ns(d), _runs_as(d)))
+            if d["kind"] in ("ClusterRoleBinding", "RoleBinding"):
+                held |= {(str(x.get("namespace") or ap._ns(d)), str(x.get("name"))) for x in ap._list(d.get("subjects"))
+                         if isinstance(x, dict) and x.get("kind") == "ServiceAccount"}  # fmt: skip
+        self.accounts: dict[str, list[str]] = defaultdict(list)
+        for ns, name in sorted(held):
+            self.accounts[ns].append(name)
+        self.spaces = sorted({*self.guards.spaces, *self.pods, *self.accounts})
         self.takes = functools.cache(self._takes)
-        self.grants = functools.cache(lambda a: ap.grants_of(self.read.inv, *a)[0])
-        self.bases = functools.cache(self._bases)
-        self.tried: list[tuple[vap.Request, Said]] = []
+        self.grants = functools.cache(lambda a: ap.grants_of(self.read.inv, *a))
+        self.strong = functools.cache(lambda ns: [n for n in self.accounts[ns] if self.takes((ns, n))])
+        self.asked = 0
+        #: Every request with its answer, for whoever wants to hold them to a cluster
+        self.tried: list[tuple[vap.Request, Said]] | None = [] if keep else None
 
     def ask(self, req: vap.Request) -> Said:
         said = self.guards.ask(req)
-        self.tried.append((req, said))
+        self.asked += 1
+        if self.tried is not None:
+            self.tried.append((req, said))
         return said
 
-    def request(self, o: Obj, user: Obj, operation: str = "CREATE", **more: Any) -> vap.Request:
-        about = more.get("parent") or o
+    def request(self, o: Obj | None, user: Obj, operation: str = "CREATE", space: Obj | None = None,
+                **more: Any) -> vap.Request:  # fmt: skip
+        about: Obj = more.get("parent") or (o if o is not None else more.get("old")) or {}
         namespaced = vap.resource_of(about)[3]
-        return vap.Request(o, operation=operation, user=user,
-                           namespace=self.guards.spaces.get(ap._ns(about)) if namespaced else None, **more)  # fmt: skip
+        place = (space or self.guards.spaces.get(ap._ns(about))) if namespaced else None
+        return vap.Request(o, operation=operation, user=user, namespace=place, **more)
 
-    def rights(self, a: Account, ns: str) -> list[ap.Grant]:
-        """All that an account holds in one namespace, or for "" in all of them."""
-        return [g for g in self.grants(a) if g.cluster or (ns and g.namespace == ns)]
-
-    def may(self, a: Account, ns: str, group: str, *resources: str) -> tuple[set[str], set[str]]:
-        """The verbs it holds over a resource there, and the names it is limited to, or none."""
-        verbs: set[str] = set()
+    def may(self, a: Account, ns: str, group: str, resource: str, *verbs: str) -> set[str] | None:
+        """The names that an account may do this to in one namespace, or for "" in all of them; an empty set is all of
+        them, and None is nobody. A create names nothing yet, so a rule with names gives none."""
         names: set[str] = set()
-        free = False
-        for g in self.rights(a, ns):
-            groups, res, only = (ap._strs(g.rule.get(k)) for k in ("apiGroups", "resources", "resourceNames"))
-            if groups & {group, "*"} and any(resource_matches(res, r) for r in resources):
-                verbs |= ap._strs(g.rule.get("verbs"))
-                names |= only
-                free = free or not only
-        return verbs, set() if free else names
+        found = False
+        for g in self.grants(a)[0]:
+            if not (g.cluster or (ns and g.namespace == ns)):
+                continue
+            groups, res, held, only = (ap._strs(g.rule.get(k))
+                                       for k in ("apiGroups", "resources", "verbs", "resourceNames"))  # fmt: skip
+            if not groups & {group, "*"} or not resource_matches(res, resource):
+                continue
+            hit = verbs if "*" in held else [v for v in verbs if v in held]
+            if not hit or (only and set(hit) <= {"create"} and "/" not in resource):
+                continue
+            if not only:
+                return set()
+            names |= only
+            found = True
+        return names if found else None
 
     def _takes(self, a: Account) -> str:
-        """How an account takes the cluster, or ""."""
+        """How an account takes the cluster or reads all its Secrets, or ""."""
         chain, _ = self.cluster.takes(a)
-        return chain[0][1].does if chain and not chain[-1][1].secrets else ""
+        return chain[0][1].does if chain else ""
 
-    def strong(self, ns: str, but: Account | None) -> list[Account]:
-        held = [(ns, ap._name(o)) for o in self.of["ServiceAccount", ns]]
-        return [a for a in held if a != but and self.takes(a)][:_BASES]
-
-    def _bases(self, ns: str) -> list[Obj]:
-        """Pods that somebody could make in the namespace: a plain one, and some like those that run there."""
-        near = [p for held in ([self.pods[ns]] if self.pods[ns] else self.pods.values()) for p in held]
-        images = [str(c["image"]) for p in near for c in ap._list(ap._get(p, "spec", "containers"))
-                  if isinstance(c, dict) and c.get("image")]  # fmt: skip
-        out = [_plain(ns, images[0] if images else _IMAGE)]
+    def bases(self, ns: str) -> Iterator[Obj]:
+        """Pods that somebody could make in the namespace: a plain one, and then some like those that run there."""
+        yield _plain(ns)
         seen: set[str] = set()
         for p in self.pods[ns]:
             made = _like(p)
             key = json.dumps(ap._get(made or {}, "metadata", "labels"), sort_keys=True, default=str)
-            if made is not None and key not in seen and len(out) < _BASES:
+            if made is not None and key not in seen and len(seen) < _SHOWN:
                 seen.add(key)
-                out.append(made)
-        return out
+                yield made
 
 
-def _creators(grants: Iterable[ap.Grant]) -> tuple[bool, list[str], list[str]]:
-    """Whether the rules let somebody create pods, and the kinds with a template they may create, and only change."""
-    pods, creates, changes = False, [], []
-    for g in grants:
-        groups, res, verbs = (ap._strs(g.rule.get(k)) for k in ("apiGroups", "resources", "verbs"))
-        if g.rule.get("resourceNames") and not verbs & {"*", "update", "patch"}:
-            continue
-        create = bool(verbs & {"*", "create"})
-        if groups & {"", "*"} and resource_matches(res, "pods") and create:
-            pods = True
-        for group, resource, kind, _ in onenode._TEMPLATES:
-            if groups & {group, "*"} and resource_matches(res, resource) and kind in vap.POD_OWNERS:
-                if create:
-                    creates.append(kind)
-                elif verbs & {"update", "patch"}:
-                    changes.append(kind)
-    return pods, list(dict.fromkeys(creates)), [k for k in dict.fromkeys(changes) if k not in creates]
+def _runs_as(pod: Obj) -> str:
+    spec = pod["spec"]
+    return str(spec.get("serviceAccountName") or spec.get("serviceAccount") or "default")
 
 
 _API = {"Job": "batch/v1", "CronJob": "batch/v1", "ReplicationController": "v1"}
@@ -469,19 +665,14 @@ def _carrier(kind: str, pod: Obj) -> Obj:
             "metadata": {"name": "tools", "namespace": ap._ns(pod), **copy.deepcopy(about)}, "spec": held}  # fmt: skip
 
 
-def _through(w: _World, o: Obj, user: Obj, operation: str = "CREATE", old: Obj | None = None) -> Said:
-    """What the guards do with a workload, and with all that its controllers make of it on the way to a pod."""
-    return _together(_made(w, o, [w.ask(w.request(o, user, operation, old=old))]))
-
-
-def _made(w: _World, o: Obj, states: list[Said], only: tuple[str, ...] = ()) -> list[Said]:
-    """And what they do with all that the controllers make of it, or with these kinds alone."""
+def _made(w: _World, o: Obj, states: list[Said], only: tuple[str, ...] = (), space: Obj | None = None) -> list[Said]:
+    """What the guards do with all that the controllers make of a workload, or with these kinds alone."""
     todo = [o]
     while todo and (not states or states[-1].state != REFUSED):
         for made, by in policy_ready._made_by(todo.pop()):
             todo.append(made)
             if not only or made["kind"] in only:
-                states.append(w.ask(w.request(made, policy_ready._by(by))))
+                states.append(w.ask(w.request(made, policy_ready._by(by), space=space)))
                 if states[-1].state == REFUSED:
                     break
     return states
@@ -491,84 +682,156 @@ def _together(states: Sequence[Said]) -> Said:
     """Several requests that all have to be let in: refused when one is, and only as open as the strictest."""
     for state in (REFUSED, UNKNOWN, TOLD):
         if held := [s for s in states if s.state == state]:
-            return Said(state, tuple(dict.fromkeys(b for s in held for b in s.by)),
-                        tuple(dict.fromkeys(x for s in held for x in s.why)))  # fmt: skip
+            firm = [s for s in held if not s.why] if state == REFUSED else []
+            return firm[0] if firm else Said(state, tuple(dict.fromkeys(b for s in held for b in s.by)),
+                                             tuple(dict.fromkeys(x for s in held for x in s.why)))  # fmt: skip
     return Said(FREE)
 
 
-def _pods_in(w: _World, ns: str, own: Account) -> _Asked:
-    """What somebody gets who may make pods in a namespace."""
+_Path = tuple[str, Callable[[Obj], Said]]
+
+
+def _paths(w: _World, own: Account, ns: str, right: str, space: Obj | None) -> list[_Path]:
+    """The ways the account may bring a pod into a namespace. ``right`` is the namespace that its roles are asked for,
+    and "" for one that is not there yet."""
     user = _user(own)
-    pods, creates, changes = _creators(w.rights(own, ns))
+    out: list[_Path] = []
 
-    def ways(pod: Obj) -> Iterator[tuple[str, Said]]:
-        if pods:
-            yield "", w.ask(w.request(pod, user))
-        for kind in creates[:1]:
-            yield f", through a {kind}", _through(w, _carrier(kind, pod), user)
-        for kind in changes if not (pods or creates) else ():
-            for old in w.of[kind, ns][:_BASES]:
-                new = copy.deepcopy(old)
-                at: Any = new
-                for k in vap.POD_OWNERS[kind]:
-                    at = at.get(k) if isinstance(at, dict) else None
-                if isinstance(at, dict):
-                    at["spec"] = pod["spec"]
-                    yield f", by changing {kind} {ap._name(old)}", _through(w, new, user, "UPDATE", old)
+    def through(kind: str) -> Callable[[Obj], Said]:
+        def go(pod: Obj) -> Said:
+            o = _carrier(kind, pod)
+            return _together(_made(w, o, [w.ask(w.request(o, user, space=space))], space=space))
 
-    best: list[tuple[str, str, Said]] = []
-    harmless: list[Said] = []
+        return go
+
+    def changed(old: Obj) -> Callable[[Obj], Said]:
+        def go(pod: Obj) -> Said:
+            new = copy.deepcopy(old)
+            at: Any = new
+            for k in vap.POD_OWNERS[str(old["kind"])]:
+                at = at.get(k) if isinstance(at, dict) else None
+            if not isinstance(at, dict):
+                return Said(UNKNOWN, (), ("it has no template",))
+            about = at.get("metadata")
+            kept = {**(about if isinstance(about, dict) else {})}
+            kept["labels"] = {**(vap.meta(pod).get("labels") or {}), **(kept.get("labels") or {})}
+            at.update(metadata=kept, spec=pod["spec"])
+            first = w.ask(w.request(new, user, "UPDATE", old=old, space=space))
+            return _together(_made(w, new, [first], space=space))
+
+        return go
+
+    if w.may(own, right, "", "pods", "create") is not None:
+        out.append(("", lambda pod: w.ask(w.request(pod, user, space=space))))
+    for group, resource, kind, _ in onenode._TEMPLATES:
+        if kind not in vap.POD_OWNERS:
+            continue
+        if w.may(own, right, group, resource, "create") is not None:
+            out.append((f", through a {kind}", through(kind)))
+        names = w.may(own, right, group, resource, "update", "patch")
+        if names is not None and kind != "Job":  # whose template nobody can change
+            for old in [o for o in w.of[kind, ns] if not names or ap._name(o) in names][:_SHOWN]:
+                out.append((f", by changing {kind} {ap._name(old)}", changed(old)))
+    return out
+
+
+def _token_pods(base: Obj, name: str) -> Iterator[Obj]:
+    """An ordinary pod that holds the token of an account, in the two ways there are."""
+    for mounted in (True, False):
+        pod = copy.deepcopy(base)
+        spec = pod["spec"]
+        spec.update(serviceAccountName=name, automountServiceAccountToken=mounted)
+        spec.pop("serviceAccount", None)
+        if not mounted:
+            token = {"serviceAccountToken": {"path": "token", "expirationSeconds": 3600}}
+            spec["volumes"] = [*(spec.get("volumes") or []), {"name": "token", "projected": {"sources": [token]}}]
+            box = spec["containers"][0]
+            box["volumeMounts"] = [*(box.get("volumeMounts") or []), {"name": "token", "mountPath": "/token"}]
+        yield pod
+
+
+def _pods_in(w: _World, ns: str, own: Account, right: str, space: Obj | None = None) -> _Came:
+    """What somebody gets who may make pods in a namespace."""
+    paths = _paths(w, own, ns, right, space)
+    if not paths:
+        return _Came(UNKNOWN, "it may only change what is there, and nothing that it could change is in the files")
+    told: list[tuple[str, Said]] = []
+    tries = 0
+    by: dict[str, None] = {}
+    harmless: dict[str, None] = {}
+    entered = False
+    user = _user(own)
     for base in w.bases(ns):
-        plain = [s for _, s in ways(base)]
-        if not plain:
-            return _Asked(UNKNOWN, "it may only change workloads, and none of that kind is in the files")
-        harmless += plain
-        if {s.state for s in plain} == {REFUSED}:
-            continue  # nobody gets even this one in
-        usual = {b for s in plain for b in s.by}
-        for a in w.strong(ns, own):
-            pod = copy.deepcopy(base)
-            pod["spec"].update(serviceAccountName=a[1], serviceAccount=a[1], automountServiceAccountToken=True)
-            for how, s in ways(pod):
-                best.append((f"an ordinary pod that runs as {a[0]}/{a[1]}, which {w.takes(a)}", how, s))
-                if s.state == FREE:
-                    return _Asked(FREE, f"{best[-1][0]}{how}")
-        for what, trick in _TRICKS:
-            pod = copy.deepcopy(base)
-            trick(pod["spec"])
-            for how, s in ways(pod):
-                same = s.state == TOLD and set(s.by) <= usual  # it says that of a harmless pod too
-                best.append((f"a pod with {what}", how, Said(FREE) if same else s))
-                if best[-1][2].state == FREE:
-                    return _Asked(FREE, f"{best[-1][0]}{how}")
-    if not best:
-        by = tuple(dict.fromkeys(b for s in harmless for b in s.by))
-        return _Asked(UNKNOWN, f"{', '.join(by[:3])} refuses the harmless pods too that were tried, so whether it is "
-                      "the danger that is refused is not known", by)  # fmt: skip
+        slip = _slip(vap.labels(base), w.guards.escapes(w.request(base, user, space=space)))
+        other = copy.deepcopy(base)
+        other["metadata"]["labels"] = slip
+        for b in [base, other] if slip != vap.labels(base) else [base]:
+            for how, go in paths:
+                plain = go(b)
+                if plain.state == REFUSED:
+                    harmless.update(dict.fromkeys(plain.by))
+                    continue  # nobody gets even this one in by that
+                entered = True
+                for name in w.strong(ns):
+                    if (ns, name) == own:
+                        continue
+                    what = f"an ordinary pod that runs as {ns}/{name}, which {w.takes((ns, name))}{how}"
+                    for pod in _token_pods(b, name):
+                        s = go(pod)
+                        tries += 1
+                        if s.state == FREE:
+                            return _Came(FREE, what)
+                        by.update(dict.fromkeys(s.by))
+                        told.append((what, s))
+                for what, trick in _TRICKS:
+                    pod = copy.deepcopy(b)
+                    trick(pod["spec"])
+                    s = go(pod)
+                    tries += 1
+                    # What says of a harmless pod the same says nothing of the danger.
+                    if s.state == FREE or (s.state == TOLD and set(s.by) <= set(plain.by)):
+                        return _Came(FREE, what + how)
+                    by.update(dict.fromkeys(s.by))
+                    if s.state != REFUSED or s.why:
+                        told.append((what + how, s))
+        if entered:
+            break  # those that run there are only for where a plain one is refused
+    if not entered:
+        return _Came(UNKNOWN, f"{', '.join([*harmless][:3])} refuses the harmless pods too that were tried, so whether "
+                     "it is the danger that is refused is not known", tuple(harmless))  # fmt: skip
     for state in (TOLD, UNKNOWN):
-        for what, how, s in best:
+        for what, s in told:
             if s.state == state:
-                return _Asked(state, f"{what}{how}" + (f": {s.why[0]}" if s.why else ""), s.by)
-    by = tuple(dict.fromkeys(b for *_, s in best for b in s.by))
-    return _Asked(REFUSED, f"all {len(best)} pods that were tried", by)
+                return _Came(state, what + (f": {s.why[0]}" if s.why else ""), s.by)
+    for what, s in told:
+        if s.why:
+            return _Came(UNKNOWN, f"{what}: {', '.join(s.by[:3])} refuses it, and goes by what whoever makes the pod "
+                         "writes, such as its labels, its name or its image")  # fmt: skip
+    return _Came(REFUSED, f"all {tries} pods that were tried", tuple(by))
 
 
-def _first(w: _World, tries: Iterable[tuple[str, vap.Request]], nothing: str) -> _Asked:
+def _first(w: _World, tries: Iterable[tuple[str, vap.Request]], nothing: str) -> _Came:
     """The way of least resistance among requests of which one is enough."""
     held = []
     for what, req in tries:
         s = w.ask(req)
         if s.state == FREE:
-            return _Asked(FREE, what)
+            return _Came(FREE, what)
         held.append((what, s))
-    for state in (TOLD, UNKNOWN, REFUSED):
+    for state in (TOLD, UNKNOWN):
         for what, s in held:
             if s.state == state:
-                return _Asked(state, what + (f": {s.why[0]}" if s.why else ""), s.by)
-    return _Asked(UNKNOWN, nothing)
+                return _Came(state, what + (f": {s.why[0]}" if s.why else ""), s.by)
+    for what, s in held:
+        if s.why:
+            return _Came(UNKNOWN, f"{what}: {', '.join(s.by[:3])} refuses it, and goes by what whoever asks writes")
+    if not held:
+        return _Came(UNKNOWN, nothing)
+    more = f" and {len(held) - 1} more like it" if len(held) > 1 else ""
+    return _Came(REFUSED, held[0][0] + more, tuple(dict.fromkeys(b for _, s in held for b in s.by)))
 
 
-def _cluster_scoped(kind: str, api: str, name: str, **more: Any) -> Obj:
+def _whole(kind: str, api: str, name: str, **more: Any) -> Obj:
     return {"apiVersion": api, "kind": kind, "metadata": {"name": name}, **more}
 
 
@@ -576,88 +839,219 @@ def _options(kind: str, **more: Any) -> Obj:
     return {"apiVersion": "v1", "kind": kind, **more}
 
 
-def _right(w: _World, cap: ap.Capability, own: Account, ns: str) -> _Asked | None:
-    """What the guards do with the use of a right in one namespace ("": the whole cluster), or None where the right is
-    not one of those that are asked about."""
-    user, name = _user(own), cap.name
-    spaces = [ns] if ns else sorted(w.guards.spaces) or sorted(w.pods)
-    some = "no pod that it could use is in the files"
+#: Connections to a pod: the subresource, the verbs that open one, its options, and what it is called
+_INTO: tuple[tuple[str, tuple[str, ...], Obj, str], ...] = (
+    ("exec", ("create", "get"), _options("PodExecOptions", command=["sh"], stdin=True, stdout=True, tty=True),
+     "a command in"),
+    ("attach", ("create", "get"), _options("PodAttachOptions", stdin=True, stdout=True, tty=True),
+     "a terminal at the program of"),
+)  # fmt: skip
+_PAST: tuple[tuple[str, tuple[str, ...], Obj, str], ...] = (
+    ("portforward", ("create", "get"), _options("PodPortForwardOptions", ports=[8080]), "a connection to"),
+    ("proxy", ("get", "create", "update", "patch", "delete"), _options("PodProxyOptions", path="/"), "a request to"),
+)
 
-    def pods(*resources: str) -> list[Obj]:
-        only = w.may(own, ns, "", *resources)[1]
-        return [p for s in spaces for p in w.pods[s] if not only or ap._name(p) in only]
 
-    if name.startswith("escalate, bind"):
-        for resource in ("users", "groups", "serviceaccounts"):
-            if w.may(own, ns, "", resource)[0] & {"impersonate", "*"}:
-                return _Asked(UNSEEN, "acting as somebody else")
-        verbs = w.may(own, ns, _RBAC, "clusterroles", "roles")[0]
-        me = [{"kind": "ServiceAccount", "name": own[1], "namespace": own[0]}]
-        role = {"apiGroup": _RBAC, "kind": "ClusterRole", "name": "cluster-admin"}
-        bind = _cluster_scoped("RoleBinding" if ns else "ClusterRoleBinding", f"{_RBAC}/v1", "tools", roleRef=role,
-                               subjects=me)  # fmt: skip
-        if ns:
-            bind["metadata"]["namespace"] = ns
-        tries = [("a binding of itself to cluster-admin", w.request(bind, user))] if verbs & {"bind", "*"} else []
-        for g in w.rights(own, ns) if verbs & {"escalate", "*"} else ():
-            kind, _, held = g.role_ref.partition("/")
-            for old in (o for o in w.docs if o["kind"] == kind and ap._name(o) == held.rpartition("/")[2]):
-                more = {**old, "rules": [{"apiGroups": ["*"], "resources": ["*"], "verbs": ["*"]}]}
-                tries.append((f"every right for its own {g.role_ref}", w.request(more, user, "UPDATE", old=old)))
-        return _first(w, tries, "its own role is not in the files")
-    if name.startswith("exec into pods") or name == ap.EXEC_BY_GET:
-        return _first(w, ((f"a command in pod {ap._ns(p)}/{ap._name(p)}", w.request(
-            _options("PodExecOptions", command=["sh"], stdin=True, stdout=True, tty=True), user, "CONNECT",
-            subresource="exec", parent=p)) for p in pods("pods/exec", "pods/attach")), some)  # fmt: skip
-    if name == ap.RELAY:
-        return _first(w, ((f"a connection to pod {ap._ns(p)}/{ap._name(p)}", w.request(
-            _options("PodPortForwardOptions", ports=[8080]), user, "CONNECT", subresource="portforward",
-            parent=p)) for p in pods("pods/portforward", "pods/proxy", "services/proxy")), some)  # fmt: skip
-    if name.startswith("kubelet API"):
-        return _first(w, ((f"the kubelet of node {ap._name(n)}", w.request(
-            _options("NodeProxyOptions", path="pods"), user, "CONNECT", subresource="proxy", parent=n))
-            for n in w.of["Node", ap._ns({"kind": "Node"})] or [o for o in w.docs if o["kind"] == "Node"]),
-            "no node is in the files")  # fmt: skip
-    if name.startswith("add containers"):
+class _Rights:
+    """The use of the rights of one account in one namespace, or for "" in all of them."""
 
-        def added() -> Iterator[tuple[str, vap.Request]]:
-            for p in pods("pods/ephemeralcontainers"):
+    def __init__(self, w: _World, own: Account, ns: str) -> None:
+        self.w, self.own, self.ns, self.user = w, own, ns, _user(own)
+        self.spaces = [ns] if ns else w.spaces
+
+    def _pods(self, names: set[str]) -> list[Obj]:
+        """The pods it could use, those with a strong account first."""
+        held = [p for s in self.spaces for p in self.w.pods[s] if not names or ap._name(p) in names]
+        return sorted(held, key=lambda p: not self.w.takes((ap._ns(p), _runs_as(p))))
+
+    def _called(self, p: Obj) -> str:
+        account = (ap._ns(p), _runs_as(p))
+        does = self.w.takes(account)
+        return f"pod {ap._ns(p)}/{ap._name(p)}" + (f", which runs as {account[1]} and {does}" if does else "")
+
+    def connect(self, ways: Sequence[tuple[str, tuple[str, ...], Obj, str]]) -> _Came:
+        def tries() -> Iterator[tuple[str, vap.Request]]:
+            for sub, verbs, options, what in ways:
+                names = self.w.may(self.own, self.ns, "", f"pods/{sub}", *verbs)
+                for p in self._pods(names) if names is not None else ():
+                    yield f"{what} {self._called(p)}", self.w.request(options, self.user, "CONNECT", subresource=sub,
+                                                                      parent=p)  # fmt: skip
+            names = self.w.may(self.own, self.ns, "", "services/proxy", *_PAST[1][1]) if ways is _PAST else None
+            for s in self.spaces if names is not None else ():
+                for o in self.w.of["Service", s]:
+                    if not names or ap._name(o) in names:
+                        yield f"a request to Service {s}/{ap._name(o)}", self.w.request(
+                            _options("ServiceProxyOptions", path="/"), self.user, "CONNECT", subresource="proxy",
+                            parent=o)  # fmt: skip
+
+        return _first(self.w, tries(), "nothing that it could connect to is in the files")
+
+    def kubelets(self) -> _Came:
+        names = self.w.may(self.own, self.ns, "", "nodes/proxy", "get", "create") or set()
+        nodes = [o for o in self.w.docs if o["kind"] == "Node" and (not names or ap._name(o) in names)]
+        return _first(self.w, ((f"the kubelet of node {ap._name(n)}", self.w.request(
+            _options("NodeProxyOptions", path="pods"), self.user, "CONNECT", subresource="proxy", parent=n))
+            for n in nodes), "no node is in the files")  # fmt: skip
+
+    def added(self) -> _Came:
+        """A container that is added to a running pod has its account and its volumes, however harmless it is."""
+        names = self.w.may(self.own, self.ns, "", "pods/ephemeralcontainers", "patch", "update")
+
+        def tries() -> Iterator[tuple[str, vap.Request]]:
+            for p in self._pods(names or set()):
+                for what, context in (("an ordinary", _harmless()), ("a privileged", {"privileged": True})):
+                    new = copy.deepcopy(p)
+                    box = {"name": "tools", "image": str(ap._get(p["spec"]["containers"][0], "image") or _IMAGE),
+                           "securityContext": context}  # fmt: skip
+                    new["spec"]["ephemeralContainers"] = [*ap._list(new["spec"].get("ephemeralContainers")), box]
+                    req = self.w.request(new, self.user, "UPDATE", old=p, subresource="ephemeralcontainers")
+                    yield f"{what} container in {self._called(p)}", req
+
+        return _first(self.w, tries(), "no pod that it could use is in the files")
+
+    def images(self) -> _Came:
+        """Other code in a pod that runs: all that may be changed in one is its image."""
+        names = self.w.may(self.own, self.ns, "", "pods", "update", "patch")
+
+        def tries() -> Iterator[tuple[str, vap.Request]]:
+            for p in self._pods(names or set()):
                 new = copy.deepcopy(p)
-                box = {"name": "tools", "image": _IMAGE, "securityContext": {"privileged": True}}
-                new["spec"]["ephemeralContainers"] = [*(new["spec"].get("ephemeralContainers") or []), box]
-                yield (f"a privileged container in pod {ap._ns(p)}/{ap._name(p)}",
-                       w.request(new, user, "UPDATE", old=p, subresource="ephemeralcontainers"))  # fmt: skip
+                new["spec"]["containers"][0]["image"] = _IMAGE
+                yield f"another image in {self._called(p)}", self.w.request(new, self.user, "UPDATE", old=p)
 
-        return _first(w, added(), some)
-    only = w.may(own, ns, "", "serviceaccounts/token")[1] if name.startswith("mint tokens") else set()
-    accounts = [(s, ap._name(o)) for s in spaces for o in w.of["ServiceAccount", s] if not only or ap._name(o) in only]
-    accounts.sort(key=lambda a: (not w.takes(a), a))
-    if name.startswith("mint tokens"):
-        body = {"apiVersion": "authentication.k8s.io/v1", "kind": "TokenRequest", "spec": {"audiences": []}}
-        return _first(w, ((f"a token of {s}/{n}", w.request(body, user, subresource="token", parent={
-            "apiVersion": "v1", "kind": "ServiceAccount", "metadata": {"name": n, "namespace": s}}))
-            for s, n in accounts), "no ServiceAccount that it could use is in the files")  # fmt: skip
-    if name.startswith("mint long-lived"):
-        return _first(w, ((f"a token Secret of {s}/{n}", w.request({
-            "apiVersion": "v1", "kind": "Secret", "type": "kubernetes.io/service-account-token", "metadata": {
-                "name": "tools", "namespace": s, "annotations": {"kubernetes.io/service-account.name": n}}}, user))
-            for s, n in accounts), "no ServiceAccount that it could use is in the files")  # fmt: skip
-    if name.startswith("create PersistentVolumes"):
-        volume = _cluster_scoped("PersistentVolume", "v1", "tools", spec={
-            "capacity": {"storage": "1Gi"}, "accessModes": ["ReadWriteOnce"], "hostPath": {"path": "/"},
-            "persistentVolumeReclaimPolicy": "Retain", "storageClassName": "tools"})  # fmt: skip
-        return _first(w, [("a volume of a node's root directory", w.request(volume, user))], "")
-    if name.startswith("control admission webhooks"):
+        return _first(self.w, tries(), "no pod that it could change is in the files")
+
+    def bindings(self) -> _Came | None:
+        """Rights that it gives itself, or None where it lacks what that takes."""
+        w, own, ns = self.w, self.own, self.ns
+        for resource in ("users", "groups", "serviceaccounts"):
+            if w.may(own, ns, "", resource, "impersonate") is not None:
+                return _Came(UNSEEN, "acting as somebody else")
+        kind, resource = ("RoleBinding", "rolebindings") if ns else ("ClusterRoleBinding", "clusterrolebindings")
+        names = w.may(own, ns, _RBAC, "clusterroles", "bind")
+        tries: list[tuple[str, vap.Request]] = []
+        if names is not None and w.may(own, ns, _RBAC, resource, "create") is not None:
+            me = [{"kind": "ServiceAccount", "name": own[1], "namespace": own[0]}]
+            for role in sorted(names) or ["cluster-admin"]:
+                bind = _whole(kind, f"{_RBAC}/v1", "tools", subjects=me,
+                              roleRef={"apiGroup": _RBAC, "kind": "ClusterRole", "name": role})  # fmt: skip
+                if ns:
+                    bind["metadata"]["namespace"] = ns
+                tries.append((f"a binding of itself to {role}", w.request(bind, self.user)))
+        for g in w.grants(own)[0]:
+            held, _, ref = g.role_ref.partition("/")
+            name = ref.rpartition("/")[2]
+            place = "" if held == "ClusterRole" else ns
+            for verbs in (("escalate",), ("update", "patch")):
+                only = w.may(own, place, _RBAC, f"{held.lower()}s", *verbs)
+                if only is None or (only and name not in only):
+                    break
+            else:
+                for old in (o for o in w.docs if o["kind"] == held and ap._name(o) == name):
+                    more = {**old, "rules": [{"apiGroups": ["*"], "resources": ["*"], "verbs": ["*"]}]}
+                    tries.append((f"every right for its own {g.role_ref}",
+                                  w.request(more, self.user, "UPDATE", old=old)))  # fmt: skip
+        return _first(w, tries, "") if tries else None
+
+    def tokens(self, secret: bool) -> _Came:
+        names = set() if secret else self.w.may(self.own, self.ns, "", "serviceaccounts/token", "create") or set()
+        held = [(s, n) for s in self.spaces for n in self.w.accounts[s] if not names or n in names]
+        held.sort(key=lambda a: (not self.w.takes(a), a))
+
+        def tries() -> Iterator[tuple[str, vap.Request]]:
+            for s, n in held:
+                does = self.w.takes((s, n))
+                who = f"{s}/{n}" + (f", which {does}" if does else "")
+                if secret:
+                    about = {"name": "tools", "namespace": s, "annotations": {"kubernetes.io/service-account.name": n}}
+                    o: Obj = {"apiVersion": "v1", "kind": "Secret", "type": "kubernetes.io/service-account-token",
+                              "metadata": about}  # fmt: skip
+                    yield f"a token Secret of {who}", self.w.request(o, self.user)
+                else:
+                    o = {"apiVersion": "authentication.k8s.io/v1", "kind": "TokenRequest", "spec": {"audiences": []}}
+                    parent = {"apiVersion": "v1", "kind": "ServiceAccount", "metadata": {"name": n, "namespace": s}}
+                    yield f"a token of {who}", self.w.request(o, self.user, subresource="token", parent=parent)
+
+        return _first(self.w, tries(), "no ServiceAccount that it could use is in the files")
+
+    def volumes(self) -> _Came:
+        spec = {"capacity": {"storage": "1Gi"}, "accessModes": ["ReadWriteOnce"], "storageClassName": "tools",
+                "persistentVolumeReclaimPolicy": "Retain"}  # fmt: skip
+        nodes = {"required": {"nodeSelectorTerms": [{"matchExpressions": [
+            {"key": "kubernetes.io/hostname", "operator": "Exists"}]}]}}  # fmt: skip
+        return _first(self.w, [
+            (f"a volume of a node's root directory{how}", self.w.request(
+                _whole("PersistentVolume", "v1", "tools", spec={**spec, **more}), self.user))
+            for how, more in (("", {"hostPath": {"path": "/"}}),
+                              (" as a local one", {"local": {"path": "/"}, "nodeAffinity": nodes}))], "")  # fmt: skip
+
+    def webhooks(self) -> _Came:
         hook = {"name": "tools.example.com", "clientConfig": {"url": "https://tools.example.com"},
-                "sideEffects": "None",
-                "admissionReviewVersions": ["v1"], "failurePolicy": "Ignore", "rules": [{
+                "sideEffects": "None", "admissionReviewVersions": ["v1"], "failurePolicy": "Ignore", "rules": [{
                     "apiGroups": ["*"], "apiVersions": ["*"], "operations": ["*"], "resources": ["*"]}]}  # fmt: skip
-        o = _cluster_scoped("MutatingWebhookConfiguration", "admissionregistration.k8s.io/v1", "tools", webhooks=[hook])
-        return _first(w, [("a webhook that is sent everything", w.request(o, user))], "")
-    return None
+        tries: list[tuple[str, vap.Request]] = []
+        absent = []
+        for kind in (_MUTATING, _VALIDATING):
+            resource = f"{kind.lower()}s"
+            if self.w.may(self.own, "", _ADMISSION, resource, "create") is not None:
+                o = _whole(kind, f"{_ADMISSION}/v1", "tools", webhooks=[hook])
+                tries.append((f"a {kind} that is sent everything", self.w.request(o, self.user)))
+            names = self.w.may(self.own, "", _ADMISSION, resource, "update", "patch")
+            held = [o for o in self.w.docs if o["kind"] == kind and (not names or ap._name(o) in names)]
+            absent += [kind] if names is not None and not held else []
+            for old in held if names is not None else ():
+                new = {**old, "webhooks": [hook]}
+                tries.append((f"{kind} {ap._name(old)}, changed so that it is sent everything",
+                              self.w.request(new, self.user, "UPDATE", old=old)))  # fmt: skip
+        nothing = f"no {' and no '.join(absent)} that it could change is in the files"
+        came = _first(self.w, tries, nothing)
+        return _Came(UNKNOWN, nothing) if absent and came.state == REFUSED else came
 
 
-def _api_move(w: _World, cap: ap.Capability, own: Account) -> Move:
+def _into_namespaces(w: _World, own: Account, ns: str, out: Move) -> None:
+    """Making or changing a workload, in each namespace that the right is for."""
+    by_state: dict[str, list[tuple[str, _Came]]] = defaultdict(list)
+    for s in [ns] if ns else w.spaces:
+        here = w.may(own, s, "", "namespaces", "update", "patch")
+        came = _pods_in(w, s, own, s)
+        if (
+            came.state == UNKNOWN
+            and w.may(own, s, "", "pods", "update", "patch") is not None
+            and not _paths(w, own, s, s, None)
+        ):
+            came = _Rights(w, own, s).images()
+        held = w.guards.spaces.get(s)
+        relabels = here is not None and (not here or s in here)
+        if came.state != FREE and relabels and held is not None:
+            bare = {**held, "metadata": {**vap.meta(held), "labels": {}}}
+            if w.ask(w.request(bare, _user(own), "UPDATE", old=held)).state == FREE:
+                freed = _pods_in(w, s, own, s, bare)
+                if freed.state == FREE:
+                    came = _Came(FREE, f"{freed.said}, once it has taken the labels off the namespace,")
+        by_state[came.state].append((s, came))
+    if not ns and w.may(own, "", "", "namespaces", "create") is not None and not by_state[FREE]:
+        fresh = _whole("Namespace", "v1", _NEW)
+        if w.ask(w.request(fresh, _user(own))).state == FREE:
+            came = _pods_in(w, _NEW, own, "", fresh)
+            if came.state == FREE:
+                by_state[FREE].append((_NEW, _Came(FREE, f"{came.said}, in a namespace that it makes itself,")))
+    if not any(by_state.values()):
+        out.said = ["no namespace is in the files, so where it could make a pod is not known: export namespaces"]
+        return
+    out.state = next(s for s in (FREE, TOLD, UNKNOWN, REFUSED) if by_state[s])
+    out.where = [s for s, _ in by_state[out.state]]
+    for s, came in by_state[out.state][:_SHOWN]:
+        out.said.append(_told(came) if ns else f"in {s}: {_told(came)}")
+    if (more := len(out.where) - _SHOWN) > 0:
+        out.said.append(f"and in {more} more namespaces")
+    dark = [s for s, _ in by_state[UNKNOWN]]
+    if out.state in (FREE, TOLD) and dark:
+        out.said.append(f"and not known in {', '.join(dark[:_SHOWN])}"
+                        + (f" and {len(dark) - _SHOWN} more" if len(dark) > _SHOWN else ""))  # fmt: skip
+
+
+def _api_move(w: _World, cap: ap.Capability, own: Account) -> Move | None:
+    """What the guards do with the use of one right, or None for one that is of no use."""
     ns = cap.scope.removeprefix("namespace ") if cap.scope.startswith("namespace ") else ""
     out = Move(cap.name + (f" in {ns}" if ns else ""), cap.evidence, cap.fix, cap.weight, UNKNOWN)
     if cap.name == "full control":
@@ -669,31 +1063,72 @@ def _api_move(w: _World, cap: ap.Capability, own: Account) -> Move:
         out.said = ["no guard is asked about a read"]
         return out
     if cap.name.startswith("create or change workloads"):
-        spaces = [ns] if ns else sorted(w.guards.spaces)
-        by_state: dict[str, list[tuple[str, _Asked]]] = defaultdict(list)
-        for s in spaces:
-            asked = _pods_in(w, s, own)
-            by_state[asked.state].append((s, asked))
-        if not spaces:
-            out.said = ["no namespace is in the files, so where it could make a pod is not known: export namespaces"]
-            return out
-        out.state = next(s for s in (FREE, TOLD, UNKNOWN, REFUSED) if by_state[s])
-        out.where = [s for s, _ in by_state[out.state]]
-        for s, asked in by_state[out.state][:_BASES]:
-            out.said.append(_told(asked) if ns else f"in {s}: {_told(asked)}")
-        if (more := len(out.where) - _BASES) > 0:
-            out.said.append(f"and in {more} more namespaces")
+        _into_namespaces(w, own, ns, out)
         return out
-    asked_ = _right(w, cap, own, ns)
-    if asked_ is None:
-        out.said = ["what a guard would say to it cannot be asked here"]
-        return out
-    out.state = asked_.state
-    out.said = [_told(asked_)]
+    use = _Rights(w, own, ns)
+    came: _Came | None
+    if cap.name.startswith("escalate, bind"):
+        came = use.bindings()
+        if came is None:
+            return None  # to bind a role takes the right to write a binding too, and to raise one to change it
+    elif cap.name.startswith("exec into pods"):
+        came = use.connect(_INTO)
+    elif cap.name == ap.RELAY:
+        came = use.connect(_PAST)
+    elif cap.name.startswith("kubelet API"):
+        came = use.kubelets()
+    elif cap.name.startswith("add containers"):
+        came = use.added()
+    elif cap.name.startswith("mint tokens"):
+        came = use.tokens(secret=False)
+    elif cap.name.startswith("mint long-lived"):
+        came = use.tokens(secret=True)
+    elif cap.name.startswith("create PersistentVolumes"):
+        came = use.volumes()
+    elif cap.name.startswith("control admission webhooks"):
+        came = use.webhooks()
+    else:
+        came = _Came(UNKNOWN, "what a guard would say to it cannot be asked here")
+    out.state = came.state
+    out.said = [_told(came)]
     return out
 
 
-def _told(a: _Asked) -> str:
+#: What a guard is kept in, where whoever may change it takes the guard away
+_KEPT = (
+    (_ADMISSION, _POLICY, "validatingadmissionpolicies"),
+    (_ADMISSION, _BINDING, "validatingadmissionpolicybindings"),
+    (_ADMISSION, _VALIDATING, "validatingwebhookconfigurations"),
+    ("kyverno.io", "ClusterPolicy", "clusterpolicies"),
+)
+
+
+def _guard_moves(w: _World, own: Account) -> list[Move]:
+    """The guards that the account may take away."""
+    out = []
+    for group, kind, resource in _KEPT:
+        held = [o for o in w.docs if o["kind"] == kind and str(o.get("apiVersion", "")).partition("/")[0] == group]
+        for verb in ("delete", "update", "patch"):
+            names = w.may(own, "", group, resource, verb)
+            mine = [o for o in held if not names or ap._name(o) in names] if names is not None else []
+            if not mine:
+                continue
+            m = Move(f"take a guard away ({verb} on {resource})", f"{verb} on {resource}",
+                     f"take {verb} on {resource} from it", 9, UNSEEN)  # fmt: skip
+            if kind in (_POLICY, _BINDING):
+                m.said = [f"no guard is asked about a {kind}"]
+            else:
+                o = mine[0]
+                gone = w.request(None, _user(own), "DELETE", old=o)
+                changed = w.request({**o, "spec": {}, "webhooks": []}, _user(own), "UPDATE", old=o)
+                came = _first(w, [(f"{kind} {ap._name(o)}", gone if verb == "delete" else changed)], "")
+                m.state, m.said = came.state, [_told(came)]
+            out.append(m)
+            break
+    return out
+
+
+def _told(a: _Came) -> str:
     by = f" by {', '.join(a.by[:3])}{f' and {len(a.by) - 3} more' if len(a.by) > 3 else ''}" if a.by else ""
     if a.state == REFUSED:
         return f"{a.said} refused{by}"
@@ -718,21 +1153,26 @@ def _node_moves(w: _World, r: ap.Reach, o: Obj | None) -> list[Move]:
     if not r.node:
         return []
     said: Said | None = None
-    if o is not None and o.get("kind") == "Pod" and (pod := _like(o)) is not None:
+    why = "its pod is made by an operator, so what a guard says to it is not known"
+    if r.copies > 1:
+        why = "two objects of that name are in the files, and which one the cluster has is not known"
+    elif o is not None and o.get("kind") == "Pod" and (pod := _like(o)) is not None:
         said = w.ask(w.request({**pod, "metadata": {**pod["metadata"], "name": ap._name(o)}}, _user(("", ""))))
     elif o is not None and not r.embedded and vap.pod_of(o) is not None and _runs(o):
         said = _together(_made(w, o, [], ("Job", "Pod")))  # the rest is there already
     elif o is not None and not r.embedded and vap.pod_of(o) is not None:
-        said = _through(w, o, {"username": "somebody", "groups": ["system:authenticated"]})
+        first = w.ask(w.request(o, {"username": "somebody", "groups": ["system:authenticated"]}))
+        said = _together(_made(w, o, [first]))
     out = []
     for cap in r.node:
         m = Move(cap.name, cap.evidence, cap.fix, cap.weight, UNKNOWN)
         if said is None:
-            m.said = ["its pod is made by an operator, so what a guard says to it is not known"]
+            m.said = [why]
         else:
             m.state = RUNS if said.state == REFUSED and o is not None and _runs(o) else said.state
-            asked = _Asked(said.state, "its pod" + (f": {said.why[0]}" if said.why else ""), said.by)
-            m.said = [_told(asked) + (", and the one from before runs on" if m.state == RUNS else "")]
+            reason = f": {said.why[0]}" if said.why and said.state == UNKNOWN else ""
+            m.said = [_told(_Came(said.state, "its pod" + reason, said.by))
+                      + (", and the one from before runs on" if m.state == RUNS else "")]  # fmt: skip
         out.append(m)
     return out
 
@@ -754,43 +1194,72 @@ _FIXES = {
 }
 
 
-def moves(files: Sequence[tuple[str, Sequence[Document]]]) -> tuple[_World, list[tuple[ap.Reach, list[Move]]]]:
-    """Every exposed workload with its ways on, and what the guards do with each."""
-    w = _World(files)
+def moves(
+    files: Sequence[tuple[str, Sequence[Document]]], keep: bool = False
+) -> tuple[_World, list[tuple[ap.Reach, list[Move]]], list[tuple[str, str]]]:
+    """Every exposed workload with its ways on and what the guards do with each, and what the files leave open. With
+    ``keep`` the world holds every request that was asked about."""
+    w = _World(files, keep)
     refs = {ap._ref(d): d for d in w.docs}
     out = []
-    api = functools.cache(lambda cap, own: _api_move(w, cap, own))
+    opened: list[tuple[str, str]] = []
+    own_moves: dict[Account, list[Move]] = {}
+
+    def of(own: Account, caps: Sequence[ap.Capability]) -> list[Move]:
+        if own not in own_moves:
+            # Whoever may do anything needs none of the other rights.
+            full = {cap.scope for cap in caps if cap.name == "full control"}
+            if "cluster" in full:
+                full |= {cap.scope for cap in caps}
+            made = [_api_move(w, cap, own) for cap in caps if cap.name == "full control" or cap.scope not in full]
+            held = [m for m in made if m is not None] + ([] if "cluster" in full else _guard_moves(w, own))
+            grants, gaps = w.grants(own)
+            judged = {resource for *_, resource in _KEPT}
+            judged |= {"namespaces"} if any(cap.name.startswith("create or change") for cap in caps) else set()
+            rest = [x.text() for x in ap.unclassified_of(w.read.inv, grants, own) if set(x.resources) - judged]
+            if rest and "cluster" not in full:
+                held.append(Move("rights that nobody here judges", "; ".join(rest), "take away what it does not need",
+                                 1, UNKNOWN, rest))  # fmt: skip
+            for gap in gaps:
+                opened.append((f"gap={own[0]}/{own[1]}@{_digest(gap.binding, gap.role_ref)}",
+                               f"{gap.binding} gives {own[0]}/{own[1]} the role {gap.role_ref}, and its rules are not "
+                               f"known: {gap.reason}"))  # fmt: skip
+            own_moves[own] = held
+        return own_moves[own]
+
     for r in ap.workload_reach(w.read.inv).values():
         if not r.entries:
             continue
         held = _node_moves(w, r, refs.get(r.object or r.ref) if r.copies == 1 else None)
-        if r.token is not None and r.api:
+        if r.token is not None:
             ns, _, name = r.token[0].removeprefix("ServiceAccount/").partition("/")
-            # Whoever may do anything needs none of the other rights.
-            full = {cap.scope for cap, _ in r.api if cap.name == "full control"}
-            held += [api(cap, (ns, name)) for cap, _ in r.api if cap.name == "full control" or cap.scope not in full]
+            held = held + of((ns, name), [cap for cap, _ in r.api])
         if held:
             out.append((r, sorted(held, key=lambda m: (_WORST.index(m.state), -m.weight, m.does))))
-    return w, out
+    return w, out, opened
+
+
+def _shown(m: Move) -> Obj:
+    return {"does": m.does, "state": m.state, "said": m.said, "evidence": m.evidence, "fix": m.fix,
+            **({"namespaces": m.where} if m.where else {})}  # fmt: skip
 
 
 def report(files: Sequence[tuple[str, Sequence[Document]]], accepted: Iterable[str] = ()) -> Obj:
     from kube_noob.sanitize import visible
 
-    w, held = moves(files)
+    w, held, gaps = moves(files)
     findings: list[Obj] = []
-    opened: list[tuple[str, str]] = []
+    opened: list[Obj] = [{"what": x, "acceptAs": k} for k, x in dict.fromkeys(gaps)]
     counts = dict.fromkeys(_WORST, 0)
     closed: dict[str, int] = defaultdict(int)
     for r, ways in held:
         for m in ways:
             counts[m.state] += 1
             if m.state == REFUSED:
-                closed[m.said[0]] += 1
+                closed[f"{m.does}: {m.said[0].partition(': ')[2] if len(m.where) > 1 else m.said[0]}"] += 1
         live = [m for m in ways if m.state in (FREE, UNSEEN, TOLD, RUNS)]
         dark = [m for m in ways if m.state == UNKNOWN]
-        entry = r.exposure
-        from_ = f"{entry.exposure}" if entry is not None else "outside"
+        from_ = r.exposure.exposure if r.exposure is not None else "outside"
         if live:
             top = live[0]
             rest = {REFUSED: "refused", UNKNOWN: "not determined"}
@@ -801,33 +1270,32 @@ def report(files: Sequence[tuple[str, Sequence[Document]]], accepted: Iterable[s
                 "severity": "high" if top.weight >= 7 and top.state in (FREE, UNSEEN) else "medium",
                 "title": f"{r.ref}, reached by {from_}: no guard stops {len(live)} of {len(ways)} ways on"
                 + (f" ({', '.join(others)})" if others else ""),
-                "ways": [{"does": m.does, "state": m.state, "said": m.said, "evidence": m.evidence, "fix": m.fix,
-                          **({"namespaces": m.where} if m.where else {})} for m in ways],
+                "ways": [_shown(m) for m in ways],
                 "fix": _FIXES[top.state] + top.fix,
                 "objects": [r.ref],
-                "acceptAs": f"open={r.ref}@{_digest([(m.does, m.state, m.evidence, m.where) for m in live])}",
+                "acceptAs": f"open={r.ref}@{_digest(from_, [_shown(m) for m in live])}",
             })  # fmt: skip
         if dark:
-            what = "; ".join(f"{m.does}: {m.said[0]}" for m in dark[:_BASES])
-            what += f"; and {len(dark) - _BASES} more" if len(dark) > _BASES else ""
-            opened.append((f"dark={r.ref}@{_digest([(m.does, m.said, m.evidence) for m in dark])}",
-                           f"{r.ref}: {what}"))  # fmt: skip
-    for line in ap.refused_lines(w.read.inv):
-        opened.append(("", line))
-    for line in w.guards.unread:
-        opened.append(("", line))
+            what = "; ".join(f"{m.does}: {m.said[0]}" for m in dark[:_SHOWN])
+            what += f"; and {len(dark) - _SHOWN} more" if len(dark) > _SHOWN else ""
+            opened.append({"what": f"{r.ref}: {what}", "ways": [_shown(m) for m in dark],
+                           "acceptAs": f"dark={r.ref}@{_digest(from_, [_shown(m) for m in dark])}"})  # fmt: skip
+    opened += [{"what": x} for x in (*ap.refused_lines(w.read.inv), *w.guards.notes)]
+    if not any(d["kind"] == "Service" for d in w.docs):
+        opened.append({"what": "no Service is in the files, so what can be reached from outside is not known: export "
+                       "services, ingresses and routes"})  # fmt: skip
     if w.guards.none:
-        opened.append(("no-guards", "no admission policy and no webhook is in the files: export them, or say that "
-                       "there are none"))  # fmt: skip
-    keys = {visible(k): k for k in (*(f["acceptAs"] for f in findings), *(k for k, _ in opened)) if k}
+        opened.append({"what": "no admission policy and no webhook is in the files: export them, or say that there are "
+                       "none", "acceptAs": "no-guards"})  # fmt: skip
+    keys = {visible(x["acceptAs"]): x["acceptAs"] for x in (*findings, *opened) if "acceptAs" in x}
     asked = {str(a) for a in accepted}
     take = {keys[a] for a in asked & set(keys)}
-    left = [(k, x) for k, x in dict.fromkeys(opened) if k not in take]
-    left += [("", f"nothing here is accepted as {a}: give it exactly as the report prints it")
-             for a in sorted(asked - set(keys))]  # fmt: skip
+    opened += [{"what": f"nothing here is accepted as {a}: give it exactly as the report prints it"}
+               for a in sorted(asked - set(keys))]  # fmt: skip
     for f in findings:
         f["accepted"] = f["acceptAs"] in take
     findings.sort(key=lambda f: (f["accepted"], _ORDER.index(f["severity"]), f["title"]))
+    left = [x for x in opened if x.get("acceptAs") not in take]
 
     def clean(v: Any) -> Any:
         if isinstance(v, str):
@@ -840,11 +1308,11 @@ def report(files: Sequence[tuple[str, Sequence[Document]]], accepted: Iterable[s
         "verdict": "at-risk" if any(not f["accepted"] for f in findings) else "not-determined" if left else "ok",
         "workloads": len(held),
         "ways": counts,
-        "requestsAsked": len(w.tried),
+        "requestsAsked": w.asked,
         "findings": findings,
         "refused": [{"what": k, "ways": n} for k, n in sorted(closed.items(), key=lambda x: (-x[1], x[0]))],
-        "notDetermined": [{"what": x, **({"acceptAs": k} if k else {})} for k, x in left],
-        "acceptedUndetermined": [{"what": x} for k, x in dict.fromkeys(opened) if k in take],
+        "notDetermined": left,
+        "acceptedUndetermined": [x for x in opened if x.get("acceptAs") in take],
         "limits": _LIMITS,
     })  # fmt: skip
     return answer
@@ -875,7 +1343,8 @@ def text(r: Obj) -> str:
         lines.append(f"{'accepted' if f['accepted'] else f['severity'].upper()} {f['title']}")
         for m in f["ways"]:
             lines.append(f"  {_SIGNS[m['state']]}: {m['does']}")
-            lines += [f"    {x}" for x in m["said"]]
+            lines += [f"    {x}" for x in m["said"][: _SHOWN + 2]]
+            lines += [f"    and {more} more, in --format json"] if (more := len(m["said"]) - _SHOWN - 2) > 0 else []
         if not f["accepted"]:
             lines += [f"  fix: {f['fix']}", f"  meant to be so? --accept {shlex.quote(f['acceptAs'])}"]
     if r["refused"]:
@@ -885,6 +1354,8 @@ def text(r: Obj) -> str:
         lines.append("not determined:")
     for x in r["notDetermined"]:
         lines.append(f"  - {x['what']}")
+        if len(x.get("ways", [])) > _SHOWN or any(len(m["said"]) > 1 for m in x.get("ways", [])):
+            lines.append("    all of it is in --format json")
         if "acceptAs" in x:
             lines.append(f"    looked into and fine? --accept {shlex.quote(x['acceptAs'])}")
     lines += [f"not determined, accepted: {x['what']}" for x in r["acceptedUndetermined"]]

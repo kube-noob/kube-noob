@@ -38,7 +38,7 @@ IMAGE = "registry.k8s.io/pause:3.10"
 KINDS = (
     "namespaces,nodes,pods,deployments,statefulsets,daemonsets,replicasets,jobs,cronjobs,services,serviceaccounts,roles,"
     "clusterroles,rolebindings,clusterrolebindings,validatingadmissionpolicies,validatingadmissionpolicybindings,"
-    "validatingwebhookconfigurations"
+    "validatingwebhookconfigurations,mutatingwebhookconfigurations"
 )
 CONFIG = "kind: Cluster\napiVersion: kind.x-k8s.io/v1alpha4\nnodes:\n- role: control-plane\n- role: worker\n"
 RBAC, ADMISSION = "rbac.authorization.k8s.io", "admissionregistration.k8s.io"
@@ -75,6 +75,12 @@ ACCOUNTS: dict[str, tuple[list[Obj], list[str]]] = {
     "runner": ([rule("create get", "pods/exec")], ["strict", "full"]),
     "relay": ([rule("create get", "pods/portforward")], ["full"]),
     "adder": ([rule("patch update", "pods/ephemeralcontainers")], ["strict"]),
+    "attacher": ([rule("create", "pods/attach")], ["full"]),
+    "caller": ([rule("get", "services/proxy pods/proxy")], ["shop"]),
+    "imager": ([rule("get patch", "pods")], ["bare"]),
+    "unguard": ([rule("delete", "validatingadmissionpolicybindings", ADMISSION)], []),
+    "unhook": ([rule("delete", "validatingwebhookconfigurations", ADMISSION)], []),
+    "raiser": ([rule("update escalate", "clusterroles", RBAC)], []),
     "bare-adder": ([rule("patch update", "pods/ephemeralcontainers")], ["bare"]),
     "binder": ([rule("create", "clusterrolebindings", RBAC), rule("bind", "clusterroles", RBAC)], []),
     "minter": ([rule("create", "serviceaccounts/token")], ["bare"]),
@@ -102,6 +108,12 @@ def policy(name: str, resources: list[str], expression: str, *, group: str = "",
              "spec": bound}]  # fmt: skip
 
 
+def by_label(made: list[Obj]) -> list[Obj]:
+    selector = {"matchExpressions": [{"key": "emergency", "operator": "DoesNotExist"}]}
+    made[0]["spec"]["matchConstraints"]["objectSelector"] = selector
+    return made
+
+
 def guards() -> list[Obj]:
     first, last = (f"object.spec.?{x}Containers.orValue([])" for x in ("init", "ephemeral"))
     every = f"object.spec.containers + {first} + {last}"
@@ -122,7 +134,10 @@ def guards() -> list[Obj]:
         *policy("full-paths", ["pods"], paths, space=full, skip=people),
         *policy("no-shell", ["pods/exec"], "'kube-noob' in object.command", operations=("CONNECT",), space=full),
         *policy("no-admin", ["clusterrolebindings"], "object.roleRef.name != 'cluster-admin'", group=RBAC),
-        *policy("volumes", ["persistentvolumes"], "!has(object.spec.hostPath)", warn=True),
+        *policy("volumes", ["persistentvolumes"], "!has(object.spec.hostPath) && !has(object.spec.local)", warn=True),
+        # It selects by a label, and what is sent to open a terminal has none.
+        *by_label(policy("no-terminal", ["pods/attach"], "false", operations=("CONNECT",))),
+        *policy("no-stars", ["clusterroles"], "!object.rules.exists(r, '*' in r.verbs)", group=RBAC),
         *policy("no-kubelet", ["nodes/proxy"], "false", operations=("CONNECT",)),
     ]  # fmt: skip
 
@@ -196,7 +211,7 @@ class Server:
             with urllib.request.urlopen(r, context=self.context, timeout=60) as answer:  # noqa: S310
                 return True, f"{answer.status}"
         except urllib.error.HTTPError as exc:
-            said = exc.read().decode("utf-8", "replace")
+            said, exc_code = exc.read().decode("utf-8", "replace"), exc.code
         try:
             message = str(json.loads(said).get("message", ""))
         except ValueError:
@@ -205,6 +220,8 @@ class Server:
             return True, message
         if "denied request" in message or "violates PodSecurity" in message:
             return False, message
+        if req.subresource == "proxy" and exc_code >= 500:  # it was passed on, and nothing listens there
+            return True, message
         return None, message
 
 
@@ -223,9 +240,12 @@ def where(req: vap.Request) -> tuple[str, str, Obj | None]:
         words = [("command", c) for c in o.get("command", [])] + [("ports", str(p)) for p in o.get("ports", [])]
         words += [(k, "true") for k in ("stdin", "stdout", "tty") if o.get(k)]
         return "POST", f"{path}?{urllib.parse.urlencode(words)}", None
+    if req.operation == "DELETE":
+        return "DELETE", f"{path}/{meta['name']}?dryRun=All", None
     if req.operation == "UPDATE":
         sub = f"/{req.subresource}" if req.subresource else ""
-        return "PUT", f"{path}/{meta['name']}{sub}?dryRun=All", o
+        fresh = {**o, "metadata": {k: v for k, v in vap.meta(o).items() if k != "resourceVersion"}}
+        return "PUT", f"{path}/{meta['name']}{sub}?dryRun=All", fresh
     if req.subresource:
         return "POST", f"{path}/{meta['name']}/{req.subresource}?dryRun=All", o
     return "POST", f"{path}?dryRun=All", o
@@ -263,9 +283,11 @@ def main() -> int:
         print(unguarded.text(r), flush=True)
         found = {f["objects"][0]: {m["does"]: m for m in f["ways"]} for f in r["findings"]}
         for name, state, where_ in (
-            ("maker", "open", ["bare", "gaps"]), ("maker", "only-reported", ["warned"]), ("gaps-maker", "open", ["gaps"]), ("deployer", "open", ["full"]),
+            ("maker", "open", ["bare", "gaps"]), ("maker", "only-reported", ["warned"]),
+            ("gaps-maker", "open", ["gaps"]), ("deployer", "open", ["full"]),
             ("changer", "open", ["gaps"]), ("runner", "open", None), ("relay", "open", None),
-            ("bare-adder", "open", None), ("minter", "open", None), ("volumes", "only-reported", None),
+            ("adder", "open", None), ("attacher", "open", None), ("caller", "open", None), ("imager", "open", None),
+            ("unguard", "never-asked", None), ("bare-adder", "open", None), ("minter", "open", None), ("volumes", "only-reported", None),
             ("hooks", "open", None), ("reader", "never-asked", None),
         ):  # fmt: skip
             ways = found.get(f"Deployment/shop/{name}", {})
@@ -274,17 +296,19 @@ def main() -> int:
             if where_ is not None:
                 spaces = sorted(s for m in got for s in m["namespaces"])
                 expect(f"{name}: in {where_}", spaces == where_, spaces)
-        for name in ("strict-maker", "full-maker", "adder", "binder", "kubelet"):
+        for name in ("strict-maker", "full-maker", "binder", "raiser", "kubelet"):
             expect(f"{name} is stopped", f"Deployment/shop/{name}" not in found, found.get(f"Deployment/shop/{name}"))
         old = found.get("Deployment/shop/old", {})
         expect("the old one runs on", [m["state"] for m in old.values()] == ["refused-but-running"], old)
         server = Server(home)
-        tried, _ = unguarded.moves(files)
+        tried, *_ = unguarded.moves(files, keep=True)
         counts: Counter[str] = Counter()
         said: dict[str, int] = {}
-        for req, says in tried.tried:
+        for req, says in tried.tried or []:
             key = json.dumps([where(req), req.user], sort_keys=True, default=str)
-            if says.state == unguarded.UNKNOWN or key in said:
+            space = req.namespace if req.namespace is not None else {}
+            here = tried.guards.spaces.get(vap.meta(space).get("name", ""), {})
+            if says.state == unguarded.UNKNOWN or key in said or here != space:  # one that is not so in the cluster
                 counts["not asked"] += 1
                 continue
             said[key] = 1

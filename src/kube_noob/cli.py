@@ -4543,8 +4543,8 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         "refused or there is none, 1 a way is open or only reported, 2 a usage error, 4 refused, such as more than "
         "20,000 objects, 5 not determined. Example: kubectl get namespaces,pods,deployments,statefulsets,daemonsets,"
         "jobs,cronjobs,services,ingresses,serviceaccounts,roles,clusterroles,rolebindings,clusterrolebindings,nodes,"
-        "validatingadmissionpolicies,validatingadmissionpolicybindings,validatingwebhookconfigurations -A -o yaml "
-        "> export.yaml && kube-noob posture unguarded -f export.yaml",
+        "validatingadmissionpolicies,validatingadmissionpolicybindings,validatingwebhookconfigurations,"
+        "mutatingwebhookconfigurations -A -o yaml > export.yaml && kube-noob posture unguarded -f export.yaml",
     )
     pug.add_argument("-f", "--file", action="append", required=True, help="exported objects: file, directory or '-'")
     pug.add_argument(
