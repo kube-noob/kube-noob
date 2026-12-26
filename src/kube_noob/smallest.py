@@ -82,6 +82,8 @@ _LIMITS = [
     "the registry of OpenShift, operators. Such a question is read where the log holds its body, at level Request.",
     "A kind for which nobody's request is in the log is taken for one that the audit policy leaves out, and rights on "
     "it are kept. A policy that leaves out the requests of one account alone is not noticed.",
+    "A program that asks for all of its rights at once (SelfSubjectRulesReview) may act on one that it never uses, and "
+    "an admission policy's binding asks for its parameter: neither is seen.",
     "An admission policy can ask about rights by itself (`authorizer` in CEL). Rights with a verb that Kubernetes does "
     "not have are kept for that.",
 ]
@@ -118,11 +120,16 @@ class Did:
     beside: dict[Atom, str] = field(default_factory=dict)
     #: groups that it acted as, which everybody who signs in is in: the API server puts them there by itself, too
     maybe: set[Atom] = field(default_factory=set)
+    #: right that it asked about for itself -> why; the log need not hold the answer
+    wonders: dict[Atom, str] = field(default_factory=dict)
+    #: The same as beside, for OpenShift
+    owners: dict[Atom, str] = field(default_factory=dict)
     #: It wrote roles or bindings
     gives: bool = False
     #: It asked about rights of its own, and the log does not hold which
     asks: bool = False
-    pods: set[str] = field(default_factory=set)
+    #: pod -> its first request
+    pods: dict[str, datetime | None] = field(default_factory=dict)
     refused: int = 0
 
 
@@ -154,9 +161,12 @@ class Trail:
         if a.url:
             return ("", "", True) not in self.seen
         resource = a.resource.partition("/")[0]
-        if (a.group, resource, True) in self.seen:
+        groups = {g for g, r, _ in self.seen if r == resource} if a.group == "*" else {a.group}
+        if any((g, resource, True) in self.seen for g in groups):
             return False
-        return a.verb in _READS or (a.group, resource, False) not in self.seen
+        # Nobody has to read Events, so only their writers say whether they are written down.
+        reads = a.verb in _READS and resource != "events"
+        return reads or not any((g, resource, False) in self.seen for g in groups)
 
 
 def _allowed(e: runtime.Event) -> bool:
@@ -227,7 +237,7 @@ def _review(t: Trail, e: runtime.Event, item: Obj) -> None:
         return
     by = "it asked the API server whether it may" if own else (
         f"{'a kubelet' if kubelet else e.user} asked the API server about it")  # fmt: skip
-    t.did[who].beside.setdefault(atom, by)
+    (t.did[who].wonders if own else t.did[who].beside).setdefault(atom, by)
 
 
 def read_log(lines: Iterable[str]) -> Trail:
@@ -256,7 +266,8 @@ def read_log(lines: Iterable[str]) -> Trail:
         if who is None or (other and e.resource.startswith("selfsubject")):
             return
         did = t.did[who]
-        did.pods.add(e.pod)
+        if e.pod not in did.pods:
+            did.pods[e.pod] = e.when
         if not _allowed(e):
             did.refused += 1
             return
@@ -264,6 +275,9 @@ def read_log(lines: Iterable[str]) -> Trail:
         _hidden(t, did, e, item)
 
     t.log = accounts.read_log(lines, each)
+    for did in t.did.values() if t.openshift else ():
+        for a, why in did.owners.items():
+            did.beside.setdefault(a, why)
     return t
 
 
@@ -287,8 +301,8 @@ def _hidden(t: Trail, did: Did, e: runtime.Event, item: Obj) -> None:
     for o in owners if isinstance(owners, list) and writes else ():
         if not isinstance(o, dict) or not isinstance(o.get("kind"), str):
             continue
-        if t.openshift and e.verb != "create" and not e.sub:
-            did.beside.setdefault(_atom(e, "delete"), "OpenShift asks for it when an owner is written")
+        if e.verb != "create" and not e.sub:
+            did.owners.setdefault(_atom(e, "delete"), "OpenShift asks for it when an owner is written")
         if o.get("blockOwnerDeletion") is True:
             group = str(o.get("apiVersion") or "").rpartition("/")[0]
             a = Atom(e.ns, "update", group, f"{t.plural(o['kind'])}/finalizers", str(o.get("name") or ""))
@@ -376,10 +390,10 @@ def _kept(rule: Rule, t: Trail) -> Iterable[tuple[Atom, str]]:
                 yield a, "the log does not say who asked for paths"
         elif a.resource == "*":
             for (group, resource), verbs in _OFTEN.items():
-                left = Atom(a.space, "get", group, resource)
-                if a.verb in ("*", *verbs) and a.group in ("*", group) and t.left_out(left):
-                    for verb in verbs if a.verb == "*" else (a.verb,):
-                        yield Atom(a.space, verb, group, resource, a.name), f"the audit policy leaves out {resource}"
+                for verb in verbs if a.group in ("*", group) else ():
+                    left = Atom(a.space, verb, group, resource, a.name)
+                    if a.verb in ("*", verb) and t.left_out(left):
+                        yield left, f"the audit policy leaves out {resource}"
         elif part == "finalizers":
             if a.verb in ("*", "update"):
                 yield (
@@ -393,8 +407,11 @@ def _kept(rule: Rule, t: Trail) -> Iterable[tuple[Atom, str]]:
                 yield a, "a kubelet asks about it, and the log does not say for whom"
         elif sub and part not in _PARTS:
             yield a, "it is no part that a client asks for, so another program asks about it"
-        elif a.verb in _PLAIN and a.group != "*" and t.left_out(a):
-            yield a, f"nobody's request to {'read' if a.verb in _READS else 'write'} {a.resource} is in the log"
+        else:
+            for verb in (a.verb,) if a.verb != "*" or t.left_out(replace(a, verb="create")) else sorted(_READS):
+                if t.left_out(replace(a, verb="create" if verb == "*" else verb)):
+                    does = "read" if verb in _READS else "write"
+                    yield replace(a, verb=verb), f"nobody's request to {does} {a.resource} is in the log"
 
 
 @dataclass
@@ -408,6 +425,8 @@ class Smaller:
     away: list[Held] = field(default_factory=list)
     #: right -> why it is in the new role
     need: dict[Atom, str] = field(default_factory=dict)
+    #: The ones of these for which no request speaks
+    kept: set[Atom] = field(default_factory=set)
     #: What it holds and would not hold any more
     unused: list[Atom] = field(default_factory=list)
     #: What it can do in every namespace, and did in some
@@ -427,8 +446,9 @@ def _bare(a: Atom) -> Atom:
     return Atom(a.space, a.verb, a.group, a.resource, "", a.url)
 
 
-def _shrink(own: list[Held], group: list[Rule], did: Did, t: Trail, narrow: bool) -> dict[Atom, str]:
-    """The rights that it needs of those that name it, each with the reason."""
+def _shrink(own: list[Held], group: list[Rule], did: Did, t: Trail,
+            narrow: bool) -> tuple[dict[Atom, str], set[Atom]]:  # fmt: skip
+    """The rights that it needs of those that name it, each with the reason, and those that no request speaks for."""
     need: dict[Atom, str] = {}
     rules = [r for h in own for r in h.rules]
 
@@ -450,14 +470,15 @@ def _shrink(own: list[Held], group: list[Rule], did: Did, t: Trail, narrow: bool
         take(a, f"{n} request{'s' if n != 1 else ''}")
         if a.verb in ("list", "watch"):  # one program does the one and then the other, and the log can hold one of them
             take(replace(a, verb="watch" if a.verb == "list" else "list"), f"goes with {a.verb}")
-    for a, why in did.beside.items():
+    for a, why in (*did.beside.items(), *did.wonders.items()):
         take(a, why)
     for a in did.maybe:
         take(a, "it acted as somebody of that group", named=True)
+    sure = set(need)
     for r in rules:
         for a, why in _kept(r, t):
             take(a, why)
-    return need
+    return need, set(need) - sure
 
 
 def _as_rules(need: Iterable[Atom]) -> list[Rule]:
@@ -512,22 +533,29 @@ def _rules_of(need: Iterable[Atom]) -> dict[str, list[Obj]]:
     return dict(out)
 
 
-def _name(account: Account, rules: Any) -> str:
-    """A name that fits, and is another one for another account or for other rules: the same one again would be
-    a binding that is still in use."""
-    return f"{account.name[:40].rstrip('-.')}-used-{_digest(account.space, account.name, rules)[:8]}"
+def _name(account: Account, *rules: Any) -> str:
+    """A name that fits, and is another one for another account or for other rules: the same one again would be a
+    binding that is still in use."""
+    return f"{account.name[:40].rstrip('-.')}-used-{_digest(account.space, account.name, *rules)[:8]}"
 
 
-def _objects(account: Account, need: Iterable[Atom]) -> list[Obj]:
+def _objects(account: Account, need: Iterable[Atom], roles: _Roles) -> list[Obj]:
     out: list[Obj] = []
     for space, rules in sorted(_rules_of(need).items()):
-        meta: Obj = {"name": _name(account, rules), **({"namespace": space} if space else {})}
         kind = "Role" if space else "ClusterRole"
+
+        def other(name: str, space: str = space, rules: list[Obj] = rules) -> bool:
+            """Somebody changed what this command wrote under that name."""
+            held = roles.side.roles.get((space, name)) if space else roles.side.cluster_roles.get(name)
+            return held is not None and held.get("rules") != rules
+
+        name = next(n for i in range(100) if not other(n := _name(account, rules, *([i] if i else []))) or i == 99)
+        meta: Obj = {"name": name, **({"namespace": space} if space else {})}
         api = f"{RBAC_GROUP}/v1"
         out.append({"apiVersion": api, "kind": kind, "metadata": meta, "rules": rules})
         subject = {"kind": "ServiceAccount", "name": account.name, "namespace": account.space}
         out.append({"apiVersion": api, "kind": f"{kind}Binding", "metadata": dict(meta), "subjects": [subject],
-                    "roleRef": {"apiGroup": RBAC_GROUP, "kind": kind, "name": meta["name"]}})  # fmt: skip
+                    "roleRef": {"apiGroup": RBAC_GROUP, "kind": kind, "name": name}})  # fmt: skip
     return out
 
 
@@ -535,7 +563,9 @@ def _holds(objects: Iterable[Obj], group: list[Rule], did: Did) -> list[Atom]:
     """The requests of the log that the new rights would refuse. There are none, or there is a mistake here."""
     rules = [r for o in objects if "rules" in o
              for r in rights._rules(o, str(_at(o, "metadata", "namespace") or ""))] + group  # fmt: skip
-    return [a for a in (*did.asked, *did.beside) if not any(r.covers(a) for r in rules)]
+    # Everybody who signs in may ask about himself.
+    did_ = (a for a in (*did.asked, *did.beside) if not a.resource.startswith("selfsubject"))
+    return [a for a in did_ if not any(r.covers(a) for r in rules)]
 
 
 # -- whether the log is enough ----------------------------------------------------------------------------------------
@@ -564,6 +594,8 @@ class _Work:
     def __init__(self, files: Sequence[tuple[str, Sequence[Document]]], t: Trail, settles: timedelta) -> None:
         read = onenode._Reading(files)
         self.pods = bool(read.live)
+        self.spaces = {ap._ns(s.obj) for s in read.sites}
+        self.replicasets = any(_at(d.data, "kind") == "ReplicaSet" for _, docs in files for d in docs)
         self.owners: dict[Account, dict[str, bool]] = defaultdict(dict)
         stretches = t.log.stretches()
 
@@ -589,7 +621,9 @@ class _Work:
                 name = spec.get("serviceAccountName") or spec.get("serviceAccount") or "default"
                 account = Account("ServiceAccount", str(name), ap._ns(o))
                 ref = ap._ref(o)
-                if o["kind"] == "CronJob":
+                if o["kind"] == "Job" and seen(runtime._time(_at(o, "status", "startTime"))):
+                    self.owners[account][ref] = True
+                elif o["kind"] == "CronJob":
                     self.owners[account][ref] = self._ran(o, t.did.get(account), seen)
                 else:
                     self.owners[account].setdefault(ref, False)
@@ -598,8 +632,8 @@ class _Work:
     def _ran(o: Obj, did: Did | None, seen: Callable[[datetime | None], bool]) -> bool:
         """A pod of it asked for something, or its last run was in the log."""
         pods = re.compile(re.escape(ap._name(o)) + r"-\d{8,}(-.*)?")
-        return any(pods.fullmatch(p) for p in did.pods if p) if did and any(did.pods) else seen(
-            runtime._time(_at(o, "status", "lastScheduleTime")))  # fmt: skip
+        asked = [when for pod, when in did.pods.items() if pods.fullmatch(pod)] if did else []
+        return any(map(seen, (*asked, runtime._time(_at(o, "status", "lastScheduleTime")))))
 
     def waits(self, account: Account) -> list[str]:
         held = self.owners.get(account, {})
@@ -610,6 +644,8 @@ class _Work:
         if late:
             out.append(f"{_some(late)}: no start of it is in the log with an hour after it, and a program asks for "
                        "most at its start. Restart it and keep the log")  # fmt: skip
+            if not self.replicasets and any(x.startswith("Deployment/") for x in late):
+                out.append("no ReplicaSet is in the files, which say whose a pod is")
         if cron:
             out.append(f"{_some(cron)}: no run of it is in the log")
         if not self.pods:
@@ -658,18 +694,19 @@ def _look(account: Account, roles: _Roles, t: Trail, work: _Work, short: str, na
         s.waits.append(f"its roles name more than {MAX_ATOMS} rights, one by one, and are not looked at")
         s.dark = True
         return s
-    s.need = _shrink(own, group, did, t, narrow)
-    s.objects = _objects(account, s.need)
+    s.need, s.kept = _shrink(own, group, did, t, narrow)
+    s.objects = _objects(account, s.need, roles)
     new = {(o["kind"], str(o["metadata"].get("namespace") or ""), o["metadata"]["name"]) for o in s.objects}
     s.away = [h for h in own if h.ref not in new]
+    there = {h.ref[1:] for h in own if h.ref in new}
     s.unused = _lost(own, group, s.need)
     left = rights.power(s.need)
     s.power = [p for p in rights.power([a for h in own for r in h.rules for a in r.atoms()]) if p not in left]
     if not narrow:
-        few = _shrink(own, group, did, t, True)
+        few, _ = _shrink(own, group, did, t, True)
         small = rights.power(few)
         s.wide = [p for p in left if not p[1] and p not in small]
-        s.spaces = sorted({a.space for a in few if a.space})
+        s.spaces = sorted({a.space for a in few if a.space and a not in s.need})
     if short:
         s.waits.append(short)
     if did.gives:
@@ -684,20 +721,30 @@ def _look(account: Account, roles: _Roles, t: Trail, work: _Work, short: str, na
     if missed := _holds(s.objects, group, did):
         s.waits.append(f"the files do not allow all that it did, such as {rights.phrase(missed, 2)}: they are of "
                        "another time than the log, or a right comes from elsewhere")  # fmt: skip
+    s.objects = [o for o in s.objects  # what an earlier run wrote is there and stays
+                 if (str(o["metadata"].get("namespace") or ""), o["metadata"]["name"]) not in there]  # fmt: skip
     if any("*" in r.verbs or "*" in r.resources for h in own for r in h.rules):
         s.notes.append("It holds a wildcard, which also allows what no request shows, such as the use of a "
-                       "SecurityContextConstraints. Add what you know that it needs")  # fmt: skip
+                       "SecurityContextConstraints or the metrics of a kubelet. Add what you know that it "
+                       "needs")  # fmt: skip
+    if s.kept:
+        s.notes.append(f"Kept, and no request shows whether it uses them: {rights.phrase(s.kept)}")
     if t.unread:
         s.notes.append(f"{_some(sorted(t.unread))} asked the API server about the rights of accounts, and the log does "
                        "not say which: a right that only such a program asks about looks unused. An audit policy with "
                        "level Request for subjectaccessreviews tells")  # fmt: skip
     if account not in work.owners:
-        s.notes.append(
-            "Nothing in the files runs as it, so its token is used from elsewhere, or by what comes and goes"
-        )
-    if s.wide and s.spaces:
-        s.notes.append(f"It holds that in every namespace, and used it in {_some(s.spaces)}: --narrow writes it for "
-                       "these alone")  # fmt: skip
+        s.notes.append("Nothing in the files runs as it, so its token is used from elsewhere, or by what comes and goes"
+                       if account.space in work.spaces else
+                       "No pod of its namespace is in the files. Was the namespace exported?")  # fmt: skip
+    if any(not r.names and "groups" in r.resources and "impersonate" in r.verbs for h in own for r in h.rules) and (
+        did.maybe and not any(a.resource == "groups" for a in s.need)
+    ):  # fmt: skip
+        s.notes.append("It acted as somebody, and the API server adds system:authenticated by itself: if it sends that "
+                       "group, it needs the right to act as groups")  # fmt: skip
+    if s.spaces:
+        s.notes.append(f"It holds rights in every namespace, and used some of them in {_some(s.spaces)} alone: "
+                       "--narrow writes them for these")  # fmt: skip
     if group:
         s.notes.append("Rights that it has by a group stay as they are")
     return s
@@ -765,6 +812,10 @@ def _of_groups(roles: _Roles, only: set[Account]) -> Iterable[Obj]:
         if (only and group not in look) or (not only and _PLATFORM.fullmatch(group.removeprefix(f"{rights._SAS}:"))):
             continue
         for key in keys:
+            if sum(r.size for r in roles.side.rules_by(key)) > MAX_ATOMS or roles.absent(key):
+                yield {"what": f"{' '.join(x for x in key if x)} gives rights to everybody in {group}, and its role "
+                       "is not in the files or too large to look at"}  # fmt: skip
+                continue
             if power := rights.power([a for r in roles.side.rules_by(key) for a in r.atoms()]):
                 ref = " ".join(x for x in key if x)
                 yield {"id": "rights-by-group", "objects": [ref], "severity": _level(power),
@@ -786,8 +837,9 @@ def report(files: Sequence[tuple[str, Sequence[Document]]], t: Trail, only: set[
     roles = _Roles(d.data for _, docs in files for d in docs if isinstance(d.data, dict))
     least = timedelta(days=days)
     work = _Work(files, t, min(_SETTLES, least))
-    findings: list[Obj] = list(_of_groups(roles, only))
-    opened: list[Obj] = []
+    everybody = list(_of_groups(roles, only))
+    findings = [x for x in everybody if "id" in x]
+    opened = [x for x in everybody if "id" not in x]
     if missing := sorted(rights.KINDS - roles.known):
         opened.append({"what": f"no {' and no '.join(missing)} is in the files, so what accounts hold is not known. "
                        "Export roles,clusterroles,rolebindings,clusterrolebindings"})  # fmt: skip
@@ -807,13 +859,19 @@ def report(files: Sequence[tuple[str, Sequence[Document]]], t: Trail, only: set[
                 opened.append({"what": f"{label}: no binding in the files gives it a right"})
             continue
         title = f"{label} holds {_held_count(s)} and used {_rights(_count({*s.did.asked, *s.did.beside}))}"
-        key = f"rights={_digest(label, sorted(map(str, s.unused)), [h.ref for h in s.away], s.power, s.wide)}"
-        if not s.dark and not s.unused and not s.wide:
+        whole_ = (sorted(map(str, s.unused)), [h.ref for h in s.away], s.power, s.wide, sorted(map(str, s.kept)))
+        key = f"rights={_digest(label, *whole_)}"
+        hidden = rights.power(s.kept)
+        if not s.dark and not s.unused and not s.wide and not hidden:
             rows.append(_row(s, "small"))
         elif s.waits:
             rows.append(_row(s, "wait"))
             more = "but whether it needs more is not known: " if s.unused else ""
             opened.append({"what": f"{title}, {more}{'; '.join(s.waits)}", "acceptAs": key})
+        elif not s.unused and not s.wide:
+            rows.append(_row(s, "kept"))
+            opened.append({"what": f"{label} can {_where(hidden)}, and no request shows whether it uses that",
+                           "acceptAs": key})  # fmt: skip
         elif not s.unused:
             rows.append(_row(s, "wide"))
             findings.append({"id": "rights-wide", "severity": "medium", "objects": [label],
@@ -843,6 +901,8 @@ def report(files: Sequence[tuple[str, Sequence[Document]]], t: Trail, only: set[
 
 
 def _held_count(s: Smaller) -> str:
+    if sum(r.size for h in s.held for r in h.rules) > MAX_ATOMS:
+        return f"more than {MAX_ATOMS} rights"
     atoms = [a for h in s.held for r in h.rules for a in r.atoms()]
     return "a wildcard" if any("*" in (a.verb, a.resource, a.group) for a in atoms) else _rights(_count(atoms))
 
@@ -858,7 +918,8 @@ def _row(s: Smaller, state: str) -> Obj:
         "account": f"{s.account.space}/{s.account.name}", "state": state,
         "bindings": [f"{k} {f'{ns}/' if ns else ''}{n}" for k, ns, n in (h.ref for h in s.held)],
         "holds": _held_count(s), "used": _count({*s.did.asked, *s.did.beside}), "refused": s.did.refused,
-        "needs": [{**row, "why": s.need[a]} for a in sorted(s.need, key=_sorting) for row in rights._listed([a])],
+        "needs": [{**row, "why": s.need[a], "shown": a not in s.kept}
+                  for a in sorted(s.need, key=_sorting) for row in rights._listed([a])],
         "unused": rights._listed(s.unused), "unusedPower": [{"can": w, "namespace": ns} for w, ns in s.power],
         "waits": s.waits, "notes": [*s.notes, *writers], "objects": s.objects,
         "steps": _steps([(h.ref, h.binding) for h in s.away], {s.account})}  # fmt: skip
@@ -879,10 +940,13 @@ def text(r: Obj) -> str:
         lines += [f"{'accepted' if f['accepted'] else f['severity'].upper()} {f['title']}", f"    {f['why']}"]
         if f["accepted"]:
             continue
-        lines += [f"    note: {n}" for n in by[f["objects"][0]]["notes"]]
+        lines += [f"    note: {n}" for n in by.get(f["objects"][0], {"notes": []})["notes"]]
         lines.append(f"  meant to be so? --accept {shlex.quote(f['acceptAs'])}")
     if small := [x["account"] for x in r["accounts"] if x["state"] == "small"]:
         lines.append(f"used all that they hold: {_some(small)}")
+    for x in r["accounts"]:
+        if x["state"] not in ("ready", "wide"):
+            lines += [f"  {x['account']}: {n}" for n in x["notes"] if n.startswith(("Kept", "It holds rights in"))]
     if r["left"]:
         lines.append(f"not looked at, as parts of the platform: {len(r['left'])} accounts, such as {_some(r['left'])}. "
                      "Name one with --for")  # fmt: skip

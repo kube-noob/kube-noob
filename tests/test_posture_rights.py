@@ -183,6 +183,9 @@ def test_acting_as_somebody_else() -> None:
     r = told([ev("get", "pods", "work", "s", code=403, impersonatedUser=who)], objects)
     assert ("", "", ("groups", "users"), ("impersonate",), ()) in new(r)
     # A group that everybody is in counts where the role names it: the API server adds it by itself.
+    only = {"username": "alice", "groups": ["system:authenticated"]}
+    r = told([ev("get", "secrets", "work", "s", impersonatedUser=only)], objects)
+    assert "if it sends that group, it needs the right to act as groups" in str(r["accounts"][0]["notes"])
     named = held([rule("groups", "impersonate", names="dev system:authenticated other")])
     assert new(told([ev("get", "secrets", "work", "s", impersonatedUser=who)], named)) == [
         ("", "", ("groups",), ("impersonate",), ("dev", "system:authenticated"))]  # fmt: skip
@@ -321,6 +324,7 @@ def test_the_files(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     assert cli.main([*line, "--every-api-server"]) == 1
     text = capsys.readouterr().out
     assert "ClusterRoleBinding app is written by the operator shop.v1, which puts it back" in text
+    assert f"written into {out}: 1-new-rights.yaml, 2-take-away.sh, 3-way-back.yaml" in text
     assert sorted(x.name for x in out.iterdir()) == ["1-new-rights.yaml", "2-take-away.sh", "3-way-back.yaml"]
     new_ = list(yaml.safe_load_all((out / "1-new-rights.yaml").read_text()))
     kinds = ("Role", "RoleBinding", "ClusterRole", "ClusterRoleBinding")
@@ -431,6 +435,56 @@ def test_what_the_audit_policy_leaves_out() -> None:
     assert ("work", "", ("configmaps",), ("get",), ()) in kept and "delete" not in str(kept)
 
 
+def test_a_wildcard_on_what_is_left_out() -> None:
+    """How a chart often writes the role of a leader."""
+    seen = [x for x in USUAL if x["objectRef"]["resource"] not in ("events", "leases")]
+    log = [*seen, ev("list", "pods", "work")]
+    for group, verbs in (("coordination.k8s.io", "*"), ("*", "*"), ("*", "get create update")):
+        objects = held([rule("leases events", verbs, group), rule("pods secrets", "list")], "work")
+        kept = new(told(log, objects, usual=False))
+        assert ("work", group, ("events", "leases"), tuple(verbs.split()), ()) in kept, (group, verbs)
+        assert "leases" not in str(new(told([ev("list", "pods", "work")], objects))), (group, verbs)
+
+
+def test_what_is_kept_is_said() -> None:
+    log = [ev("list", "pods", "work")]
+    bind = rule("clusterroles", "bind escalate", RBAC)
+    no_review = [*USUAL, *log]
+    unread = [*log, review("app", "Metadata")]
+    no_secrets = [x for x in no_review if x["objectRef"]["resource"] != "secrets"]
+    for rules, lines, usual, can in (
+        ([bind], log, True, "give rights it does not have"),
+        ([rule("nodes/proxy", "get")], unread, True, "reach every kubelet"),
+        ([rule("nodes/proxy", "get")], no_review, False, "reach every kubelet"),
+        ([rule("secrets", "get")], no_secrets, False, "read every Secret"),
+    ):  # fmt: skip
+        objects = [*held([rule("pods", "list")], "work"), *held(rules)]
+        r = told(lines, objects, usual=usual)
+        assert r["verdict"] == "not-determined" and r["accounts"][0]["state"] == "kept", can
+        said = r["notDetermined"][0]
+        assert can in said["what"] and "no request shows whether it uses that" in said["what"]
+        assert "Kept, and no request shows whether it uses them" in smallest.text(r)
+        assert told(lines, objects, (said["acceptAs"],), usual=usual)["verdict"] == "ok"
+    # One that an accepted account gets later needs a new yes.
+    objects = held([rule("pods secrets", "list")], "work")
+    key = told(log, objects)["findings"][0]["acceptAs"]
+    assert told(log, [*objects, *held([bind])], (key,))["findings"][0]["accepted"] is False
+
+
+def test_the_way_back_of_a_second_run() -> None:
+    log = [ev("list", "pods", "work"), ev("get", "configmaps", "work", "a")]
+    _, files = made(log, held([rule("*", "*")], "work"))
+    mine = list(yaml.safe_load_all(files["1-new-rights.yaml"]))
+    _, files = made(log, [*mine, *held([rule("secrets", "get")], "work")])
+    # What was there is not in the file whose removal is a part of the way back.
+    assert yaml.safe_load(files["1-new-rights.yaml"]) is None and "kubectl get -f" not in files["2-take-away.sh"]
+    # Somebody changed the role that it wrote: the new one takes another name.
+    mine[0]["rules"].append(rule("secrets", "get"))
+    _, files = made(log, mine)
+    again = list(yaml.safe_load_all(files["1-new-rights.yaml"]))
+    assert again[0]["rules"] != mine[0]["rules"] and again[0]["metadata"]["name"] != mine[0]["metadata"]["name"]
+
+
 def test_every_workload_that_could_run_as_it() -> None:
     template = {"spec": {"serviceAccountName": "app", "containers": [{"name": "c", "image": "x"}]}}
 
@@ -473,6 +527,11 @@ def test_a_cron_job_ran_when_a_pod_of_it_asked() -> None:
     assert told(log, objects)["findings"] == []
     log[0]["user"]["extra"] = {"authentication.kubernetes.io/pod-name": ["tidy-29377000-bcdfg"]}
     assert told(log, objects)["findings"]
+    assert told(log, objects, days=55 / 1440)["findings"] == []  # and the log ends 54 minutes after it
+    job = {**cron, "kind": "Job", "metadata": {"name": "once", "namespace": "work"}, "spec": {"template": template}}
+    for status, found in (({"startTime": at(5)}, True), ({"startTime": "2026-12-01T10:00:00Z"}, False), ({}, False)):
+        r = told([ev("list", "pods", "work")], [*objects[:2], {**job, "status": status}, pod("other-0", 3, "other")])
+        assert bool(r["findings"]) is found, status
 
 
 def test_a_role_that_is_not_there() -> None:
@@ -493,8 +552,10 @@ def test_rights_of_everybody() -> None:
         objects[1]["subjects"] = [{"kind": "Group", "name": group, "apiGroup": RBAC}]
         r = told([], objects)
         assert [(f["id"], f["severity"]) for f in r["findings"]] == [("rights-by-group", level)]
-        assert "do anything" in r["findings"][0]["why"]
+        assert "do anything" in r["findings"][0]["why"] and "gives rights to everybody in" in smallest.text(r)
         assert told([], objects, (r["findings"][0]["acceptAs"],))["verdict"] == "ok"
+    r = told([], objects[1:])
+    assert r["findings"] == [] and "its role is not in the files" in str(r["notDetermined"])
     objects[0]["rules"] = [rule("configmaps", "get")]
     assert told([], objects)["findings"] == []
     objects[0]["rules"], objects[1]["subjects"][0]["name"] = [rule("*", "*", "*")], "system:serviceaccounts:kube-system"
@@ -515,6 +576,9 @@ def test_rights_in_every_namespace() -> None:
     )
     assert "ClusterRole" not in files["1-new-rights.yaml"] and "clusterrolebinding/app" in files["2-take-away.sh"]
     assert told([*log, ev("list", "secrets")], objects)["verdict"] == "ok"
+    # One that is not dangerous is told, and is no finding.
+    r = told([ev("get", "configmaps", "work", "a")], held([rule("configmaps", "get")]))
+    assert r["verdict"] == "ok" and "used some of them in work alone" in smallest.text(r)
     # Of two rules for a thing the one with its name is enough.
     objects = held([rule("secrets", "get"), rule("secrets", "get", names="a")], "work")
     r = told([ev("get", "secrets", "work", "a")], objects)
@@ -535,6 +599,10 @@ def test_questions_about_rights() -> None:
     assert ("work", "", ("pods", "secrets"), ("get",), ()) in new(r)
     r = told([ev("get", "pods", "work", "p"), {**own, "requestObject": None}], objects)
     assert "the log does not hold which: some programs stop" in str(r["notDetermined"])
+    # It may ask about a right that it does not have, and the log need not hold the answer.
+    other = {"spec": {"resourceAttributes": {**asks, "resource": "nodes"}}}
+    r = told([ev("get", "pods", "work", "p"), {**own, "requestObject": other}], objects)
+    assert "nodes" not in str(new(r)) and "the files do not allow" not in str(r["accounts"])
     # An administrator who asks for it says nothing of the account.
     acts = {"impersonatedUser": {"username": "system:serviceaccount:work:app"}, "user": {"username": "alice"}}
     r = told([{**own, **acts}], objects)
@@ -559,9 +627,10 @@ def test_other_rights_that_the_api_server_asks_for() -> None:
     r = told([ev("update", "configmaps", "work", "x", requestObject=owner)], objects)
     assert ("", "example.com", ("ingresses/finalizers",), ("update",), ()) in new(r)
     assert ("", "", ("configmaps",), ("update",), ()) in new(r)
-    r = told([ev("list", "routes.route.openshift.io", who="alice"),
-              ev("update", "configmaps", "work", "x", requestObject=owner)], objects)  # fmt: skip
-    assert ("", "", ("configmaps",), ("update", "delete"), ()) in new(r)
+    route = ev("list", "routes.route.openshift.io", who="alice")
+    for log in ([route, ev("update", "configmaps", "work", "x", requestObject=owner)],
+                [ev("update", "configmaps", "work", "x", requestObject=owner), route]):  # fmt: skip
+        assert ("", "", ("configmaps",), ("update", "delete"), ()) in new(told(log, objects))
     # A quota refuses what the authorizer allowed.
     yes = {"annotations": {"authorization.k8s.io/decision": "allow"}}
     assert ("", "", ("pods",), ("create",), ()) in new(
@@ -575,7 +644,10 @@ def test_a_role_too_large_or_wrong() -> None:
     many = " ".join(f"r{i}" for i in range(40))
     big = {"apiGroups": many.split(), "resources": many.split(), "verbs": many.split()}
     r = told([ev("list", "pods", "work")], held([big], "work"))
-    assert "more than 20000 rights" in str(r["notDetermined"])
+    assert "holds more than 20000 rights" in str(r["notDetermined"])
+    everybody = held([big], "work")
+    everybody[1]["subjects"] = [{"kind": "Group", "name": "system:authenticated", "apiGroup": RBAC}]
+    assert "too large to look at" in str(told([], everybody)["notDetermined"])
     good = held([rule("pods secrets", "list")], "work")
     for part, value in (("rules", 5), ("roleRef", 5), ("subjects", 5), ("subjects", [5]), ("subjects", [{"name": 5}])):
         bad = held([rule("pods", "list")], "work", "second")

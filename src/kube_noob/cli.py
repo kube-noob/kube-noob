@@ -4633,8 +4633,8 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         "as the use of a SecurityContextConstraints, a kubelet's metrics or create beside an apply, are kept or added. "
         "Where the log is not enough, because it is short, a workload did not start in it or a CronJob did not run, "
         "it says so and writes nothing for that account. Offline: it reads files only and changes nothing. Exit "
-        "codes: 0 nothing to take away, 1 at least one account with rights that it does not use, 2 a usage error, 4 "
-        "refused, such as more than 20,000 objects, 5 not determined. Example: kubectl get "
+        "codes: 0 nothing to take away, 1 an account does not use what it holds or everybody has a dangerous right by "
+        "a group, 2 a usage error, 4 refused, such as more than 20,000 objects, 5 not determined. Example: kubectl get "
         "pods,replicasets,deployments,daemonsets,statefulsets,jobs,cronjobs,serviceaccounts,roles,clusterroles,"
         "rolebindings,clusterrolebindings -A -o yaml > export.yaml && kube-noob posture rights -f export.yaml "
         "--audit-log audit.log --every-api-server --output-dir smaller",
@@ -10494,12 +10494,15 @@ def _posture_rights(a: argparse.Namespace, fmt: str) -> int:
     refuse_if_no_objects([d for _, docs in files for d in docs])
     trail = smallest.read_log(line for f in a.audit_log for line in _lines(f))
     report, out = smallest.report(files, trail, only, a.days, a.every_api_server, a.accept, a.narrow)
+    said = smallest.text(report)
+    out = out if target is not None else {}
     if target is not None and out:
         target.mkdir(parents=True, exist_ok=True)
         for name, body in out.items():
             (target / name).write_text(body, encoding="utf-8", errors="replace")
+        said += f"\nwritten into {target}: {', '.join(out)}"
     report["written"] = [str(target / name) for name in out] if target is not None else []
-    _tprint(smallest.text(report)) if a.format == "text" else _emit(report, fmt)
+    _tprint(said) if a.format == "text" else _emit(report, fmt)
     return smallest.exit_code(report)
 
 

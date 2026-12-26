@@ -2364,7 +2364,7 @@ HIGH shop/reporter holds a wildcard and used 3 rights
     What it did not use lets it do anything in the whole cluster
 not determined:
   - shop/billing holds 24 rights and used 2 rights, but whether it needs more is not known:
-    CronJob/shop/month-end did not run while the log was written
+    CronJob/shop/month-end: no run of it is in the log
 ```
 
 The folder has three files: `1-new-rights.yaml` with the new roles, `2-take-away.sh`, which ends the old bindings once
@@ -2382,17 +2382,19 @@ rights again. Nothing is changed until you run them. Then watch the log for refu
   a workload of it did not start in that time with an hour after it or a CronJob did not run, when a role is not in the
   files, when it asked about its own rights and the log does not hold which, or when it did something that the files do
   not allow.
-- What an account holds in every namespace and used in some is told, and `--narrow` writes it for those alone. That
-  breaks a program that works in each new namespace.
+- A right that is kept although no request shows its use is named in the report. A dangerous one, such as `escalate` or
+  `nodes/proxy`, makes the answer "not determined" until you accept it.
+- What an account holds in every namespace and used in some alone is named, and is a finding when it is dangerous.
+  `--narrow` writes it for those namespaces. That breaks a program that works in each new one.
 - Rights that everybody in a namespace or in the cluster has by a group are findings of their own when they are
   dangerous: no log says who needs them.
 - Accounts in `kube-*`, `openshift-*` and other namespaces of the platform are only counted. Name one with `--for`.
 - A binding that Helm, an operator, Argo CD or Flux wrote is named with its writer, who would put it back.
 
-It exits 0 when every account uses what it holds, 1 when one does not, and 5 when that could not be told. CI applies the
-roles on a real cluster (Kubernetes 1.33 and 1.37), also for CoreDNS, the network and the storage of the cluster, takes
-the old rights away, restarts everything and lets it work again: no request may be refused, and what was taken away has
-to be.
+It exits 0 when nothing is to be taken away, 1 when an account does not use what it holds or everybody has a dangerous
+right, and 5 when that could not be told. CI applies the roles on a real cluster (Kubernetes 1.33 and 1.37), also for
+CoreDNS, the network and the storage of the cluster, takes the old rights away, restarts everything and lets it work
+again: no request may be refused, and what was taken away has to be.
 
 ### What did the intruder leave behind?
 
