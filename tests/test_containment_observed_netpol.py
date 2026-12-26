@@ -782,8 +782,33 @@ def test_sarif_an_unwitnessed_window_is_an_error_and_no_never_seen_result(tmp_pa
 
 def test_sarif_an_unexplained_connection_is_an_error(tmp_path: Path) -> None:
     rc, doc = _sarif(tmp_path, [*WIDE_TRAFFIC, flow(WEB, API, 7000, "egress")])
-    (bad,) = [r for r in doc["runs"][0]["results"] if r["ruleId"] == export.UNEXPLAINED_RULE]
-    assert rc == 5 and (bad["level"], bad["properties"]["classification"]) == ("error", export.EVIDENCE_GAP)
+    bad = [r for r in doc["runs"][0]["results"] if r["ruleId"] == export.UNEXPLAINED_RULE]
+    assert rc == 5 and len(bad) == 2  # neither the way out of the one nor the way into the other is allowed
+    assert {(b["level"], b["properties"]["classification"]) for b in bad} == {("error", export.EVIDENCE_GAP)}
+
+
+def test_a_connection_is_asked_at_both_ends_of_it() -> None:
+    """The records of a real cluster (Cilium 1.19, G675): the way there is EGRESS at the node of the server as well, and
+    INGRESS is the way back. Read by the direction alone nobody was ever seen asking, and what comes in was closed."""
+
+    def real(at: str) -> list[str]:
+        way_there = flow(WEB, API, 8080, "egress", at)
+        way_back = flow(API, WEB, 40000, "ingress", at, is_reply=True, src_ip="10.0.0.9", dst_ip="10.0.0.5")
+        return [way_there, way_there, way_back, way_back]  # one of each from the node of either end
+
+    lines = [*background(), *(x for at in (BEFORE, MID, AFTER) for x in real(at))]
+    doc = compiled(cluster(), lines)
+    ingress = of(doc, "api")["proposal"]["policy"]["spec"]["ingress"]
+    assert [r["ports"] for r in ingress] == [[{"protocol": "TCP", "port": 8080}]]
+    assert ingress[0]["from"][0]["podSelector"] == {"matchLabels": {"app": "web"}}
+    assert of(doc, "web")["proposal"]["policy"]["spec"]["ingress"] == []
+    assert not of(doc, "api")["directions"]["ingress"]["observedUnexplained"]
+
+
+def test_a_drop_stays_with_the_end_whose_policy_made_it() -> None:
+    dropped = flow(WEB, API, 9999, "egress", verdict="DROPPED", drop_reason_desc="POLICY_DENIED")
+    doc = wide([*WIDE_TRAFFIC, dropped])
+    assert "9999" not in str(of(doc, "api")["directions"]["ingress"]) and "9999" in str(of(doc, "web")["directions"])
 
 
 def test_nanosecond_times_and_a_byte_order_mark_are_read() -> None:

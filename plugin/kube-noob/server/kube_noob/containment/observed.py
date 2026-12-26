@@ -1114,8 +1114,11 @@ def compile_documents(
             + (f" in namespace(s) {', '.join(namespaces)}" if namespaces else "")
             + ": the input holds no pod spec there"
         )
-    # Each record goes to the workload at its own end: an egress record is about its source, an ingress record
-    # about its destination, as the node that wrote it saw it.
+    # A forwarded record goes to the workloads at both ends of it. `traffic_direction` does not say whose end it is
+    # about: Cilium 1.19 writes EGRESS for the way there at the client's node and at the server's too, and INGRESS only
+    # for the way back (G675; read off a cluster by scripts/default_deny_kind_test.py). Read as the record's own end, no
+    # workload was ever asked, and a proposal closed what comes in. A drop stays with the end its direction names, whose
+    # policy decided it.
     seen: dict[tuple[str, str], dict[tuple[Peer, str, int | None, str], Seen]] = {}
     strange: dict[tuple[str, str], dict[str, int]] = {}
     subjects: dict[tuple[str, str], set[str]] = {}
@@ -1126,23 +1129,25 @@ def compile_documents(
     for n, r in enumerate(rec for log in logs for rec in log.records):
         if not n % 4096:
             limits.check_time("placing the observed flows", evidence=True)
-        owners: set[str] = set()
+        owners: dict[str, set[str]] = {}
+        sides = {"egress": (r.src, r.dst), "ingress": (r.dst, r.src)}
         if r.direction in DIRECTIONS:
-            subject, other = (r.src, r.dst) if r.direction == "egress" else (r.dst, r.src)
-            if subject.pod and subject.ns:
-                owners = review.of_pod(subject.ns, subject.pod) & reviewed_refs
+            for direction, (subject, _) in sides.items():
+                if not (subject.pod and subject.ns):
+                    continue
+                refs = review.of_pod(subject.ns, subject.pod) & reviewed_refs
                 if r.verdict == "FORWARDED":
                     # Only a forwarded record shows the source exports what this comparison reads (rt35 H1).
                     subjects.setdefault((subject.ns, subject.pod), set()).add(r.node)
                 if (subject.ns, subject.pod) not in review.w._pods:
                     # A pod of the workload that the input does not hold: where it ran is not known (rt35 H3).
-                    for ref in owners:
+                    for ref in refs:
                         ghosts.setdefault(ref, set()).add(f"{subject.ns}/{subject.pod}")
+                if refs and (r.verdict == "FORWARDED" or direction == r.direction):
+                    owners[direction] = refs
         else:
             # A record with no direction this reader knows: held against every reviewed workload at either end.
-            for end in (r.src, r.dst):
-                owners |= review.of_pod(end.ns, end.pod) & reviewed_refs
-            for ref in owners:
+            for ref in {x for end in (r.src, r.dst) for x in review.of_pod(end.ns, end.pod) & reviewed_refs}:
                 for direction in DIRECTIONS:
                     bucket = strange.setdefault((ref, direction), {})
                     what = f"a record with no traffic direction ({r.verdict.lower()})"
@@ -1152,22 +1157,23 @@ def compile_documents(
             unplaced += 1
             continue
         if r.reply or r.verdict in _NOT_A_VERDICT:
-            continue  # the other end's connection, or a trace point: the record still shows the source was watching
-        peer = review.peer(other, r.direction)
-        for ref in owners:
-            key = (ref, r.direction)
-            if peer.kind == "own-node":
-                own_node[key] = own_node.get(key, 0) + 1
-                continue
-            if r.verdict == "DROPPED":
-                state = "denied" if r.drop in POLICY_DROPS else f"dropped:{r.drop or 'no reason given'}"
-            elif r.verdict == "FORWARDED":
-                state = "forwarded"
-            else:
-                state = f"verdict:{r.verdict}"
-            tally = seen.setdefault(key, {}).setdefault((peer, r.proto, r.port, state), Seen(peer, r.proto, r.port))
-            tally.count += 1
-            tally.last = max(tally.last, r.at)
+            continue  # the way back, or a trace point: the record still shows the source was watching
+        if r.verdict == "DROPPED":
+            state = "denied" if r.drop in POLICY_DROPS else f"dropped:{r.drop or 'no reason given'}"
+        elif r.verdict == "FORWARDED":
+            state = "forwarded"
+        else:
+            state = f"verdict:{r.verdict}"
+        for direction, refs in owners.items():
+            peer = review.peer(sides[direction][1], direction)
+            for ref in refs:
+                key = (ref, direction)
+                if peer.kind == "own-node":
+                    own_node[key] = own_node.get(key, 0) + 1
+                    continue
+                tally = seen.setdefault(key, {}).setdefault((peer, r.proto, r.port, state), Seen(peer, r.proto, r.port))
+                tally.count += 1
+                tally.last = max(tally.last, r.at)
     workloads: list[dict[str, Any]] = []
     refused: list[dict[str, str]] = []
     proposals: list[dict[str, Any]] = []

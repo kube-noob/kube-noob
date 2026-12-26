@@ -233,6 +233,21 @@ def main() -> int:
         for path in sorted(steps.glob("*.yaml")):
             print(path.read_text(encoding="utf-8"), flush=True)
 
+        # `posture netpol` reads the same flows (G675). What it proposes has to let in who was seen asking.
+        words = [sys.executable, "-m", "kube_noob.cli", "posture", "netpol", "-f", str(home / "export.json"), *watched,
+                 "--flows-unfiltered", "--window-start", start, "--window-end", end, "-n", "web", "-n", "shop",
+                 "--format", "json"]  # fmt: skip
+        p = subprocess.run(words, capture_output=True, text=True, check=False, timeout=300)
+        found = {w["workload"]: w for w in json.loads(p.stdout)["workloads"]} if p.stdout else {}
+        for name in ("Deployment/shop/orders", "StatefulSet/shop/db"):
+            w = found.get(name, {})
+            used = w.get("directions", {}).get("ingress", {}).get("allowedAndUsed")
+            shown = {k: w.get(k) for k in ("unwitnessed", "proposal")}
+            expect(f"posture netpol sees who asks {name}", bool(used), p.stderr or shown)
+            policy = (w.get("proposal") or {}).get("policy")
+            expect(f"and does not close {name}", policy is None or bool(policy["spec"]["ingress"]), policy)
+            print(json.dumps(shown)[:1500], flush=True)
+
         needed = [*USED, *DECLARED]
         for path in sorted(steps.glob("*.yaml")):
             print(run(KUBECTL, "apply", "-f", str(path)), flush=True)
