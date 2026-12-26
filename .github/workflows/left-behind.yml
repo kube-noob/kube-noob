@@ -1,0 +1,50 @@
+name: left-behind
+
+# `kube-noob posture left-behind` (G682) against a real cluster: an intruder goes from login to login there, and the
+# command has to name exactly what he made.
+on:
+  push:
+    paths:
+      - "src/kube_noob/leftbehind.py"
+      - "scripts/left_behind_kind_test.py"
+      - ".github/workflows/left-behind.yml"
+  schedule:
+    - cron: "23 5 * * 5"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: left-behind-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  intruder:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {k8s: "1.33", kind: v0.32.0, kubectl: v1.33.12,
+             node: "kindest/node:v1.33.12@sha256:3f5c8443c620245e4d355cfe09e96a91ead32ceaa569d3f1ca9edf0cb2fe2ff4"}
+          - {k8s: "1.37", kind: v0.33.0, kubectl: v1.37.1,
+             node: "kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5"}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
+        with:
+          install_only: true
+          version: ${{ matrix.kind }}
+          kubectl_version: ${{ matrix.kubectl }}
+      - run: pip install -e .
+      - name: What he made, and what is still there
+        run: python scripts/left_behind_kind_test.py --image "$NODE_IMAGE"
+        env:
+          NODE_IMAGE: ${{ matrix.node }}
