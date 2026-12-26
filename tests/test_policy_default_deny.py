@@ -15,7 +15,7 @@ import pytest
 from kube_noob import cli, isolate
 from kube_noob.containment import observed
 from kube_noob.debug import netpol
-from kube_noob.errors import ConfigError, KubeNoobError
+from kube_noob.errors import ConfigError
 from kube_noob.sanitize import safe_load_all_bounded
 from kube_noob.yamlio import load_documents
 
@@ -300,9 +300,16 @@ def test_a_pod_that_is_gone_keeps_its_namespace_and_a_stateful_set_itself() -> N
 
 
 def test_the_files_are_asked_before_they_are_written(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(isolate, "_seen", lambda *_: None)
-    with pytest.raises(KubeNoobError, match="would cut ingress"):
-        ask(shop(), watched(*SEEN))
+    real = isolate._seen
+
+    def forgetful(world: Any, w: Any, way: str) -> None:
+        if w.ref != "Deployment/shop/db":
+            real(world, w, way)
+
+    monkeypatch.setattr(isolate, "_seen", forgetful)
+    r, files = ask(shop(), watched(*SEEN))
+    assert "would cut ingress" in str(r["notDetermined"]) and "mistake in kube-noob" in str(r["notDetermined"])
+    assert [s["namespace"] for s in r["steps"]] == ["web"] and set(files) == {"01-web.yaml", "undo/01-web.yaml"}
 
 
 def test_the_command_writes_the_steps_and_never_over_old_ones(
@@ -582,3 +589,126 @@ def test_the_time_does_not_grow_with_workloads_times_records(monkeypatch: pytest
 def test_a_field_of_another_type_is_no_crash(change: Obj) -> None:
     with contextlib.suppress(ConfigError):
         ask([*shop(), {**service("x"), **change}], watched(*SEEN))
+
+
+# -- a second review ---------------------------------------------------------------------------------------------------
+
+
+def test_a_second_run_keeps_what_the_first_one_kept() -> None:
+    _, files = ask(shop(), watched(*SEEN))
+    held = policies(files)
+    db = next(p for p in held if p["metadata"]["name"] == "kube-noob-ingress-deployment-db")
+    db["spec"]["ingress"].append({"from": [{"podSelector": {"matchLabels": {"app": "idle"}}}]})  # by hand
+    r, again = ask([*shop(), *held], watched(SEEN[0]))
+    assert r["verdict"] == "ready"
+    for src in ("shop/orders", "shop/idle"):
+        assert passes(shop(), again, src, "shop/db", 5432) == "allowed"
+    assert passes(shop(), again, "web/front", "shop/db", 5432) == "denied"
+    r, again = ask([*shop(), *held], watched()[:9])  # nobody watched: what is closed is not opened for that
+    assert passes(shop(), again, "web/front", "shop/db", 5432) == "denied"
+    drop = flow(end("front", "web"), end("db"), 5432, "there", verdict="DROPPED", drop_reason_desc="POLICY_DENIED")
+    r, _ = ask([*shop(), *held], watched(*SEEN, drop))
+    assert "dropped=shop" in str(r["notDetermined"]) and "web/front-0 to shop/db-0 TCP 5432" in str(r["notDetermined"])
+    assert ask(shop(), watched(*SEEN, drop))[0]["verdict"] == "ready"
+
+
+def test_the_undo_of_a_second_run_leaves_the_first_one() -> None:
+    world = [*shop(), ns("kube-system"), *app("coredns", "kube-system")]
+    _, first = ask(world, watched(*SEEN))
+    r, second = ask([*world, *policies(first)], watched(*SEEN), egress=True)
+    undo = [d for n, x in second.items() if n.startswith("undo/0") for d in safe_load_all_bounded(x) if d]
+    before = [d for n, x in second.items() if n.startswith("undo/before-") for d in safe_load_all_bounded(x) if d]
+    assert {p["spec"]["policyTypes"][0] for p in undo} == {"Egress"}
+    assert sorted(p["metadata"]["name"] for p in before) == sorted(p["metadata"]["name"] for p in policies(first))
+    assert "kubectl apply -f steps/undo/before-01-web.yaml && kubectl delete" in isolate.text(r, "steps")
+    _, third = ask([*world, *policies(second)], watched(*SEEN))
+    assert not [p for p in policies(third) if p["spec"]["policyTypes"] != ["Ingress"]]
+
+
+def test_the_controllers_of_one_operator_are_workloads_of_their_own() -> None:
+    host, pod = app("a-host", hostNetwork=True), app("b-pod")
+    pg = app("pg", kind="StatefulSet", port=5432)
+    for top in (host[0], pod[0], pg[0]):
+        top["metadata"]["ownerReferences"] = [
+            {"apiVersion": "a.b/v1", "kind": "Storage", "name": "s", "controller": True}
+        ]
+    world = [*shop(), *host, *pod, *pg, service("b-pod", type="LoadBalancer")]
+    r, files = ask(world, watched(*SEEN))
+    assert r["verdict"] == "ready"
+    assert passes(world, files, "web/front", "shop/b-pod", 8080) == "allowed"
+    assert passes(world, files, "shop/pg", "shop/pg", 7000) == "allowed"
+    mixed = [owned(f"m-{i}", ("a.b/v1", "Mix", "m"), {"m": "1"}) for i in (1, 2)]
+    mixed[0]["spec"]["hostNetwork"] = True
+    assert "on the host's network and some are not" in str(ask([*shop(), *mixed], watched())[0]["notDetermined"])
+
+
+def test_labels_that_name_a_release_select_nothing() -> None:
+    old, new = ({"app": "pay", "app.kubernetes.io/version": v, "helm.sh/chart": f"pay-{v}"} for v in ("1.2", "1.3"))
+    owner = ("argoproj.io/v1alpha1", "Rollout", "pay")
+    asks = flow(end("orders"), {"namespace": "shop", "pod_name": "pay-1", "labels": []}, 8080)
+    r, files = ask([*shop(), owned("pay-1", owner, old)], watched(*SEEN, asks))
+    assert passes([*shop(), owned("pay-2", owner, new)], files, "shop/orders", "shop/pod/pay-2", 8080) == "allowed"
+    assert [x["acceptAs"] for x in r["notDetermined"]] == ["labels=Rollout/shop/pay"]
+    there = {"apiVersion": owner[0], "kind": owner[1], "metadata": {"name": "pay", "namespace": "shop"},
+             "spec": {"selector": {"matchLabels": {"app": "pay"}}}}  # fmt: skip
+    r, files = ask([*shop(), owned("pay-1", owner, old), there], watched(*SEEN, asks))
+    assert r["verdict"] == "ready"
+    policy = next(p for p in policies(files) if p["metadata"]["name"] == "kube-noob-ingress-rollout-pay")
+    assert policy["spec"]["podSelector"] == {"matchLabels": {"app": "pay"}}
+
+
+def test_an_answer_from_another_port_of_the_same_pods() -> None:
+    _, files = ask(shop(), watched(*SEEN, flow(end("orders"), end("db"), 9187, "back")))
+    assert passes(shop(), files, "shop/orders", "shop/db", 9187) == "allowed"
+
+
+def test_a_record_before_the_window_is_none_of_it() -> None:
+    world = shop()
+    world[8]["metadata"]["creationTimestamp"] = AFTER
+    r, _ = ask(world, watched(SEEN[0], flow(end("orders"), end("db"), 5432, at=BEFORE)))
+    assert "open=ingress:Deployment/shop/db" in str(r["notDetermined"])
+
+
+def test_what_another_policy_leaves_open_is_not_called_closed() -> None:
+    admin = app("dbadmin")
+    for labels in (admin[0]["spec"]["selector"]["matchLabels"], admin[0]["spec"]["template"]["metadata"]["labels"],
+                   admin[1]["metadata"]["labels"]):  # fmt: skip
+        labels |= {"app": "db", "role": "admin"}
+    world = [*shop(), *admin]
+    world[8]["metadata"]["creationTimestamp"] = AFTER
+    r, _ = ask(world, watched(SEEN[0]))
+    assert "ingress of Deployment/shop/dbadmin" not in r["steps"][-1]["closes"]
+    assert "open=ingress:Deployment/shop/dbadmin" in str(r["notDetermined"])
+
+
+@pytest.mark.parametrize(("env", "port"), [
+    ({"DB_HOST": "db.example.com", "DB_PORT": "5433"}, 5433), ({"PEER": "203.0.113.7:5434"}, 5434),
+    ({"DB_HOST": "db.example.com"}, None), ({"URL": "http://far:5435/x"}, 5435),
+])  # fmt: skip
+def test_an_address_outside_in_every_spelling(env: dict[str, str], port: int | None) -> None:
+    world = [*shop(), service("far", type="ExternalName", externalName="db.example.com", ports=[], selector=None)]
+    world[5]["spec"]["template"]["spec"]["containers"][0]["env"] = [{"name": k, "value": v} for k, v in env.items()]
+    r, files = ask(world, watched(), egress=True)
+    rules = next(p for p in policies(files) if p["metadata"]["name"] == "kube-noob-egress-deployment-orders")
+    held = {p["port"] for x in rules["spec"]["egress"] if "to" in x for p in x["ports"]}
+    assert held == ({port} if port else set())
+    assert ("outside=Deployment/shop/orders" in str(r["notDetermined"])) is (port is None)
+
+
+def test_many_answers_do_not_take_long(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = 0
+    real = isolate._ports
+
+    def count(*a: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        return real(*a)
+
+    monkeypatch.setattr(isolate, "_ports", count)
+    many = [
+        x
+        for i in range(300)
+        for x in flow(WORLD, end("orders"), 80, "back", ips=(f"203.0.113.{i % 250}", f"9.9.{i}.1"))
+    ]
+    ask([*shop(), service("orders")], watched(many))
+    assert calls < 20

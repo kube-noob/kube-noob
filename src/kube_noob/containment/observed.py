@@ -516,6 +516,7 @@ class _Review:
         self.namespaces = {
             str(ap._name(d)) for d in docs if d.get("kind") == "Namespace" and isinstance(d.get("metadata"), dict)
         }
+        self._asked: dict[tuple[str, int | None], set[int]] = {}
         self.count: dict[str, int] = {}
         for site in every:
             self.count[site.ref] = self.count.get(site.ref, 0) + 1
@@ -536,6 +537,31 @@ class _Review:
         if len(parts) != 3 or "[" in ref or "#" in ref:
             return None
         return self.inv.workloads.get((parts[1], parts[0].lower(), parts[2]))
+
+    def asked(self, ref: str, port: int | None) -> set[int]:
+        """The ports of a workload's pods behind the Services that are asked at ``port``."""
+        if (ref, port) not in self._asked:
+            me, site = self.endpoint(ref), self.sites.get(ref)
+            out: set[Any] = set()
+            names = {
+                p.get("name"): p.get("containerPort")
+                for c in reversed(site.spec.get("containers") or [] if site is not None else [])
+                for p in reversed(c.get("ports") or [])
+            }
+            for d in self.docs:
+                want = ap._get(d, "spec", "selector")
+                if me is None or d.get("kind") != "Service" or ap._ns(d) != me.namespace:
+                    continue
+                if not want or not isinstance(want, dict):
+                    continue
+                if any(me.labels.get(str(k)) != str(v) for k, v in want.items()):
+                    continue
+                for p in ap._get(d, "spec", "ports") or []:
+                    if p.get("port") == port:
+                        target = p.get("targetPort") or port
+                        out.add(names.get(target) if isinstance(target, str) else target)
+            self._asked[ref, port] = {x for x in out if isinstance(x, int)}
+        return self._asked[ref, port]
 
     def belongs_lower(self, ns: str, kind: str, name: str) -> bool:
         """Whether the workload the evaluator keys `(ns, kind, name)` is owned by another in the input."""
@@ -1120,6 +1146,8 @@ def compile_documents(
     # workload was ever asked, and a proposal closed what comes in. A drop stays with the end its direction names, whose
     # policy decided it.
     seen: dict[tuple[str, str], dict[tuple[Peer, str, int | None, str], Seen]] = {}
+    there: set[tuple[End, End, str, int | None]] = set()
+    answers: dict[tuple[End, End, str, int | None], Record] = {}
     strange: dict[tuple[str, str], dict[str, int]] = {}
     subjects: dict[tuple[str, str], set[str]] = {}
     unplaced = 0
@@ -1131,6 +1159,7 @@ def compile_documents(
             limits.check_time("placing the observed flows", evidence=True)
         owners: dict[str, set[str]] = {}
         sides = {"egress": (r.src, r.dst), "ingress": (r.dst, r.src)}
+        decided = r.verdict == "DROPPED" and r.drop in POLICY_DROPS
         if r.direction in DIRECTIONS:
             for direction, (subject, _) in sides.items():
                 if not (subject.pod and subject.ns):
@@ -1143,7 +1172,7 @@ def compile_documents(
                     # A pod of the workload that the input does not hold: where it ran is not known (rt35 H3).
                     for ref in refs:
                         ghosts.setdefault(ref, set()).add(f"{subject.ns}/{subject.pod}")
-                if refs and (r.verdict == "FORWARDED" or direction == r.direction):
+                if refs and (not decided or direction == r.direction):
                     owners[direction] = refs
         else:
             # A record with no direction this reader knows: held against every reviewed workload at either end.
@@ -1156,8 +1185,13 @@ def compile_documents(
         if not owners:
             unplaced += 1
             continue
-        if r.reply or r.verdict in _NOT_A_VERDICT:
-            continue  # the way back, or a trace point: the record still shows the source was watching
+        if r.verdict in _NOT_A_VERDICT:
+            continue  # a trace point: the record still shows the source was watching
+        if r.reply:
+            if r.verdict == "FORWARDED":
+                answers.setdefault((r.dst, r.src, r.proto, r.sport), r)
+            continue
+        there.add((r.src, r.dst, r.proto, r.port))
         if r.verdict == "DROPPED":
             state = "denied" if r.drop in POLICY_DROPS else f"dropped:{r.drop or 'no reason given'}"
         elif r.verdict == "FORWARDED":
@@ -1172,6 +1206,24 @@ def compile_documents(
                     own_node[key] = own_node.get(key, 0) + 1
                     continue
                 tally = seen.setdefault(key, {}).setdefault((peer, r.proto, r.port, state), Seen(peer, r.proto, r.port))
+                tally.count += 1
+                tally.last = max(tally.last, r.at)
+    # The way back alone is a connection too. It names the port of the Service where one was asked, so which port of
+    # the pod it was is not said, and nothing is tightened for its two ends.
+    for n, ((client, server, proto, port), r) in enumerate(answers.items()):
+        if not n % 256:
+            limits.check_time("placing the observed flows", evidence=True)
+        refs = review.of_pod(server.ns, server.pod)
+        if any(
+            (client, server, proto, p) in there for p in {port, *(x for ref in refs for x in review.asked(ref, port))}
+        ):
+            continue
+        for direction, own, other in (("egress", client, server), ("ingress", server, client)):
+            peer = review.peer(other, direction)
+            for ref in review.of_pod(own.ns, own.pod) & reviewed_refs if peer.kind != "own-node" else ():
+                tally = seen.setdefault((ref, direction), {}).setdefault(
+                    (peer, proto, port, "verdict:only its answer was seen"), Seen(peer, proto, port)
+                )
                 tally.count += 1
                 tally.last = max(tally.last, r.at)
     workloads: list[dict[str, Any]] = []

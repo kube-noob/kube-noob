@@ -3194,6 +3194,9 @@ step 2: shop (3 closed, 1 left open)
   another workload's Pods, or a policy of today that holds only some of the Pods. `--accept` takes a line you looked into.
 - Apply the file as it is: each policy comes before those that also select its Pods. The undo has a file of its own,
   because in the order of the first one it would cut before it opens.
+- Run it again whenever you like, for `--egress` or with the flows of another month. It keeps every rule of the earlier
+  run, and each one that you wrote into its policies by hand; delete a policy first to have it made from nothing. What a
+  policy dropped since then is asked about, and the undo of the later run puts the earlier policies back.
 - It closes what comes in. `--egress` closes what goes out as well; do that when the first side has held for a while.
 - `--flows` is `hubble observe -o json` from every node, made without a filter, with a record before and after the window
   and none of its nodes silent for more than ten minutes. A window should hold what your cluster does in a week, and a

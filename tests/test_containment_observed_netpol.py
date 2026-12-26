@@ -787,13 +787,19 @@ def test_sarif_an_unexplained_connection_is_an_error(tmp_path: Path) -> None:
     assert {(b["level"], b["properties"]["classification"]) for b in bad} == {("error", export.EVIDENCE_GAP)}
 
 
+def answer(server: dict[str, Any], client: dict[str, Any], port: int, at: str = MID) -> str:
+    l4 = {"TCP": {"source_port": port, "destination_port": 40000}}
+    ips = {"src_ip": "10.0.0.9", "dst_ip": "10.0.0.5"}
+    return flow(server, client, 40000, "ingress", at, is_reply=True, l4=l4, **ips)
+
+
 def test_a_connection_is_asked_at_both_ends_of_it() -> None:
     """The records of a real cluster (Cilium 1.19, G675): the way there is EGRESS at the node of the server as well, and
     INGRESS is the way back. Read by the direction alone nobody was ever seen asking, and what comes in was closed."""
 
     def real(at: str) -> list[str]:
         way_there = flow(WEB, API, 8080, "egress", at)
-        way_back = flow(API, WEB, 40000, "ingress", at, is_reply=True, src_ip="10.0.0.9", dst_ip="10.0.0.5")
+        way_back = answer(API, WEB, 8080, at)
         return [way_there, way_there, way_back, way_back]  # one of each from the node of either end
 
     lines = [*background(), *(x for at in (BEFORE, MID, AFTER) for x in real(at))]
@@ -803,6 +809,30 @@ def test_a_connection_is_asked_at_both_ends_of_it() -> None:
     assert ingress[0]["from"][0]["podSelector"] == {"matchLabels": {"app": "web"}}
     assert of(doc, "web")["proposal"]["policy"]["spec"]["ingress"] == []
     assert not of(doc, "api")["directions"]["ingress"]["observedUnexplained"]
+
+
+@pytest.mark.parametrize("line", [
+    answer(API, WEB, 9187),
+    flow(WEB, API, 9187, "egress", verdict="REDIRECTED"),
+    flow(WEB, API, 9187, "egress", verdict="AUDIT"),
+    flow(WEB, API, 9187, "egress", verdict="DROPPED", drop_reason_desc="CT_MAP_INSERTION_FAILED"),
+])  # fmt: skip
+def test_what_was_not_plainly_forwarded_is_not_lost_at_the_server(line: str) -> None:
+    """Every record of the way there names the client's direction, so the server's side has to be asked as well."""
+    row = of(compiled(cluster(), [*bracket(), line]), "api")
+    inward = row["directions"]["ingress"]
+    if "CT_MAP" in line:
+        assert inward["droppedOtherwise"] == {"CT_MAP_INSERTION_FAILED": 1}
+    else:
+        assert row["proposal"]["state"] == "not-proposed" and "9187" in str(inward["observedUnexplained"])
+
+
+def test_an_answer_that_names_the_port_of_the_service() -> None:
+    svc = {"apiVersion": "v1", "kind": "Service", "metadata": {"name": "api", "namespace": "shop"},
+           "spec": {"selector": {"app": "api"}, "ports": [{"port": 80, "targetPort": 8080}]}}  # fmt: skip
+    for docs, blocked in ((cluster(), True), ([*cluster(), svc], False)):
+        row = of(compiled(docs, [*bracket(), answer(API, WEB, 80)]), "api")
+        assert bool(row["directions"]["ingress"]["observedUnexplained"]) is blocked
 
 
 def test_a_drop_stays_with_the_end_whose_policy_made_it() -> None:
