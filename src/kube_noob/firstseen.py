@@ -37,10 +37,10 @@ Obj = dict[str, Any]
 #: A verb, a kind of object with its API group, and a subresource; for a path that is no object, the verb and the path
 Deed = tuple[str, str, str]
 #: A namespace, and a name where that is told apart. The namespace is "" for a kind that is in none, and
-#: ``EVERYWHERE`` for a request that is about all of them.
+#: ``EVERYWHERE`` for a request that is about all of them. A guard is a place of its own: "monitoring/falco".
 Place = tuple[str, str]
-#: What becomes usual when a finding is accepted: ("deed", …, how it ended), ("as", who, how it ended), ("with",
-#: program) or ("in", group)
+#: What becomes usual when a finding is accepted: ("deed", …, how it ended), ("as", who), ("with", program) or
+#: ("in", group)
 Key = tuple[str, ...]
 EVERYWHERE = "*"
 _HEAD = "kube-noob first-seen"
@@ -53,7 +53,8 @@ ANYWHERE = 5
 PROXY = 20
 #: So many different things that an account never did and may not do, and it is trying what it can.
 TRYING = 5
-DONE, FAILED, REFUSED = "done", "failed", "refused"
+#: How a request ended. ``UNSURE``: with an error of the server, and it may be done all the same.
+DONE, UNSURE, FAILED, REFUSED = "done", "unsure", "failed", "refused"
 #: Three digits or more are a number that somebody counts up: pr-1234, and the 1234 is not what is new about it.
 _COUNTED = re.compile(r"\d{3,}")
 _READ, _READ_ALL, _CONNECT, _TRIED = "read", "read all", "connect", "try"
@@ -61,6 +62,8 @@ _CONNECTS = frozenset({"exec", "attach", "portforward", "proxy", "console", "vnc
 #: Programs that a person types into. The token of an application in one of them has left its application.
 _BY_HAND = re.compile(r"(?i)(kubectl|oc)[-_.]?v?[\d.]*(exe)?|curl|wget|python-requests|k9s|helm|httpie|lens|busybox")
 _SHOWN = 20
+#: So many things that make no finding are printed, and only what was printed is taken for told.
+_PRINTED = 40
 #: In so many lines of any cluster somebody reads something.
 _ENOUGH = 100
 _WEEK = timedelta(days=6, hours=12)
@@ -76,14 +79,15 @@ _GUARDS = ("admissionregistration.k8s.io", "apiregistration.k8s.io", "apiextensi
            "observability.openshift.io", "neuvector.com", "aquasecurity.github.io")  # fmt: skip
 _TRACING = ("tracingpolicies.cilium.io", "tracingpoliciesnamespaced.cilium.io")
 _NETWORK = re.compile(
-    r"\w*(networkpolic|authorizationpolic|egressfirewall|networkset|peerauthentication|localredirectpolic)\w*\."
+    r"[\w-]*(networkpolic|network-attachment|authorizationpolic|egressfirewall|networkset|peerauthentication|"
+    r"localredirectpolic)[\w-]*\."
 )
 #: API groups whose controllers run or grant what an object tells them to, with their own rights
 _DELEGATES = ("operators.coreos.com", "argoproj.io", "toolkit.fluxcd.io", "tekton.dev", "helm.cattle.io",
               "external-secrets.io", "cert-manager.io", "crossplane.io", "cluster.x-k8s.io", "apps.openshift.io",
               "build.openshift.io", "kubevirt.io", "karpenter.sh", "serving.knative.dev", "kubeflow.org", "ray.io",
               "secrets-store.csi.x-k8s.io", "bitnami.com", "kruise.io", "keda.sh", "machine.openshift.io",
-              "sparkoperator.k8s.io", "olm.operatorframework.io", "velero.io")  # fmt: skip
+              "sparkoperator.k8s.io", "olm.operatorframework.io", "strimzi.io")  # fmt: skip
 #: Copies of what is stored
 _COPIES = ("snapshot.storage.k8s.io", "velero.io")
 _WORKLOADS = {"daemonsets.apps", "deployments.apps", "statefulsets.apps", "replicasets.apps", "jobs.batch",
@@ -99,6 +103,8 @@ _GUARDED = {"falco", "kyverno", "gatekeeper-system", "stackrox", "rhacs-operator
             "tetragon", "trivy-system", "calico-system", "calico-apiserver", "tigera-operator", "cosign-system",
             "sysdig-agent", "twistlock", "aqua", "wiz", "qualys", "istio-system", "cert-manager",
             "argocd", "flux-system"}  # fmt: skip
+#: Names of what guards a cluster, wherever it runs
+_GUARD = re.compile(r"kyverno|falco|gatekeeper|tetragon|stackrox|kubewarden|neuvector|kubearmor|admission-control")
 #: What the parts of Kubernetes are there to do, in whatever namespace: verbs, and kinds. None: any.
 Duty = tuple[set[str] | None, set[str] | None]
 _REMOVE = {"delete", "deletecollection"}
@@ -146,12 +152,13 @@ _PARTS: dict[str, list[Duty]] = {
 
 
 def _is_system(ns: str) -> bool:
+    ns = ns.partition("/")[0]
     return ns in ("kube-system", EVERYWHERE) or ns.startswith("openshift-")
 
 
 def _special(ns: str) -> bool:
     """Where the cluster itself or a guard runs. That an account does something elsewhere says nothing about here."""
-    return _is_system(ns) or ns in _GUARDED
+    return _is_system(ns) or "/" in ns or ns in _GUARDED
 
 
 def _weigh(deed: Deed, ns: str) -> tuple[str, str] | None:
@@ -232,15 +239,18 @@ def _weigh(deed: Deed, ns: str) -> tuple[str, str] | None:
         return "medium", "can send the traffic of a service elsewhere"
     if kind in _WAYS_IN:
         return "medium", "opens a way in from outside"
-    if kind in ("nodes", "persistentvolumes"):
-        return "medium", "changes a node or a disk that every namespace shares"
+    if kind in ("nodes", "persistentvolumes", "runtimeclasses.node.k8s.io", "storageclasses.storage.k8s.io",
+                "csidrivers.storage.k8s.io"):  # fmt: skip
+        return "medium", "changes what every namespace shares: a node, a disk, or how one is used"
     return None
 
 
-def _on_duty(who: str, deed: Deed) -> bool:
+def _on_duty(who: str, deed: Deed, ns: str) -> bool:
     """Whether a part of Kubernetes does what it is there for."""
     if deed[0] == _CONNECT or deed[2] == "ephemeralcontainers":
         return False  # nothing in Kubernetes does this by itself
+    if who.endswith(":namespace-controller") and not ns:
+        return False  # it empties namespaces
     return any(
         (acts is None or deed[0] in acts) and (kinds is None or deed[1] in kinds) for acts, kinds in _duties(who)
     )
@@ -277,6 +287,7 @@ def _acts(item: Obj) -> str:
             + (f" with {', '.join(scopes)}" if scopes else ""))  # fmt: skip
 
 
+_GUARD_OF = _WORKLOADS | {"configmaps", "services", "pods"}
 #: What the API server answers itself. Any other path is one that somebody tried.
 _PATHS = {"api", "apis", "healthz", "livez", "readyz", "metrics", "version", "openapi", "openid", ".well-known", "logs",
           "debug", "configz", "statusz", "flagz"}  # fmt: skip
@@ -306,16 +317,19 @@ def _deed(e: runtime.Event) -> tuple[Deed, Place]:
         act = _TRIED if tried else e.verb
         if e.verb == "deletecollection" and not ns:
             ns = EVERYWHERE
+        if ns and kind in _GUARD_OF and _GUARD.search(e.name):
+            ns = f"{ns}/{_shape(e.name)}"
     return (act, kind, e.sub), (ns, "" if ns else _shape(e.name))
 
 
 def _end(deed: Deed, e: runtime.Event) -> str:
     """How a request ended. What goes through a proxy is answered by what is behind it."""
-    if e.decision == "forbid" or e.code in (401, 403):
+    proxy = deed[0] == _CONNECT and deed[2] == "proxy"
+    if e.decision == "forbid" or (e.code in (401, 403) and not (proxy and e.decision == "allow")):
         return REFUSED
-    if e.code is None or e.code < 400 or (deed[0] == _CONNECT and deed[2] == "proxy"):
+    if e.code is None or e.code < 400 or proxy:
         return DONE
-    return FAILED
+    return UNSURE if e.code >= 500 else FAILED
 
 
 def _begun(item: Obj) -> bool:
@@ -335,6 +349,7 @@ class _Known:
     first: str = ""
     last: str = ""
     done: Held = field(default_factory=dict)
+    unsure: Held = field(default_factory=dict)
     failed: Held = field(default_factory=dict)
     programs: set[str] = field(default_factory=set)
     acted: set[str] = field(default_factory=set)
@@ -363,11 +378,15 @@ class _Known:
         return False
 
     def has(self, deed: Deed, place: Place, end: str) -> bool:
-        if self._in(self.done, deed, place) or ("deed", *deed, *place, DONE) in self.told:
-            return True
-        return end != DONE and (
-            self._in(self.failed, deed, place)
-            or any(("deed", *deed, *place, x) in self.told for x in (FAILED, REFUSED))
+        """Whether it did this. What went further covers what did not get so far."""
+
+        def was(held: Held, *ends: str) -> bool:
+            return self._in(held, deed, place) or any(("deed", *deed, *place, x) in self.told for x in ends)
+
+        return (
+            was(self.done, DONE)
+            or (end != DONE and was(self.unsure, UNSURE))
+            or (end in (FAILED, REFUSED) and was(self.failed, FAILED, REFUSED))
         )
 
     def anywhere(self, deed: Deed, ns: str) -> bool:
@@ -378,7 +397,8 @@ class _Known:
         return len(where) >= ANYWHERE and sum(not _special(w) for w in where) >= ANYWHERE
 
     def add(self, deed: Deed, place: Place, end: str) -> None:
-        names = (self.done if end == DONE else self.failed).setdefault(deed, {}).setdefault(place[0], set())
+        held = self.done if end == DONE else self.unsure if end == UNSURE else self.failed
+        names = held.setdefault(deed, {}).setdefault(place[0], set())
         if len(names) <= MANY:
             names.add(place[1])
 
@@ -388,13 +408,8 @@ class _Known:
         if kind == "deed":
             act, of, sub, ns, name, end = rest
             self.add((act, of, sub), (ns, name), end)
-        elif kind == "as":
-            if rest[1] == DONE:
-                self.acted.add(rest[0])
-            else:
-                self.told.add(key)
         else:
-            {"with": self.programs, "in": self.groups}[kind].add(rest[0])
+            {"as": self.acted, "with": self.programs, "in": self.groups}[kind].add(rest[0])
 
 
 @dataclass
@@ -484,7 +499,7 @@ def _note(past: Past, e: runtime.Event, item: Obj) -> None:
     end = _end(deed, e)
     known.add(deed, place, end)
     if acts := _acts(item):
-        login.keep(("as", acts, end))
+        login.acted.add(acts)
     login.groups |= _groups(item)
     if len(login.programs) <= MANY:
         login.programs.add(_program(item))
@@ -524,7 +539,7 @@ def learn(lines: Iterable[str], until: datetime | None = None, past: Past | None
 
 def _reads(past: Past) -> bool:
     """Whether reads were written down. A log without those has them of nobody."""
-    return any(d[0] in (_READ, _READ_ALL) for k in past.accounts.values() for d in (*k.done, *k.failed))
+    return any(d[0] in (_READ, _READ_ALL) for k in past.accounts.values() for d in (*k.done, *k.unsure, *k.failed))
 
 
 # ------------------------------------------------------------------------------------------------- keeping it
@@ -543,8 +558,8 @@ def save(past: Past) -> str:
     for who, k in sorted(past.accounts.items()):
         out.append(json.dumps({
             "account": who, "lines": k.lines, "first": k.first, "last": k.last, "done": rows(k.done),
-            "failed": rows(k.failed), "programs": sorted(k.programs), "acted": sorted(k.acted),
-            "groups": sorted(k.groups), "told": sorted(k.told)}))  # fmt: skip
+            "unsure": rows(k.unsure), "failed": rows(k.failed), "programs": sorted(k.programs),
+            "acted": sorted(k.acted), "groups": sorted(k.groups), "told": sorted(k.told)}))  # fmt: skip
     for who, held in sorted(past.open.items()):
         for name, n in sorted(held.items()):
             out.append(json.dumps({
@@ -586,13 +601,14 @@ def _load(first: str, rest: Iterable[str], out: Past) -> None:
                        acted={str(x) for x in o["acted"]}, groups={str(x) for x in o["groups"]},
                        told=_keys(o["told"]))  # fmt: skip
             deeds(o["done"], k.done)
+            deeds(o["unsure"], k.unsure)
             deeds(o["failed"], k.failed)
             _into(out.of(str(o["account"])), k)
     except (KeyError, TypeError, ValueError, AttributeError, IndexError) as exc:
         raise ConfigError(f"what was saved of the past cannot be read ({type(exc).__name__}): make it again") from exc
 
 
-_PARTS_OF = {"deed": 7, "as": 3, "with": 2, "in": 2}
+_PARTS_OF = {"deed": 7, "as": 2, "with": 2, "in": 2}
 
 
 def _keys(rows: Any) -> set[Key]:
@@ -605,7 +621,7 @@ def _into(known: _Known, more: _Known) -> None:
     known.lines += more.lines
     known.first = min((x for x in (known.first, more.first) if x), default="")
     known.last = max(known.last, more.last)
-    for held, his in ((known.done, more.done), (known.failed, more.failed)):
+    for held, his in ((known.done, more.done), (known.unsure, more.unsure), (known.failed, more.failed)):
         for deed, where in his.items():
             for ns, names in where.items():
                 held.setdefault(deed, {}).setdefault(ns, set()).update(names)
@@ -658,8 +674,11 @@ _LIMITS = [
     "A thief who does only what the account does every day does nothing new. `posture tokens` goes by where a token is "
     "used from.",
     f"An account that did a thing in {ANYWHERE} namespaces of the past, or to {ANYWHERE} objects that are in none, is "
-    "taken to do it to any, but not where the cluster itself or a guard runs. What the parts of Kubernetes are there "
-    "for is no finding: whoever has the login of one can hide in it.",
+    "taken to do it to any: that is told once and is a finding no more, but where the cluster itself or a guard runs, "
+    "and for grants and guards that are in no namespace. A guard is known by its namespace or by a name such as "
+    "kyverno or falco: one under another name is not.",
+    "What the parts of Kubernetes are there for is not told: whoever has the login of one can hide in it.",
+    "What could not be determined is told for this log only, and not again with the next one. An open finding is.",
     "All nodes are one account here, and all tokens to join a node with. In names of accounts of the cluster, of "
     "namespaces and of objects, a number of three digits or more is not told from another one.",
 ]
@@ -698,15 +717,13 @@ class _Judged:
     #: What is new, for each account; what is close to what it does; and what the table does not know
     new: News = field(default_factory=dict)
     near: News = field(default_factory=dict)
-    other: dict[str, set[str]] = field(default_factory=dict)
+    other: dict[str, dict[str, set[Key]]] = field(default_factory=dict)
     #: The log without what is new in it
     now: Past = field(default_factory=Past)
     #: Reads that cannot be judged, and requests of which the answer is not in the log
     unjudged: dict[tuple[str, Key], str] = field(default_factory=dict)
     waiting: dict[tuple[str, str], str] = field(default_factory=dict)
     answered: set[tuple[str, str]] = field(default_factory=set)
-    #: What somebody may not do and the table does not judge
-    barred: dict[str, set[str]] = field(default_factory=dict)
     reads: bool = False
     #: Lines from the time that was taken for usual
     inside: int = 0
@@ -717,47 +734,40 @@ class _Judged:
             return
         who, actor = _actor(e, item)
         deed, place = _deed(e)
-        weighty = _weigh(deed, place[0]) is not None
         if _begun(item):
-            if weighty and self._weight(actor, deed, place, DONE)[0] in ("high", "medium"):
+            if self._weight(actor, deed, place, DONE)[0] in ("high", "medium"):
                 self.waiting[e.request] = f"{actor}: {_said(deed, place)}"
             return
-        if weighty:
-            self.answered.add(e.request)
+        if self.waiting.pop(e.request, None) is None and self._weight(actor, deed, place, DONE)[0] in _ORDER:
+            self.answered.add(e.request)  # the lines of several files can come in any order
         self.now.at(when)
         self.now.lines += 1
         self.inside += self.past.taken is not None and e.when is not None and e.when <= self.past.taken
         self.now.of(who).seen(when)
         if actor != who:
             self.now.of(actor).seen(when)
-        self._login(who, e, item, when, _end(deed, e))
+        self._login(who, e, item, when)
         self._deed(actor, e, when, deed, place)
 
     def _tell(self, who: str, thing: str, key: Key, level: str, what: str, why: str, e: runtime.Event,
               when: datetime | None, name: str = "") -> None:  # fmt: skip
         into = self.new if level in ("high", "medium") else self.near
-        if into is self.near:
-            self.now.of(who).told.add(key)
         one = _New(
             level, what, why, when.isoformat() if when else "", {name: None} if name else {}, {key}, {e.request[0]}
         )
         _found(into, who, thing, one)
 
-    def _login(self, who: str, e: runtime.Event, item: Obj, when: datetime | None, end: str) -> None:
+    def _login(self, who: str, e: runtime.Event, item: Obj, when: datetime | None) -> None:
         """Whom it acts as, with what program it comes and in what groups."""
         known, own = self.past.accounts.get(who) or _Known(), self.now.of(who)
         if acts := _acts(item):
-            tried = any(("as", acts, x) in known.told for x in (FAILED, REFUSED))
-            if acts in known.acted or ("as", acts, DONE) in known.told or (end != DONE and tried):
-                own.keep(("as", acts, end))
+            # The API server writes down whom somebody acts as when it has let that be, whatever comes of the request.
+            if acts in known.acted or ("as", acts) in known.told:
+                own.told |= {("as", acts)} & known.told
             else:
                 level = "high" if _strong(acts) else "low" if len(known.acted) >= PROXY else "medium"
                 why = "takes the rights of another account"
-                if end != DONE:
-                    level, why = _down(level, 1) or "low", f"{why}: did not succeed"
-                elif tried:
-                    why += ": it never succeeded until now"
-                self._tell(who, f"as {acts} {end}", ("as", acts, end), level, f"acts as {acts}", why, e, when)
+                self._tell(who, f"as {acts}", ("as", acts), level, f"acts as {acts}", why, e, when)
         program = _program(item)
         machine = who.startswith((_ACCOUNT, _NODE))
         if machine and _BY_HAND.fullmatch(program) and program not in known.programs:
@@ -767,13 +777,15 @@ class _Judged:
             own.programs.add(program)
         for group in _groups(item):
             high = _strong(group)
-            if group in known.groups or who in _PARTS or not (high or known.lines):
+            if group in known.groups or ("in", group) in known.told or who == "system:apiserver":
+                continue
+            if not (high or known.lines):
                 own.groups.add(group)
             else:
-                self._tell(who, f"in {group}", ("in", group), "high" if high else "medium",
+                self._tell(who, f"in {group}", ("in", group), "high" if high else "low",
                            f"logs in as a member of {group}", "has the rights of that group", e, when)  # fmt: skip
 
-    def _weight(self, who: str, deed: Deed, place: Place, end: str, code: int = 0) -> tuple[str, str]:
+    def _weight(self, who: str, deed: Deed, place: Place, end: str) -> tuple[str, str]:
         """How much something is worth, "" where nothing, "usual" for what it did before and "other" for what the table
         does not know."""
         known = self.past.accounts.get(who) or _Known()
@@ -787,20 +799,20 @@ class _Judged:
             weight = "high", "is answered without a login"
         level, why = weight
         steps = 0
-        if _on_duty(who, deed):
+        if _on_duty(who, deed, ns):
             steps = 2
         elif deed in known.done:
             if known.anywhere(deed, ns) and not _special(ns):
-                steps = 2
+                steps = 2 if ns and level == "high" else 1
             elif name and ns in known.done[deed] and ns and not _special(ns):
                 steps = 1  # one more Secret where it reads some
             elif level == "high" and (not _special(ns) or who.startswith((f"{_ACCOUNT}openshift-", _ADDON))):
                 steps = 1  # it does this, and not there
-        if end == FAILED and code >= 500:
-            why = f"{why}: answered with {code}, and may be done all the same"
+        if end == UNSURE:
+            why += ": the answer was an error of the server, and it may be done all the same"
         elif end != DONE:
             steps, why = steps + 1, f"{why}: did not succeed"
-        elif known.has(deed, place, FAILED):
+        elif known.has(deed, place, REFUSED):
             why += ": it never succeeded until now"
         return _down(level, steps), why
 
@@ -808,17 +820,14 @@ class _Judged:
         end, own = _end(deed, e), self.now.of(who)
         key: Key = ("deed", *deed, *place, end)
         self.reads = self.reads or deed[0] in (_READ, _READ_ALL)
-        level, why = self._weight(who, deed, place, end, e.code or 0)
+        level, why = self._weight(who, deed, place, end)
         if level in ("usual", ""):
             known = self.past.accounts.get(who)
-            if known and ("deed", *deed, *place, DONE) in known.told and not known._in(known.done, deed, place):
+            if known and any(("deed", *deed, *place, x) in known.told for x in (DONE, UNSURE, FAILED, REFUSED)):
                 return  # it was told and is still no reason to take more for usual
             own.add(deed, place, end)
         elif level == "other":
-            own.add(deed, place, end)
-            self.other.setdefault(who, set()).add(_said(deed, place))
-            if end == REFUSED:
-                self.barred.setdefault(who, set()).add(_said(deed, place))
+            self.other.setdefault(who, {}).setdefault(_said(deed, place), set()).add(key)
         elif deed[0] in (_READ, _READ_ALL) and not self.past.reads:
             self.unjudged[who, key] = f"{who}: {_said(deed, place)}"
         else:
@@ -838,23 +847,26 @@ def _strong(name: str) -> bool:
 
 def _trying(j: _Judged) -> None:
     """Somebody who tries many things that are refused is a finding, however little each is, and also over days."""
-    for who, held in j.near.items():
-        refused = {t: n for t, n in held.items() if t.endswith(f" {REFUSED}")}
-        known = j.past.accounts.get(who) or _Known()
-        before = {k[:5] for k in known.told if k[-1] == REFUSED}
-        many = len(refused) + len(before) + len(j.barred.get(who, ()))
-        if refused and many >= TRYING:
-            for thing, n in refused.items():
-                n.level = "medium"
-                n.why += f", one of {many} things that were refused to it for the first time"
-                _found(j.new, who, thing, n)
-                del held[thing]
-                j.now.of(who).told -= n.keys
-    for who, things in j.barred.items():
-        if len(things) >= TRYING and not any(t.endswith(f" {REFUSED}") for t in j.new.get(who, ())):
-            one = _New("medium", f"was refused {len(things)} things that it never asked for before",
-                       "tries what it may do", names=dict.fromkeys(sorted(things)))  # fmt: skip
-            _found(j.new, who, f"tried {_digest(sorted(things))}", one)
+    for who in sorted({*j.near, *j.other}):
+        near, other = j.near.get(who, {}), j.other.get(who, {})
+        tries = {n.what: n.keys for t, n in near.items() if t.endswith(f" {REFUSED}")}
+        tries |= {said: his for said, keys in other.items() if (his := {k for k in keys if k[-1] == REFUSED})}
+        before = {k for k in (j.past.accounts.get(who) or _Known()).told if k[-1] == REFUSED}
+        if not tries or len(tries) + len({k[:5] for k in before}) < TRYING:
+            continue
+        keys = {k for his in tries.values() for k in his} | before
+        why = "looks for a way, with things that it never asked for before"
+        one = _New("medium", "tried what it may not do", why, names=dict.fromkeys(sorted(tries)), keys=keys)
+        _found(j.new, who, "tried", one)
+        for thing in [t for t in near if t.endswith(f" {REFUSED}")]:
+            del near[thing]
+        for said in tries:
+            other.pop(said, None)
+
+
+def _rank(what: str) -> tuple[bool, str]:
+    """What changes something before what only reads."""
+    return what.startswith(("reads", "get /")), what
 
 
 def report(past: Past, lines: Iterable[str], accepted: Iterable[str] = (), after: datetime | None = None
@@ -888,6 +900,7 @@ def report(past: Past, lines: Iterable[str], accepted: Iterable[str] = (), after
                     for t, n in things], "acceptAs": key})  # fmt: skip
         if sanitize.visible(key) in asked:
             for n in held.values():
+                past.of(who).told -= n.keys
                 for k in n.keys:
                     j.now.of(who).keep(k)
         else:
@@ -896,8 +909,8 @@ def report(past: Past, lines: Iterable[str], accepted: Iterable[str] = (), after
     if not past.lines:
         opened.append({"what": "the past holds no audit event, so everything in the log would be new"})
     if j.inside and after is None:
-        opened.append({"what": f"{_count(j.inside, 'line')} of the log are from the time of the past, and what they "
-                       "did was taken for usual: give a past that ends before the log, or divide it with --since",
+        opened.append({"what": f"{_count(j.inside, 'line')} of the log from the time of the past, so what was done "
+                       "then was taken for usual: give a past that ends before the log, or divide it with --since",
                        "acceptAs": f"inside-the-past={j.inside}"})  # fmt: skip
     if j.unjudged:
         what = sorted(set(j.unjudged.values()))
@@ -929,15 +942,29 @@ def report(past: Past, lines: Iterable[str], accepted: Iterable[str] = (), after
         opened.append({"what": f"{_count(read.unread, 'line')} of the log cannot be read",
                        "acceptAs": f"lines={read.unread}"})  # fmt: skip
     kinds = Counter(what for x in j.other.values() for what in x)
+    others = sorted(kinds, key=lambda w: (_rank(w)[0], kinds[w], w))
+    near = sorted(((who, n) for who, held in j.near.items() for n in held.values()),
+                  key=lambda x: (_rank(x[1].what)[0], x[0], x[1].what))  # fmt: skip
+    # Only what was printed counts as told: the rest comes again.
+    for who, n in near[:_PRINTED]:
+        j.now.of(who).told |= n.keys
+    printed = set(others[:_PRINTED])
+    for who, held_ in j.other.items():
+        for what_, keys in held_.items():
+            for k in keys if what_ in printed else ():
+                if k[-1] == REFUSED:
+                    j.now.of(who).told.add(k)
+                else:
+                    j.now.of(who).keep(k)
     out = _answer(findings, opened, accepted, {
         "past": {"from": past.first and past.first.isoformat(), "to": past.last and past.last.isoformat(),
                  "events": past.lines, "accounts": len(past.accounts), "unread": past.unread,
                  "short": bool(past.first and past.last and past.last - past.first < _WEEK)},
         "log": {"events": j.now.lines, "accounts": len(j.now.accounts)},
         "near": [{"account": who, "what": n.what, "why": n.why, "names": list(n.names)[:MANY], "times": len(n.audits)}
-                 for who, held in sorted(j.near.items()) for _, n in sorted(held.items())],
-        "otherNew": {who: sorted(x) for who, x in sorted(j.other.items())},
-        "otherKinds": [{"what": w, "accounts": n} for w, n in sorted(kinds.items(), key=lambda x: (-x[1], x[0]))],
+                 for who, n in near],
+        "otherNew": {who: sorted(x) for who, x in sorted(j.other.items()) if x},
+        "otherKinds": [{"what": w, "accounts": kinds[w]} for w in others],
         "limits": _LIMITS})  # fmt: skip
     for who, now in j.now.accounts.items():
         _into(past.of(who), now)
@@ -978,12 +1005,20 @@ def text(r: Obj) -> str:
             lines.append(f"  meant to be so? --accept {shlex.quote(f['acceptAs'])}")
     if near := r["near"]:
         lines.append(f"new, and of too little weight for a finding (told once): {_count(len(near), 'thing')}")
-        lines += [f"    {n['account']}: {n['what'][:200]}{few(n['names'], 2) if n['names'] else ''}" for n in near[:10]]
-        lines += [f"    and {len(near) - 10} more, in --format json"] if len(near) > 10 else []
+        lines += [
+            f"    {n['account']}: {n['what'][:200]}{few(n['names'], 2) if n['names'] else ''}" for n in near[:_PRINTED]
+        ]
+        lines += (
+            [f"    and {len(near) - _PRINTED} more, in --format json and with the next log"]
+            if len(near) > _PRINTED
+            else []
+        )
     if kinds := r["otherKinds"]:
-        lines.append("new as well, and not in the table of what is judged here: " + ", ".join(
-            k["what"][:100] + (f" ({k['accounts']} accounts)" if k["accounts"] > 1 else "") for k in kinds[:10])
-            + (f" and {len(kinds) - 10} more, in --format json" if len(kinds) > 10 else ""))  # fmt: skip
+        told = [k["what"][:100] + (f" ({k['accounts']} accounts)" if k["accounts"] > 1 else "") for k in kinds]
+        rest = (
+            f" and {len(told) - _PRINTED} more, in --format json and with the next log" if len(told) > _PRINTED else ""
+        )
+        lines.append(f"new as well, and not in the table of what is judged here: {', '.join(told[:_PRINTED])}{rest}")
     if r["notDetermined"]:
         lines.append("not determined:")
     for x in r["notDetermined"]:

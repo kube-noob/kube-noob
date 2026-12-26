@@ -2321,16 +2321,19 @@ new as well, and not in the table of what is judged here: reads pods in shop
 ```
 
 - A deed is a verb, a kind of object and a place. Reading the Secrets of its own namespace is another one than reading
-  those of every namespace. An account that did a thing in five namespaces of the past is taken to do it in any, but not
-  where the cluster itself or a guard such as Kyverno or Falco runs.
+  those of every namespace. An account that did a thing in five namespaces of the past is taken to do it in any. That does
+  not hold where the cluster itself or a guard runs, known by names such as `kyverno` or `falco`, nor for grants and
+  guards that are in no namespace, such as a ClusterRoleBinding or a webhook.
 - Only what an attacker has a use for is a finding, by a table in kube-noob. Whatever else is new is named, so look there
   for kinds of your own operators.
 - What did not succeed counts a step lower. When it succeeds later that is new again: a guard may be gone. Five different
-  things that were refused to an account for the first time are a finding.
+  things that were refused to an account for the first time are a finding, also over several days. After an error of the
+  server (500 and up) a thing may be done all the same, so that is no step lower.
 - An account that acts as others, as a console does, is told apart for each of them. One more user behind a console that
   acts for twenty is told and no finding, unless it is a strong one such as `system:masters`.
 - What weighs too little for a finding, such as one more Secret of a namespace that the account reads, is told once and
-  makes no finding. It does not make the account one that does such things everywhere.
+  makes no finding. It does not make the account one that does such things everywhere. Of long lists the first forty are
+  printed, and the rest comes with the next log.
 - `--save` writes what is known of the past into a small file, with the new log in it. Open findings are kept there and
   told every time until you accept them. The file holds names of accounts, namespaces and objects, and no value.
 - What the past holds is taken for usual. Somebody who was there before it ends is not found, so take a stretch that you
@@ -2339,8 +2342,8 @@ new as well, and not in the table of what is judged here: reads pods in shop
 - Kubernetes' own controllers and nodes are taken to do what they are there for. Whoever has the login of one can hide in
   that.
 
-It exits 0 when it has no finding, 1 when it has one, and 5 when part of the log could not be judged. With 0, still read
-what it names as new. CI records 21 attacks on real clusters (Kubernetes 1.33 and 1.37) and holds this to finding the attacker in each. The past is
+It exits 0 when it has no finding, 1 when it has one, and 5 when part of the log could not be judged. That is said for this
+log only, and not again with the next one. With 0, still read what it names as new. CI records 21 attacks on real clusters (Kubernetes 1.33 and 1.37) and holds this to finding the attacker in each. The past is
 a minute of ordinary work there, so how much it says on a cluster of yours in a month is not measured.
 
 ### Which attack paths does no guard of my cluster stop?
