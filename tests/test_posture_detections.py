@@ -5,6 +5,7 @@ implementation of Sigma says of 600 random rules over 40 real audit events."""
 
 from __future__ import annotations
 
+import datetime
 import gzip
 import hashlib
 import json
@@ -27,7 +28,8 @@ EVENT: Obj = {
     "userAgent": "kubectl/v1.37.1", "objectRef": {"resource": "pods", "namespace": "shop", "apiVersion": "v1"},
     "responseStatus": {"metadata": {}, "code": 201}, "requestReceivedTimestamp": "2026-12-26T09:47:01.317000Z",
     "stageTimestamp": "2026-12-26T09:47:01.330000Z",
-    "requestObject": {"kind": "Pod", "metadata": {"name": "x"}, "spec": {"containers": [
+    "requestObject": {
+        "kind": "Pod", "note": "one\ntwo", "day": "2026-12-26", "metadata": {"name": "x"}, "spec": {"containers": [
         {"name": "a", "image": "registry.example/a:1"},
         {"name": "b", "image": "registry.example/b*", "securityContext": {"privileged": True}}]}},
     "annotations": {"authorization.k8s.io/decision": "allow"}}  # fmt: skip
@@ -75,6 +77,17 @@ def test_the_reference_implementation_says_the_same() -> None:
     ({"verb": "CREATE"}, True), ({"verb|cased": "CREATE"}, False), ({"verb": "crea?e"}, True), ({"verb": "c*"}, True),
     ({"verb": ["get", "create"]}, True), ({"verb": "create", "objectRef.resource": "secrets"}, False),
     ({"responseStatus.code": 201}, True), ({"responseStatus.code": "201"}, True),
+    ({"objectRef.resource|startswith|fieldref": "requestObject.kind"}, True),
+    ({"user.username|startswith|fieldref": "user.username"}, True),
+    ({"requestURI|startswith|fieldref": "objectRef.namespace"}, False),
+    ({"requestURI|endswith|fieldref": "objectRef.resource"}, True),
+    ({"requestURI|contains|fieldref": "objectRef.namespace"}, True),
+    # A truth value is no number, and a number none.
+    ({"requestObject.spec.containers.securityContext.privileged": 1}, False), ({"responseStatus.code": True}, False),
+    ({"requestObject.note|re": "^two$"}, False), ({"requestObject.note|re|m": "^two$"}, True),
+    ({"requestObject.note|re": "one.two"}, False), ({"requestObject.note|re|s": "one.two"}, True),
+    ({"requestObject.day": datetime.date(2026, 12, 26)}, True),
+    ({"requestObject.day": datetime.date(2026, 12, 27)}, False),
     ({"responseStatus.code|gte": 400}, False), ({"responseStatus.code|lt": 400}, True),
     # In a list any of the values will do.
     ({"requestObject.spec.containers.securityContext.privileged": True}, True),
@@ -187,6 +200,8 @@ def test_one_file_that_gives_a_part_to_all_its_rules() -> None:
     assert [(r.title, r.part) for r in held] == [("less", None), ("many", None)]
     odd = {**rule({"verb": "get"}, "odd"), "action": "globl"}
     assert "it has the action 'globl'" in ask(odd)["notDetermined"][0]["what"]
+    r = ask({"action": "deploy", "name": "site"}, *_ours())
+    assert r["verdict"] == "ok" and r["otherDocuments"] == 1
     shared = "action: global\nlevel: low\nlevel: high\n---\n" + json.dumps(rule({"verb": "get"}))
     assert "gives level twice" in str(detections.report([("r.yml", load_documents(shared))], {})["notDetermined"])
     again = shared + "\n---\naction: repeat\ntitle: two\n"
@@ -228,8 +243,10 @@ def test_rules_that_belong_to_others() -> None:
     # One that joins rules for another log is no concern of this one.
     windows = {**rule({"EventID": 1}, "logon"), "logsource": {"product": "windows"}}
     more = {"title": "many", "correlation": {"type": "event_count", "rules": ["logon"]}}
-    r = ask(windows, more, *_ours())
-    assert r["verdict"] == "ok" and r["otherDocuments"] == 2
+    top = {"title": "top", "correlation": {"type": "temporal", "rules": ["many"]}}
+    for order in ([windows, {**more, "name": "many"}, top], [top, {**more, "name": "many"}, windows]):
+        r = ask(*order, *_ours())
+        assert r["verdict"] == "ok" and r["otherDocuments"] == 3
 
 
 # ------------------------------------------------------------------------------------------------- the recordings
@@ -305,6 +322,13 @@ def test_a_rule_that_almost_sees_it() -> None:
     assert "does not keep" in f["token-that-never-ends"]["almost"][0]
     r = ask(rule({"verb|base64": "x"}, "odd"))
     assert "no rule that was run sees" in r["findings"][0]["title"]
+
+
+def test_almost_is_said_of_few_attacks_and_not_of_another_rule() -> None:
+    # Without the resource it is a rule about every `delete`, and without the code it is one that sees nearly all.
+    for detection in ({"verb": "delete", "objectRef.resource": "leases"}, {"stage": "Panic"}):
+        r = ask(rule(detection, "far"))
+        assert all(f["almost"] == [] for f in r["findings"]), detection
 
 
 def test_only_what_the_attacker_did_counts() -> None:
@@ -392,7 +416,9 @@ def test_a_log_that_does_not_keep_the_objects() -> None:
     }
     for lines in ([bare], [other, bare], [{**bare, "requestObject": None}]):
         r = on(asks, *lines)
-        assert r["verdict"] == "not-determined" and "not known for 1 line, such as create pods shop" in str(r), r
+        assert r["verdict"] == "not-determined" and "not known for 1 line, such as create pods shop by system" in str(
+            r
+        ), r
     key = (r["notDetermined"][0]["acceptAs"],)
     assert on(asks, bare, bare, accepted=key)["verdict"] == "ok"
     assert on(asks, bare, {**bare, "verb": "update"}, accepted=key)["verdict"] == "not-determined"
@@ -418,9 +444,13 @@ def test_an_event_that_was_too_large_for_the_log() -> None:
         assert on([rule({"responseObject.kind": "Pod"})], cut)["verdict"] == "not-determined"
         assert on(asks, {**cut, "annotations": {"audit.k8s.io/truncated": "false"}})["verdict"] == "ok"
         assert on(asks, {**cut, "requestObject": EVENT["requestObject"]})["verdict"] == "at-risk"
-        # What was accepted for the policy is not so for these.
-        other = on(asks, {**kept, "level": "Metadata"})["notDetermined"][0]["acceptAs"]
-        assert on(asks, cut, accepted=(other,))["verdict"] == "not-determined"
+        # What was accepted is that event, and neither another account's nor what the policy leaves out.
+        key = (r["notDetermined"][0]["acceptAs"],)
+        assert on(asks, cut, cut, accepted=key)["verdict"] == "ok"
+        assert on(asks, cut, {**cut, "user": {"username": "eve"}}, accepted=key)["verdict"] == "not-determined"
+        both = on(asks, cut, {**kept, "level": "Metadata"}, accepted=key)
+        assert both["verdict"] == "not-determined" and "for 1 line" in both["notDetermined"][0]["what"]
+        assert "the audit policy does not keep" in both["notDetermined"][0]["what"]
 
 
 def test_what_a_log_cannot_say_is_among_the_limits() -> None:
@@ -462,8 +492,13 @@ def test_a_field_that_whoever_ships_the_log_adds() -> None:
     same = [rule({"cluster|fieldref": "region"})]
     assert on(same, {**EVENT, "cluster": "a", "region": "a"})["findings"][0]["count"] == 1
     assert on(same, {**EVENT, "cluster": "a", "region": "b"})["verdict"] == "ok"
+    dotted = [rule({"kubernetes.cluster": "prod", "verb": "create"})]
+    assert on(dotted, {**EVENT, "kubernetes.cluster": "dev"})["verdict"] == "ok"
+    assert on(dotted, {**EVENT, "kubernetes.cluster": "prod"})["findings"][0]["count"] == 1
+    assert "can never fire" in str(on(dotted, {**EVENT, "kubernetes.clusters": "dev"})["notDetermined"])
     # A field below one that every event has is not made so.
-    assert "can never fire" in str(on([rule({"user.name": "x"})], EVENT)["notDetermined"])
+    for line in (EVENT, {**EVENT, "cluster": "prod"}):
+        assert "can never fire" in str(on([rule({"user.name": "x"})], line)["notDetermined"])
     prefix = {"kubernetes.audit.": ""}
     asks = [rule({"kubernetes.audit.verb": "create", "kubernetes.audit.objectRef.resource": "pods"})]
     assert on(asks, EVENT, names=prefix)["findings"][0]["count"] == 1

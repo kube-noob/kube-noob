@@ -273,9 +273,9 @@ def _one(value: Any, how: set[str]) -> Callable[[Any], bool]:
 def _place(name: str, added: Iterable[str] = ()) -> str:
     """Why no audit event has a field, or "" where one may. ``added`` is what the log at hand has besides."""
     first, _, rest = name.partition(".")
+    if any(name == a or name.startswith(f"{a}.") for a in added):
+        return ""
     if first not in FIELDS:
-        if first in added:
-            return ""
         near = next((k for k in FIELDS if k.lower() == first.lower()), "")
         return f"no audit event has a field {name}" + (f": it is called {near}" if near else "")
     below = FIELDS[first]
@@ -548,6 +548,8 @@ def _whole(docs: Sequence[Document]) -> Iterator[tuple[Any, str]]:
             if first:
                 everywhere, ill = last, wrong
             yield last, wrong
+        elif action is not None and not {"detection", "logsource", "correlation", "filter"} & set(o):
+            yield rest, ""  # some other file with a key of that name
         elif action is not None:
             yield {"detection": None, **rest}, f"it has the action {str(action)[:40]!r}, which Sigma does not know"
         elif "correlation" in o or "filter" in o:
@@ -602,12 +604,11 @@ def rules(files: Sequence[tuple[str, Sequence[Document]]], names: _Names) -> tup
     for r in out:  # a correlation may stand after the rules that it joins
         if (by := sorted(r.handles & set(feeds))) and not r.unread:
             r.part, r.unread = None, _FEEDS.format(feeds[by[0]])
-    for r, about in joins:
-        if about and about <= foreign:
-            others += 1
-        else:
-            out.append(r)
-    return out, others
+    while gone := [j for j in joins if j[1] and j[1] <= foreign]:  # one may join others that join rules
+        others += len(gone)
+        foreign |= {h for r, _ in gone for h in r.handles}
+        joins = [j for j in joins if j not in gone]
+    return out + [r for r, _ in joins], others
 
 
 _FEEDS = "it only feeds {}, which joins several events and is not run here"
@@ -804,9 +805,10 @@ def on_a_log(files: Sequence[tuple[str, Sequence[Document]]], given: Mapping[str
     held, others = rules(files, names)
     #: What fired it, once for each account that did a thing: the first line of it
     hits: dict[int, dict[str, Obj]] = {i: {} for i in range(len(held))}
-    dark: dict[int, dict[str, Obj]] = {i: {} for i in range(len(held))}
+    #: What is not known, apart for a policy that keeps no object and for an event that was cut for its size
+    dark: dict[tuple[int, bool], dict[str, Obj]] = {(i, cut): {} for i in range(len(held)) for cut in (False, True)}
     count: dict[int, int] = dict.fromkeys(hits, 0)
-    blind: dict[int, int] = dict.fromkeys(hits, 0)
+    blind: dict[tuple[int, bool], int] = dict.fromkeys(dark, 0)
     there: set[str] = set()
 
     def each(_: Any, item: Obj) -> None:
@@ -815,13 +817,14 @@ def on_a_log(files: Sequence[tuple[str, Sequence[Document]]], given: Mapping[str
         for i, r in enumerate(held):
             said = r.on(line)
             if said is not False:
-                (count if said else blind)[i] += 1
                 one = _shown(item)
                 who = _digest(one["user"], one["actingAs"], one["verb"], one["what"])
                 if said:
+                    count[i] += 1
                     hits[i].setdefault(who, one)
                 else:
-                    dark[i].setdefault(_digest(one["verb"], one["of"], line.cut), {**one, "cut": line.cut})
+                    blind[i, line.cut] += 1
+                    dark[i, line.cut].setdefault(who if line.cut else _digest(one["verb"], one["of"]), one)
 
     read = accounts.read_log(limits.timed_lines(log, "running the rules over the log"), each)
     findings: list[Obj] = []
@@ -837,13 +840,14 @@ def on_a_log(files: Sequence[tuple[str, Sequence[Document]]], given: Mapping[str
         elif dead := _dead(r, given, there):
             opened.append({"what": f"{r.title} can never fire: {'; '.join(dead[:3])}",
                            "acceptAs": f"never-fires={_digest(r.name, dead)}"})  # fmt: skip
-        if blind[i]:
-            some = next(iter(dark[i].values()))
-            why = "the API server took the object out of that event, which was too large" if some["cut"] else (
-                "the audit policy does not keep the object of that request")  # fmt: skip
-            opened.append({"what": f"{r.title}: not known for {_count(blind[i], 'line')}, such as {some['verb']} "
-                           f"{some['what']}, because {why}",
-                           "acceptAs": f"no-object={_digest(r.name, sorted(dark[i]))}"})  # fmt: skip
+        for cut, key, why in (
+            (False, "no-object", "the audit policy does not keep the object of that request"),
+            (True, "cut", "the API server took the object out of that event, which was too large")):  # fmt: skip
+            if blind[i, cut]:
+                some = next(iter(dark[i, cut].values()))
+                opened.append({"what": f"{r.title}: not known for {_count(blind[i, cut], 'line')}, such as "
+                               f"{some['verb']} {some['what']} by {some['user']}, because {why}",
+                               "acceptAs": f"{key}={_digest(r.name, sorted(dark[i, cut]))}"})  # fmt: skip
     if runtime._ADMIN_ONLY in read.notes:
         reads = [r for r in held if any(r.on(_Verb(v)) is not False for v in ("get", "list"))]
         if reads:
@@ -868,7 +872,7 @@ def _dead(r: Rule, given: Mapping[str, str], there: set[str]) -> tuple[str, ...]
     """Why a rule can never fire on this log, or nothing. Whoever ships a log can add fields to it."""
     if not r.dead or not there - set(FIELDS):
         return r.dead
-    return Rule(r.name, r.title, r.level, part=_read(r.detection, _Names(given, added=there))).dead
+    return Rule(r.name, r.title, r.level, part=_read(r.detection, _Names(given, added=there - set(FIELDS)))).dead
 
 
 def _count(n: int, what: str) -> str:
