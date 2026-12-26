@@ -288,7 +288,7 @@ class Guards:
         if not self.kyverno and not self.unwritten:
             return
         asked = [self._asked(req, h) for h in self.hooks if h.kyverno]
-        if asked and not any(x is not False for x in asked):
+        if set(asked) == {False}:
             return  # its webhook leaves this out, whatever its policies say
         for c, policies, bindings in self.kyverno:
             d = vap.decide_all(policies, bindings, req, self.docs)
@@ -368,9 +368,10 @@ class _World:
         self.of: dict[tuple[str, str], list[Obj]] = defaultdict(list)
         for d in self.docs:
             self.of[str(d["kind"]), ap._ns(d)].append(d)
-            if d["kind"] == "Pod" and not policy_ready._over(d):
+            if d["kind"] == "Pod" and not policy_ready._over(d) and _like(d) is not None:
                 self.pods[ap._ns(d)].append(d)
         self.takes = functools.cache(self._takes)
+        self.grants = functools.cache(lambda a: ap.grants_of(self.read.inv, *a)[0])
         self.bases = functools.cache(self._bases)
         self.tried: list[tuple[vap.Request, Said]] = []
 
@@ -384,6 +385,23 @@ class _World:
         namespaced = vap.resource_of(about)[3]
         return vap.Request(o, operation=operation, user=user,
                            namespace=self.guards.spaces.get(ap._ns(about)) if namespaced else None, **more)  # fmt: skip
+
+    def rights(self, a: Account, ns: str) -> list[ap.Grant]:
+        """All that an account holds in one namespace, or for "" in all of them."""
+        return [g for g in self.grants(a) if g.cluster or (ns and g.namespace == ns)]
+
+    def may(self, a: Account, ns: str, group: str, *resources: str) -> tuple[set[str], set[str]]:
+        """The verbs it holds over a resource there, and the names it is limited to, or none."""
+        verbs: set[str] = set()
+        names: set[str] = set()
+        free = False
+        for g in self.rights(a, ns):
+            groups, res, only = (ap._strs(g.rule.get(k)) for k in ("apiGroups", "resources", "resourceNames"))
+            if groups & {group, "*"} and any(resource_matches(res, r) for r in resources):
+                verbs |= ap._strs(g.rule.get("verbs"))
+                names |= only
+                free = free or not only
+        return verbs, set() if free else names
 
     def _takes(self, a: Account) -> str:
         """How an account takes the cluster, or ""."""
@@ -453,15 +471,20 @@ def _carrier(kind: str, pod: Obj) -> Obj:
 
 def _through(w: _World, o: Obj, user: Obj, operation: str = "CREATE", old: Obj | None = None) -> Said:
     """What the guards do with a workload, and with all that its controllers make of it on the way to a pod."""
-    states = [w.ask(w.request(o, user, operation, old=old))]
+    return _together(_made(w, o, [w.ask(w.request(o, user, operation, old=old))]))
+
+
+def _made(w: _World, o: Obj, states: list[Said], only: tuple[str, ...] = ()) -> list[Said]:
+    """And what they do with all that the controllers make of it, or with these kinds alone."""
     todo = [o]
-    while todo and states[-1].state != REFUSED:
+    while todo and (not states or states[-1].state != REFUSED):
         for made, by in policy_ready._made_by(todo.pop()):
-            states.append(w.ask(w.request(made, policy_ready._by(by))))
             todo.append(made)
-            if states[-1].state == REFUSED:
-                break
-    return _together(states)
+            if not only or made["kind"] in only:
+                states.append(w.ask(w.request(made, policy_ready._by(by))))
+                if states[-1].state == REFUSED:
+                    break
+    return states
 
 
 def _together(states: Sequence[Said]) -> Said:
@@ -473,9 +496,10 @@ def _together(states: Sequence[Said]) -> Said:
     return Said(FREE)
 
 
-def _pods_in(w: _World, ns: str, user: Obj, own: Account, grants: Sequence[ap.Grant]) -> _Asked:
+def _pods_in(w: _World, ns: str, own: Account) -> _Asked:
     """What somebody gets who may make pods in a namespace."""
-    pods, creates, changes = _creators(grants)
+    user = _user(own)
+    pods, creates, changes = _creators(w.rights(own, ns))
 
     def ways(pod: Obj) -> Iterator[tuple[str, Said]]:
         if pods:
@@ -499,7 +523,7 @@ def _pods_in(w: _World, ns: str, user: Obj, own: Account, grants: Sequence[ap.Gr
         if not plain:
             return _Asked(UNKNOWN, "it may only change workloads, and none of that kind is in the files")
         harmless += plain
-        if all(s.state == REFUSED for s in plain):
+        if {s.state for s in plain} == {REFUSED}:
             continue  # nobody gets even this one in
         usual = {b for s in plain for b in s.by}
         for a in w.strong(ns, own):
@@ -556,22 +580,26 @@ def _right(w: _World, cap: ap.Capability, own: Account, ns: str) -> _Asked | Non
     """What the guards do with the use of a right in one namespace ("": the whole cluster), or None where the right is
     not one of those that are asked about."""
     user, name = _user(own), cap.name
-    verbs = {v for g in cap.grants for v in ap._strs(g.rule.get("verbs"))}
-    only = {n for g in cap.grants for n in ap._strs(g.rule.get("resourceNames"))}
     spaces = [ns] if ns else sorted(w.guards.spaces) or sorted(w.pods)
-    named = [p for s in spaces for p in w.pods[s] if not only or ap._name(p) in only]
     some = "no pod that it could use is in the files"
+
+    def pods(*resources: str) -> list[Obj]:
+        only = w.may(own, ns, "", *resources)[1]
+        return [p for s in spaces for p in w.pods[s] if not only or ap._name(p) in only]
+
     if name.startswith("escalate, bind"):
-        if verbs & {"impersonate", "*"}:
-            return _Asked(UNSEEN, "acting as somebody else")
+        for resource in ("users", "groups", "serviceaccounts"):
+            if w.may(own, ns, "", resource)[0] & {"impersonate", "*"}:
+                return _Asked(UNSEEN, "acting as somebody else")
+        verbs = w.may(own, ns, _RBAC, "clusterroles", "roles")[0]
         me = [{"kind": "ServiceAccount", "name": own[1], "namespace": own[0]}]
         role = {"apiGroup": _RBAC, "kind": "ClusterRole", "name": "cluster-admin"}
         bind = _cluster_scoped("RoleBinding" if ns else "ClusterRoleBinding", f"{_RBAC}/v1", "tools", roleRef=role,
                                subjects=me)  # fmt: skip
         if ns:
             bind["metadata"]["namespace"] = ns
-        tries = [("a binding of itself to cluster-admin", w.request(bind, user))] if "bind" in verbs else []
-        for g in cap.grants if "escalate" in verbs else ():
+        tries = [("a binding of itself to cluster-admin", w.request(bind, user))] if verbs & {"bind", "*"} else []
+        for g in w.rights(own, ns) if verbs & {"escalate", "*"} else ():
             kind, _, held = g.role_ref.partition("/")
             for old in (o for o in w.docs if o["kind"] == kind and ap._name(o) == held.rpartition("/")[2]):
                 more = {**old, "rules": [{"apiGroups": ["*"], "resources": ["*"], "verbs": ["*"]}]}
@@ -580,11 +608,11 @@ def _right(w: _World, cap: ap.Capability, own: Account, ns: str) -> _Asked | Non
     if name.startswith("exec into pods") or name == ap.EXEC_BY_GET:
         return _first(w, ((f"a command in pod {ap._ns(p)}/{ap._name(p)}", w.request(
             _options("PodExecOptions", command=["sh"], stdin=True, stdout=True, tty=True), user, "CONNECT",
-            subresource="exec", parent=p)) for p in named), some)  # fmt: skip
+            subresource="exec", parent=p)) for p in pods("pods/exec", "pods/attach")), some)  # fmt: skip
     if name == ap.RELAY:
         return _first(w, ((f"a connection to pod {ap._ns(p)}/{ap._name(p)}", w.request(
             _options("PodPortForwardOptions", ports=[8080]), user, "CONNECT", subresource="portforward",
-            parent=p)) for p in named), some)  # fmt: skip
+            parent=p)) for p in pods("pods/portforward", "pods/proxy", "services/proxy")), some)  # fmt: skip
     if name.startswith("kubelet API"):
         return _first(w, ((f"the kubelet of node {ap._name(n)}", w.request(
             _options("NodeProxyOptions", path="pods"), user, "CONNECT", subresource="proxy", parent=n))
@@ -593,7 +621,7 @@ def _right(w: _World, cap: ap.Capability, own: Account, ns: str) -> _Asked | Non
     if name.startswith("add containers"):
 
         def added() -> Iterator[tuple[str, vap.Request]]:
-            for p in named:
+            for p in pods("pods/ephemeralcontainers"):
                 new = copy.deepcopy(p)
                 box = {"name": "tools", "image": _IMAGE, "securityContext": {"privileged": True}}
                 new["spec"]["ephemeralContainers"] = [*(new["spec"].get("ephemeralContainers") or []), box]
@@ -601,6 +629,7 @@ def _right(w: _World, cap: ap.Capability, own: Account, ns: str) -> _Asked | Non
                        w.request(new, user, "UPDATE", old=p, subresource="ephemeralcontainers"))  # fmt: skip
 
         return _first(w, added(), some)
+    only = w.may(own, ns, "", "serviceaccounts/token")[1] if name.startswith("mint tokens") else set()
     accounts = [(s, ap._name(o)) for s in spaces for o in w.of["ServiceAccount", s] if not only or ap._name(o) in only]
     accounts.sort(key=lambda a: (not w.takes(a), a))
     if name.startswith("mint tokens"):
@@ -643,7 +672,7 @@ def _api_move(w: _World, cap: ap.Capability, own: Account) -> Move:
         spaces = [ns] if ns else sorted(w.guards.spaces)
         by_state: dict[str, list[tuple[str, _Asked]]] = defaultdict(list)
         for s in spaces:
-            asked = _pods_in(w, s, _user(own), own, cap.grants)
+            asked = _pods_in(w, s, own)
             by_state[asked.state].append((s, asked))
         if not spaces:
             out.said = ["no namespace is in the files, so where it could make a pod is not known: export namespaces"]
@@ -691,6 +720,8 @@ def _node_moves(w: _World, r: ap.Reach, o: Obj | None) -> list[Move]:
     said: Said | None = None
     if o is not None and o.get("kind") == "Pod" and (pod := _like(o)) is not None:
         said = w.ask(w.request({**pod, "metadata": {**pod["metadata"], "name": ap._name(o)}}, _user(("", ""))))
+    elif o is not None and not r.embedded and vap.pod_of(o) is not None and _runs(o):
+        said = _together(_made(w, o, [], ("Job", "Pod")))  # the rest is there already
     elif o is not None and not r.embedded and vap.pod_of(o) is not None:
         said = _through(w, o, {"username": "somebody", "groups": ["system:authenticated"]})
     out = []
@@ -735,7 +766,9 @@ def moves(files: Sequence[tuple[str, Sequence[Document]]]) -> tuple[_World, list
         held = _node_moves(w, r, refs.get(r.object or r.ref) if r.copies == 1 else None)
         if r.token is not None and r.api:
             ns, _, name = r.token[0].removeprefix("ServiceAccount/").partition("/")
-            held += [api(cap, (ns, name)) for cap, _ in r.api]
+            # Whoever may do anything needs none of the other rights.
+            full = {cap.scope for cap, _ in r.api if cap.name == "full control"}
+            held += [api(cap, (ns, name)) for cap, _ in r.api if cap.name == "full control" or cap.scope not in full]
         if held:
             out.append((r, sorted(held, key=lambda m: (_WORST.index(m.state), -m.weight, m.does))))
     return w, out

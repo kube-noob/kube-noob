@@ -4539,10 +4539,10 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         "in the files about each: Pod Security, ValidatingAdmissionPolicies and Kyverno's rules. It writes the "
         "requests that somebody on the path would make next, such as a privileged pod in each namespace the account "
         "may write to, and says which guard refuses it, which only reports it, and what nobody stops. A webhook whose "
-        "rules are not in the files is not determined. Offline: it reads files only. Exit codes: 0 every way is refused "
-        "or there is none, 1 a way is open or only reported, 2 a usage error, 4 refused, such as more than 20,000 "
-        "objects, 5 not determined. Example: kubectl get namespaces,pods,deployments,statefulsets,daemonsets,jobs,"
-        "cronjobs,services,ingresses,serviceaccounts,roles,clusterroles,rolebindings,clusterrolebindings,nodes,"
+        "rules are not in the files is not determined. Offline: it reads files only. Exit codes: 0 every way is "
+        "refused or there is none, 1 a way is open or only reported, 2 a usage error, 4 refused, such as more than "
+        "20,000 objects, 5 not determined. Example: kubectl get namespaces,pods,deployments,statefulsets,daemonsets,"
+        "jobs,cronjobs,services,ingresses,serviceaccounts,roles,clusterroles,rolebindings,clusterrolebindings,nodes,"
         "validatingadmissionpolicies,validatingadmissionpolicybindings,validatingwebhookconfigurations -A -o yaml "
         "> export.yaml && kube-noob posture unguarded -f export.yaml",
     )

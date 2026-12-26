@@ -263,16 +263,17 @@ def main() -> int:
         print(unguarded.text(r), flush=True)
         found = {f["objects"][0]: {m["does"]: m for m in f["ways"]} for f in r["findings"]}
         for name, state, where_ in (
-            ("maker", "open", ["bare"]), ("gaps-maker", "open", ["gaps"]), ("deployer", "open", ["full"]),
+            ("maker", "open", ["bare", "gaps"]), ("maker", "only-reported", ["warned"]), ("gaps-maker", "open", ["gaps"]), ("deployer", "open", ["full"]),
             ("changer", "open", ["gaps"]), ("runner", "open", None), ("relay", "open", None),
             ("bare-adder", "open", None), ("minter", "open", None), ("volumes", "only-reported", None),
             ("hooks", "open", None), ("reader", "never-asked", None),
         ):  # fmt: skip
             ways = found.get(f"Deployment/shop/{name}", {})
             got = [m for m in ways.values() if m["state"] == state]
-            expect(f"{name} has a way that is {state}", len(got) == 1, ways)
-            if where_ is not None and got:
-                expect(f"{name}: in {where_}", set(where_) <= set(got[0]["namespaces"]), got)
+            expect(f"{name} has a way that is {state}", bool(got), ways)
+            if where_ is not None:
+                spaces = sorted(s for m in got for s in m["namespaces"])
+                expect(f"{name}: in {where_}", spaces == where_, spaces)
         for name in ("strict-maker", "full-maker", "adder", "binder", "kubelet"):
             expect(f"{name} is stopped", f"Deployment/shop/{name}" not in found, found.get(f"Deployment/shop/{name}"))
         old = found.get("Deployment/shop/old", {})
