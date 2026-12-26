@@ -487,6 +487,7 @@ Where it is applied (found in the code):
 - `kube_noob/vuln/vex.py` `_corpus_records` calls `sanitize.loads_bounded`
 - `kube_noob/vuln/vex.py` `_documents` calls `sanitize.loads_bounded`
 - `kube_noob/vuln/vex.py` `load` calls `sanitize.loads_bounded`
+- `kube_noob/withdrawn.py` `from_files` calls `sanitize.loads_bounded`
 - `kube_noob/yamlio.py` `load_documents` calls `sanitize.yaml_construct`
 - `kube_noob/yamlio.py` `load_documents` calls `sanitize.yaml_problem`
 - `kube_noob/yamlio.py` `load_documents` calls `sanitize.yaml_step`

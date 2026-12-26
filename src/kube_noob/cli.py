@@ -3531,6 +3531,26 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
     kis.add_argument("--version", dest="pversion", help="your OpenShift version, e.g. 4.20.8")
     kis.add_argument("--limit", type=int, default=3)
 
+    wdr = sub.add_parser(
+        "withdrawn",
+        help="Answers of released versions of kube-noob that were wrong, and whether a report of yours is one",
+        description="Some released versions said `ok` where they should not have. This is the list of those answers. "
+        "Each has a case that was run on every release, so which versions are wrong is measured. Give it a report that "
+        "you kept (a receipt, a gate report, SARIF, OSCAL) or a version, and it names what is taken back and what to "
+        "look at again. Offline: a newer list than the one of this version is a file, given with --list. Exit codes: "
+        "0 nothing that is known of, 1 an answer of that version is taken back, 2 a usage error, 4 refused, 5 the list "
+        "does not know the version. Example: kube-noob withdrawn gate.json",
+    )
+    wdr.add_argument("report", nargs="*", metavar="REPORT", help="a report of kube-noob, or '-'")
+    wdr.add_argument(
+        "--version", dest="made_by", action="append", default=[], metavar="VERSION", help="a version itself; repeat"
+    )
+    wdr.add_argument("--command", dest="made_with", default="", help="only answers of this command, such as gate")
+    wdr.add_argument("--list", dest="newer", default="", metavar="FILE", help="a newer list than the built-in one")
+    wdr.add_argument(
+        "--accept", action="append", default=[], metavar="ID", help="one that you have looked at, as printed; repeat"
+    )
+
     ksi = sub.add_parser(
         "ksi",
         help="FedRAMP 20x Key Security Indicators: which ones a kube-noob finding is evidence for",
@@ -6526,6 +6546,9 @@ def _dispatch(a: argparse.Namespace, s: Settings) -> int:
         # its copy of the arithmetic. `helm-audit` has no `--fail-on`, so its threshold is `high`, as before
         # (G384).
         return receipt_module.audit_exit_code(d, "high")
+
+    if a.cmd == "withdrawn":
+        return _withdrawn(a, fmt)
 
     if a.cmd == "insight":
         from kube_noob import insight as insight_mod
@@ -10602,6 +10625,27 @@ def _posture_detections(a: argparse.Namespace, fmt: str) -> int:
         report = detections.report(files, names, a.accept)
     _tprint(detections.text(report)) if a.format == "text" else _emit(report, fmt)
     return detections.exit_code(report)
+
+
+def _withdrawn(a: argparse.Namespace, fmt: str) -> int:
+    """`kube-noob withdrawn` (G685)."""
+    from kube_noob import withdrawn
+
+    kept = withdrawn.load(_read(a.newer) if a.newer else "")
+    commands = {c for e in kept.entries for c in e["wrongIn"]}
+    if a.made_with and not any(c == a.made_with or c.startswith(f"{a.made_with} ") for c in commands):
+        raise ConfigError(f"no answer of {a.made_with!r} is taken back in any version. There are some of: "
+                          f"{', '.join(sorted(commands))}")  # fmt: skip
+    if bad := [v for v in a.made_by if not re.fullmatch(r"\d{1,4}\.\d{1,4}\.\d{1,4}", v)]:
+        raise ConfigError(f"--version takes a version such as 0.14.0, and not {bad[0]!r}")
+    asked = [withdrawn.Made(v, v, a.made_with) for v in a.made_by]
+    unread = []
+    for name, made in withdrawn.from_files((f, _read(f)) for f in a.report):
+        unread += [name] if not made and not asked else []
+        asked += [withdrawn.Made(name, m.version, a.made_with or m.command) for m in made]
+    report = withdrawn.report(kept, asked, unread, a.accept)
+    _tprint(withdrawn.text(report)) if a.format == "text" else _emit(report, fmt)
+    return withdrawn.exit_code(report)
 
 
 def _posture_queries(a: argparse.Namespace, fmt: str) -> int:
