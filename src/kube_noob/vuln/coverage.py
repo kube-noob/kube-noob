@@ -345,6 +345,22 @@ def _one(image: _Image, s: Scan, now: datetime, most: timedelta) -> _Verdict:
     return found
 
 
+def of_another(image: _Image, s: Scan) -> str:
+    """Why a report of the same digest may be of the image for another platform, "" when it is not."""
+    if not image.platform:
+        why = "the files do not say which platform it runs on, and one digest can stand for an image for each"
+        return f"{s.source} may be of another one: {why}. Export the Node objects too"
+    if (s.platform or "linux/amd64") == image.platform:
+        return ""
+    of = (
+        f"is of the image for {s.platform}"
+        if s.platform
+        else "does not say for which platform, and a scanner reads the image for linux/amd64 unless it is told"
+    )
+    why = f"{of}. It runs on {image.platform}, and one digest can stand for both"
+    return f"{s.source} {why}: scan it with --platform {image.platform}"
+
+
 def _worth(image: _Image, s: Scan, now: datetime, most: timedelta, label: str, days: int) -> _Verdict:
     if s.sbom:
         return _Verdict(
@@ -352,17 +368,8 @@ def _worth(image: _Image, s: Scan, now: datetime, most: timedelta, label: str, d
             detail=f"{s.source} is an SBOM, or a scan in the format of one, which does not say "
             "what the scanner could not look at: give the scanner's own JSON",
         )
-    if not image.platform:
-        why = "the files do not say which platform it runs on, and one digest can stand for an image for each"
-        return _Verdict("open", detail=f"{s.source} may be of another one: {why}. Export the Node objects too")
-    if (s.platform or "linux/amd64") != image.platform:
-        of = (
-            f"is of the image for {s.platform}"
-            if s.platform
-            else ("does not say for which platform, and a scanner reads the image for linux/amd64 unless it is told")
-        )
-        why = f"{of}. It runs on {image.platform}, and one digest can stand for both"
-        return _Verdict("open", detail=f"{s.source} {why}: scan it with --platform {image.platform}")
+    if other := of_another(image, s):
+        return _Verdict("open", detail=other)
     if s.blind:
         return _Verdict(
             "blind", "high", f"{label} was scanned, and the scanner could not have seen a hole",
