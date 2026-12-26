@@ -4692,9 +4692,9 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         "container, a Secret, a login for another account, a grant, a guard taken away. Other new things are "
         "named. --save keeps the past in a small file, with the new log in it, so a daily run needs only the log of "
         "that day; an open finding is kept there and told until it is accepted. The file holds names of accounts, "
-        "namespaces and objects, and no value. Offline: it reads files only. Exit codes: 0 nothing of use to an "
-        "attacker is new, 1 something is, 2 a usage error, 4 refused, 5 not determined. Example: kube-noob posture "
-        "first-seen --past last-week.log --log today.log",
+        "namespaces and objects, and no value. Offline: it reads files only. Exit codes: 0 no finding, though it can "
+        "name new things of little weight or outside its table, 1 a finding, 2 a usage error, 4 refused, 5 not "
+        "determined. Example: kube-noob posture first-seen --past last-week.log --log today.log",
     )
     pfs.add_argument(
         "--past",

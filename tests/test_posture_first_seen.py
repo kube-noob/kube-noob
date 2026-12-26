@@ -71,7 +71,8 @@ def test_it_finds_the_attacker_in_every_recorded_attack() -> None:
 def test_the_same_work_again_is_nothing_new() -> None:
     _, tapes = detections.recordings()
     (ordinary,) = [t for t in tapes if not t.attack]
-    r = said(ordinary.lines, ordinary.lines)
+    again = json.loads(json.dumps(ordinary.lines).replace("2026-12-26T", "2026-12-28T"))
+    r = said(ordinary.lines, again)
     assert r["verdict"] == "ok" and r["otherNew"] == {} and r["findings"] == r["near"] == []
 
 
@@ -131,6 +132,7 @@ def test_the_same_work_again_is_nothing_new() -> None:
     (("deletecollection", "events.events.k8s.io", "shop"), "high", "deletecollection events.events.k8s.io in shop"),
     (("deletecollection", "events"), "high", "deletecollection events of every namespace"),
     (("delete", "persistentvolumeclaims", "shop", "a"), "medium", "delete persistentvolumeclaims in shop"),
+    (("delete", "backups.velero.io", "velero", "a"), "medium", "delete backups.velero.io in velero"),
     (("delete", "namespaces", "shop", "shop"), "medium", "delete namespaces in shop"),
     (("deletecollection", "configmaps", "shop"), "medium", "deletecollection configmaps in shop"),
     (("patch", "namespaces", "shop", "shop"), "medium", "patch namespaces in shop"),
@@ -146,16 +148,22 @@ def test_what_an_attacker_has_a_use_for(event: tuple[str, ...], level: str, what
     assert news(USUAL, [ev(*event, day=20, **alice)]) == [(level, what)]
     # Not when it did so before, and a step lower when it did not succeed.
     assert news([*USUAL, ev(*event, **alice)], [ev(*event, day=20, **alice)]) == []
-    for code in (400, 401, 403, 404, 422, 500):
+    for code in (400, 401, 403, 404, 422, 500, 504):
         r = said(USUAL, [ev(*event, day=20, code=code, **alice)])
         (new,) = [*(n for f in r["findings"] for n in f["new"]), *r["near"]]
-        assert new["why"].endswith(": did not succeed") and bool(r["findings"]) is (level == "high")
+        if event[1].endswith("/proxy") and code not in (401, 403):  # what is behind it answered
+            assert new["severity"] == level and "succeed" not in new["why"]
+        elif code >= 500:
+            assert new["severity"] == level and "may be done all the same" in new["why"]
+        else:
+            assert new["why"].endswith(": did not succeed") and bool(r["findings"]) is (level == "high")
 
 
 @pytest.mark.parametrize(("level", "kinds"), [
     ("high", ["kubeapiservers.operator.openshift.io", "clusterlogforwarders.logging.openshift.io",
               "nvsecurityrules.neuvector.com", "vulnerabilityreports.aquasecurity.github.io",
-              "tracingpoliciesnamespaced.cilium.io"]),
+              "tracingpoliciesnamespaced.cilium.io", "globalrolebindings.management.cattle.io",
+              "iampolicymembers.iam.cnrm.cloud.google.com", "roles.iam.services.k8s.aws"]),
     ("medium", ["certificates.cert-manager.io", "compositions.apiextensions.crossplane.io", "machines.cluster.x-k8s.io",
                 "builds.build.openshift.io", "virtualmachines.kubevirt.io", "nodepools.karpenter.sh",
                 "services.serving.knative.dev", "notebooks.kubeflow.org", "rayclusters.ray.io",
@@ -163,7 +171,12 @@ def test_what_an_attacker_has_a_use_for(event: tuple[str, ...], level: str, what
                 "httproutes.gateway.networking.k8s.io", "gateways.gateway.networking.k8s.io",
                 "tcproutes.gateway.networking.k8s.io", "tlsroutes.gateway.networking.k8s.io",
                 "grpcroutes.gateway.networking.k8s.io", "virtualservices.networking.istio.io",
-                "gateways.networking.istio.io"]),
+                "gateways.networking.istio.io", "services", "ingressroutes.traefik.io",
+                "ingressroutes.traefik.containo.us", "ingressroutetcps.traefik.io", "httpproxies.projectcontour.io",
+                "ciliumlocalredirectpolicies.cilium.io", "daemonsets.apps.kruise.io", "scaledjobs.keda.sh",
+                "machinesets.machine.openshift.io", "sparkapplications.sparkoperator.k8s.io",
+                "clusterextensions.olm.operatorframework.io", "controllerrevisions.apps", "restores.velero.io",
+                "volumesnapshots.snapshot.storage.k8s.io"]),
 ])  # fmt: skip
 def test_more_kinds_that_do_something_for_an_attacker(level: str, kinds: list[str]) -> None:
     for kind in kinds:
@@ -173,7 +186,10 @@ def test_more_kinds_that_do_something_for_an_attacker(level: str, kinds: list[st
 def test_where_guards_run() -> None:
     for ns in ("falco", "kyverno", "gatekeeper-system", "stackrox", "rhacs-operator", "kubewarden", "neuvector",
                "tetragon", "trivy-system", "calico-system", "calico-apiserver", "tigera-operator", "cosign-system",
-               "sysdig-agent", "twistlock", "aqua", "wiz", "qualys", "istio-system", "cert-manager"):  # fmt: skip
+               "sysdig-agent", "twistlock", "aqua", "wiz", "qualys", "istio-system", "cert-manager",
+               "argocd", "flux-system"):  # fmt: skip
+        assert news(USUAL, [ev("patch", "configmaps", ns, "a", day=20)])[0][0] == "high", ns
+        assert news(USUAL, [ev("delete", "services", ns, "a", day=20)])[0][0] == "medium", ns
         assert news(USUAL, [ev("delete", "deployments.apps", ns, "a", day=20)])[0][0] == "high", ns
 
 
@@ -236,7 +252,7 @@ def test_where_it_is_done_counts() -> None:
 def test_who_does_it_in_many_places_does_it_anywhere() -> None:
     wide = [*USUAL, *(ev("create", "pods", f"team-{c}") for c in "abcde")]
     assert news(wide, [ev("create", "pods", "team-f", day=20)]) == []
-    assert news(wide[:-1], [ev("create", "pods", "team-f", day=20)]) == [("near", "create pods in team-f")]
+    assert news(wide[:-1], [ev("create", "pods", "team-f", day=20)]) == [("medium", "create pods in team-f")]
     assert news(wide, [ev("create", "pods", "kube-system", day=20)]) == [("medium", "create pods in kube-system")]
     # Namespaces of the cluster itself do not make somebody known everywhere.
     parts = [*USUAL, *(ev("create", "daemonsets.apps", f"openshift-{c}", "a") for c in "abcde")]
@@ -246,13 +262,17 @@ def test_who_does_it_in_many_places_does_it_anywhere() -> None:
     evil = ev("create", f"clusterrolebindings.{RBAC}", "", "evil", day=20)
     assert news(wide, [evil]) == [("near", f"create clusterrolebindings.{RBAC}")]
     assert "(evil)" in firstseen.text(said(wide, [evil]))
+    wide += [
+        ev("create", f"clusterrolebindings.{RBAC}", "", f"b-{chr(97 + i // 26)}{chr(97 + i % 26)}") for i in range(60)
+    ]
+    assert news(wide, [evil]) == [("near", f"create clusterrolebindings.{RBAC}")]
     # Many Secrets of one namespace are one place.
     many = [*USUAL, *(ev("get", "secrets", "build", f"s-{c}") for c in "abcdefgh")]
-    assert news(many, [ev("get", "secrets", "shop", "x", day=20)]) == [("near", "reads secrets in shop")]
+    assert news(many, [ev("get", "secrets", "shop", "x", day=20)]) == [("medium", "reads secrets in shop")]
     assert news(many, [ev("get", "secrets", "build", "x", day=20)]) == [("near", "reads secrets in build")]
     more = [*USUAL, *(ev("get", "secrets", "build", f"s{chr(97 + i // 26)}{chr(97 + i % 26)}") for i in range(60))]
     assert news(more, [ev("get", "secrets", "build", "x", day=20)]) == []
-    assert news(more, [ev("get", "secrets", "shop", "x", day=20)]) == [("near", "reads secrets in shop")]
+    assert news(more, [ev("get", "secrets", "shop", "x", day=20)]) == [("medium", "reads secrets in shop")]
     # One Secret in each of many namespaces says nothing about another one of kube-system.
     spread = [*USUAL, *(ev("get", "secrets", f"n{chr(97 + i // 26)}{chr(97 + i % 26)}", "a") for i in range(60)),
               ev("get", "secrets", "kube-system", "a")]  # fmt: skip
@@ -260,13 +280,19 @@ def test_who_does_it_in_many_places_does_it_anywhere() -> None:
 
 
 def test_a_part_of_the_cluster_does_its_things_wherever_there_is_work() -> None:
-    for who in ("system:serviceaccount:kube-system:cilium", "system:kube-scheduler", "system:node:n1"):
+    for who in ("system:serviceaccount:kube-system:job-controller", "system:kube-scheduler", "system:node:n1"):
         past = [*USUAL, ev("create", "pods", "shop", who=who)]
         assert news(past, [ev("create", "pods", "kube-system", who=who, day=20)]) == []
         assert news(past, [ev("create", "daemonsets.apps", "shop", who=who, day=20)])[0][0] == "high"
-    who = "system:serviceaccount:kube-other:a"
-    past = [*USUAL, ev("create", "pods", "shop", who=who)]
-    assert news(past, [ev("create", "pods", "kube-system", who=who, day=20)])[0][0] == "medium"
+    # An add-on in kube-system is no part of it, and somebody who only has the name of a part is not that one.
+    addon = "system:serviceaccount:kube-system:tiller"
+    past = [*USUAL, ev("create", f"clusterrolebindings.{RBAC}", "", "a", who=addon),
+            ev("get", "pods/exec", "shop", "a", who=addon)]  # fmt: skip
+    for one in (("create", f"clusterrolebindings.{RBAC}", "", "evil"), ("get", "pods/exec", "openshift-etcd", "a")):
+        assert news(past, [ev(*one, who=addon, day=20)])[0][0] == "medium"
+    for name in ("namespace-controller", "system:serviceaccount:shop:namespace-controller"):
+        gone = ev("delete", "validatingwebhookconfigurations.admissionregistration.k8s.io", "", "a", who=name, day=20)
+        assert news(USUAL, [gone])[0][0] == "high"
     # An operator of OpenShift, in another namespace of the platform
     who = "system:serviceaccount:openshift-ingress-operator:ingress-operator"
     past = [*USUAL, ev("update", "configmaps", "openshift-ingress", "a", who=who),
@@ -287,11 +313,38 @@ def test_a_part_of_the_cluster_does_its_things_wherever_there_is_work() -> None:
 ])  # fmt: skip
 def test_what_a_part_of_kubernetes_is_there_for_is_no_finding(who: str, event: tuple[str, ...]) -> None:
     assert said(USUAL, [ev(*event, who=who, day=20)])["verdict"] == "ok"
+    near = said(USUAL, [ev(*event, who=who, day=20)])["near"]
+    assert bool(near) is (firstseen._weigh(*_weighed(event))[0] == "high")  # type: ignore[index]
     # Another account of the same name, and another deed, are nothing of the kind.
     assert said(USUAL, [ev(*event, who=who.replace("kube-system", "other").replace("system:apis", "apis").replace(
         "system:kube-c", "kube-c").replace("system:node", "node"), day=20)])["near"] == []  # fmt: skip
     if who != "system:apiserver":
         assert news(USUAL, [ev("get", "pods/exec", "shop", "a", who=who, day=20)])[0][0] == "high"
+
+
+def _weighed(event: tuple[str, ...]) -> tuple[firstseen.Deed, str]:
+    from kube_noob.containment import runtime
+
+    deed, place = firstseen._deed(runtime._event(ev(*event)))
+    return deed, place[0]
+
+
+def test_a_duty_has_its_verbs() -> None:
+    node = "system:node:n1"
+    assert news(USUAL, [ev("get", "secrets", "shop", "a", who=node, day=20)]) == []
+    assert news(USUAL, [ev("list", "secrets", who=node, day=20)])[0][0] == "high"
+    part = "system:serviceaccount:kube-system:{}"
+    for name, one in (("horizontal-pod-autoscaler", ("update", "deployments.apps/scale", "istio-system", "istiod")),
+                      ("ttl-controller", ("patch", "nodes", "", "n1")),
+                      ("root-ca-cert-publisher", ("create", "configmaps", "openshift-new", "kube-root-ca.crt")),
+                      ("pv-protection-controller", ("update", "persistentvolumes", "", "a")),
+                      ("legacy-service-account-token-cleaner", ("delete", "secrets", "shop", "a")),
+                      ("namespace-controller", ("update", "namespaces/finalize", "shop", "shop"))):  # fmt: skip
+        assert said(USUAL, [ev(*one, who=part.format(name), day=20)])["verdict"] == "ok", name
+    for name, one in (("horizontal-pod-autoscaler", ("delete", "deployments.apps", "istio-system", "istiod")),
+                      ("ttl-controller", ("create", "nodes", "", "n1")),
+                      ("daemon-set-controller", ("create", "daemonsets.apps", "shop", "a"))):  # fmt: skip
+        assert said(USUAL, [ev(*one, who=part.format(name), day=20)])["verdict"] == "at-risk", name
 
 
 def test_one_name_for_what_is_made_anew_each_time() -> None:
@@ -304,7 +357,7 @@ def test_one_name_for_what_is_made_anew_each_time() -> None:
     assert news(past, [ev("get", "secrets", "pr-12", "a", who=who.format(12), day=20)])
     # The numbered namespace of somebody else is not its own.
     assert news(past, [ev("get", "secrets", "pr-1001", "a", who=who.format(1002), day=20)]) == [
-        ("near", "reads secrets in pr-1001")]  # fmt: skip
+        ("medium", "reads secrets in pr-1001")]  # fmt: skip
     assert news(past, [ev("list", "secrets", "pr-1001", who=who.format(1002), day=20)]) == [
         ("high", "reads all secrets in pr-1001")]  # fmt: skip
     # A person is not shaped.
@@ -330,7 +383,26 @@ def test_somebody_who_tries_what_it_can() -> None:
     assert said(USUAL, log[:4])["verdict"] == "ok" and len(said(USUAL, log[:4])["near"]) == 4
     r = said(USUAL, log)
     assert r["verdict"] == "at-risk" and r["near"] == [] and len(r["findings"][0]["new"]) == 5
-    assert "one of 5 such things" in r["findings"][0]["new"][0]["why"]
+    assert "one of 5 things that were refused to it for the first time" in r["findings"][0]["new"][0]["why"]
+    # Over two days as well, and not when they succeeded or were there already.
+    past = firstseen.learn(map(json.dumps, USUAL))
+    r, past = firstseen.report(past, map(json.dumps, log[:4]))
+    r, past = firstseen.report(firstseen.learn(firstseen.save(past).splitlines()), [json.dumps(log[4])])
+    assert r["verdict"] == "at-risk" and "one of 5 things" in r["findings"][0]["new"][0]["why"]
+    assert said(USUAL, [{**x, "responseStatus": {"code": 409}} for x in log])["verdict"] == "ok"
+    many = [*USUAL, *(ev("create", "deployments.apps", f"n-{c}", "a") for c in "abcde"),
+            *(ev("get", "pods/log", f"n-{c}", "a") for c in "bcdef")]  # fmt: skip
+    logs = [ev("get", "pods/log", f"x-{c}", "a", day=20) for c in "abcdefg"]
+    assert said(many, logs)["verdict"] == "ok" and said(many, [ev("get", "pods/log", "x", "a", day=20, code=403)]
+                                                        )["verdict"] == "ok"  # fmt: skip
+    # What the table does not judge counts when it is refused.
+    look = [ev("list", k, day=20, code=403, who="eve") for k in ("nodes", "namespaces", "pods", "services", "events")]
+    assert said(USUAL, look[:4])["verdict"] == "ok"
+    r = said(USUAL, look)
+    assert news(USUAL, look) == [("medium", "was refused 5 things that it never asked for before")]
+    key = (r["findings"][0]["acceptAs"],)
+    assert said(USUAL, look, key)["verdict"] == "ok"
+    assert said(USUAL, [*look, ev("list", "jobs.batch", day=20, code=403, who="eve")], key)["verdict"] == "at-risk"
 
 
 def test_acting_as_somebody_else() -> None:
@@ -346,6 +418,21 @@ def test_acting_as_somebody_else() -> None:
     def scoped(scope: str) -> Obj:
         return {"impersonatedUser": {"username": "eve", "extra": {"scopes.authorization.openshift.io": [scope]}}}
 
+    # What was refused is no permission.
+    past = firstseen.learn(map(json.dumps, USUAL))
+    eve = {"impersonatedUser": {"username": "eve"}}
+    r, past = firstseen.report(past, [json.dumps(ev(*get, day=2, code=403, **eve))])
+    assert r["verdict"] == "ok" and r["near"][0]["what"] == "acts as eve"
+    r, past = firstseen.report(past, [json.dumps(ev(*get, day=3, code=403, **eve))])
+    assert r["near"] == []
+    r, past = firstseen.report(past, [json.dumps(ev(*get, day=4, **eve))])
+    assert r["findings"][0]["new"][0]["why"].endswith("it never succeeded until now")
+    past = firstseen.learn(map(json.dumps, USUAL))
+    key = (firstseen.report(past, [json.dumps(ev(*get, day=2, code=403, **boss))])[0]["findings"][0]["acceptAs"],)
+    past = firstseen.learn(map(json.dumps, USUAL))
+    r, past = firstseen.report(past, [json.dumps(ev(*get, day=2, code=403, **boss))], key)
+    assert r["verdict"] == "ok"
+    assert firstseen.report(past, [json.dumps(ev(*get, day=3, **boss))])[0]["findings"][0]["severity"] == "high"
     past = [*USUAL, ev(*get, **scoped("user:info"))]
     assert news(past, [ev(*get, day=20, **scoped("user:info"))]) == []
     assert news(past, [ev(*get, day=20, **scoped("user:full"))])[0][0] == "medium"
@@ -358,9 +445,15 @@ def test_somebody_who_stands_before_the_api_server_for_others() -> None:
         return ev(*what, who=front, day=day, impersonatedUser={"username": name, "groups": list(groups)})
 
     past = [*USUAL, *(through(f"u{i}", *get) for i in range(60)), through("alice", "get", "pods/exec", "prod", "a")]
-    assert news(past, [through("new", *get, day=20)]) == []
+    assert news(past, [through("new", *get, day=20)]) == [("near", "acts as new")]
+    assert news(past, [through("eve", *get, day=20, groups=("kubeadm:cluster-admins",))]) == [
+        ("high", "acts as eve in kubeadm:cluster-admins")]  # fmt: skip
     assert news(past, [through("eve", *get, day=20, groups=("system:masters",))]) == [
         ("high", "acts as eve in system:masters")]  # fmt: skip
+    once = firstseen.learn(map(json.dumps, past))
+    for near in (1, 0):
+        r, once = firstseen.report(once, [json.dumps(through("new", *get, day=20))])
+        assert r["verdict"] == "ok" and len(r["near"]) == near
     # What one did through it is not what another one does.
     assert news(past, [through("alice", "get", "pods/exec", "prod", "a", day=20)]) == []
     assert news(past, [through("u1", "get", "pods/exec", "prod", "a", day=20)]) == [("high", "opens pods/exec in prod")]
@@ -391,11 +484,20 @@ def test_a_login_with_other_groups() -> None:
     past = [*USUAL, alice("dev")]
     assert news(past, [alice("dev", day=20)]) == []
     assert news(past, [alice("dev", "system:masters", day=20)]) == [("high", "logs in as a member of system:masters")]
-    assert news(past, [alice("ops", day=20)]) == [("near", "logs in as a member of ops")]
+    assert news(past, [alice("ops", day=20)]) == [("medium", "logs in as a member of ops")]
+    learned = firstseen.learn(map(json.dumps, past))
+    _, learned = firstseen.report(learned, [json.dumps(ev("list", "pods", "shop", day=20))])
+    assert learned.of("alice").groups == {"dev"}
+    both = firstseen.learn(firstseen.save(learned).splitlines(), past=firstseen.learn([json.dumps(alice("sre"))]))
+    assert both.of("alice").groups == {"dev", "sre"}
     assert news([*USUAL, alice("system:masters")], [alice("system:masters", day=20)]) == []
+    fresh = firstseen.learn(map(json.dumps, USUAL))
+    for day in (20, 21):  # and what it came with first is no news after that
+        r, fresh = firstseen.report(fresh, [json.dumps(alice("ops", day=day))])
+        assert r["verdict"] == "ok" and r["near"] == []
     # Of somebody who is new only what gives rights by itself is said.
     assert news(USUAL, [alice("ops", day=20)]) == []
-    for group in ("system:masters", "system:cluster-admins"):
+    for group in ("system:masters", "system:cluster-admins", "kubeadm:cluster-admins"):
         assert news(USUAL, [alice(group, day=20)]) == [("high", f"logs in as a member of {group}")]
     itself = ev("list", "pods", user={"username": "system:apiserver", "groups": ["system:masters"]}, day=20)
     assert news(USUAL, [itself]) == []
@@ -405,14 +507,55 @@ def test_what_is_answered_without_a_login() -> None:
     nobody = "system:anonymous"
     assert news(USUAL, [ev("list", "pods", who=nobody, day=20)]) == [("high", "reads all pods of every namespace")]
     assert news(USUAL, [ev("list", "pods", who=nobody, day=20, code=403)]) == []
+    assert news(USUAL, [ev("list", "pods", who=nobody, day=20, code=500)]) == []
     assert news(USUAL, [ev("get", "", who=nobody, day=20)]) == []
 
 
 def test_what_is_close_to_it_is_said_once() -> None:
-    past = firstseen.learn(map(json.dumps, [*USUAL, ev("create", "pods", "build")]))
+    past = firstseen.learn(map(json.dumps, [*USUAL, ev("get", "secrets", "build", "a")]))
     for near in (1, 0):
-        r, past = firstseen.report(past, [json.dumps(ev("create", "pods", "shop", day=20))])
+        r, past = firstseen.report(past, [json.dumps(ev("get", "secrets", "build", "b", day=20))])
         assert r["verdict"] == "ok" and len(r["near"]) == near
+        assert not near or "told once" in firstseen.text(r)
+        assert past.of(CI).done["read", "secrets", ""] == {"build": {"a"}}
+        past = firstseen.learn(firstseen.save(past).splitlines())
+
+
+def test_what_was_refused_is_said_once() -> None:
+    past = firstseen.learn(map(json.dumps, USUAL))
+    for near in (1, 0):
+        r, past = firstseen.report(past, [json.dumps(ev("create", "pods", "shop", day=20, code=403))])
+        assert r["verdict"] == "ok" and len(r["near"]) == near
+    r, past = firstseen.report(past, [json.dumps(ev("create", "pods", "shop", day=20))])
+    assert r["findings"][0]["new"][0]["why"].endswith("it never succeeded until now")
+
+
+def test_nothing_is_learned_in_silence() -> None:
+    # One more namespace each day makes nobody known everywhere, unless somebody accepted each.
+    past = firstseen.learn(map(json.dumps, [*USUAL, ev("get", "secrets", "build", "a")]))
+    for day, ns in enumerate("abcdefgh", 2):
+        r, past = firstseen.report(past, [json.dumps(ev("get", "secrets", f"pay-{ns}", "db", day=day))])
+        assert r["verdict"] == "at-risk" and len(r["findings"][0]["new"]) == day - 1
+    # Scaling elsewhere, which nobody judges, is no leave to scale a guard away.
+    past = firstseen.learn(map(json.dumps, USUAL))
+    r, past = firstseen.report(past, [json.dumps(ev("patch", "deployments.apps/scale", f"dev-{c}", "a", day=2))
+                                      for c in "abcdef"])  # fmt: skip
+    assert r["verdict"] == "ok"
+    for ns in ("kyverno", "falco", "gatekeeper-system"):
+        r, _ = firstseen.report(past, [json.dumps(ev("patch", "deployments.apps/scale", ns, "a", day=3))])
+        assert r["findings"][0]["severity"] == "high"
+    wide = [*USUAL, *(ev("delete", "daemonsets.apps", f"n-{c}", "a") for c in "abcdef")]
+    assert news(wide, [ev("delete", "daemonsets.apps", "falco", "a", day=20)])[0][0] == "high"
+    wide = [*USUAL, *(ev("patch", "deployments.apps", f"n-{c}", "a") for c in "abcdef")]
+    assert news(wide, [ev("patch", "deployments.apps", "kyverno", "a", day=20)])[0][0] == "high"
+    assert news(wide, [ev("patch", "deployments.apps", "n-x", "a", day=20)]) == []
+
+
+def test_an_account_that_never_asked_for_anything() -> None:
+    # Every pod gets the token of `default`, and hardly any uses it.
+    for one in (("create", "cronjobs.batch", "shop", "back"), ("create", "pods", "shop", "evil"),
+                ("get", "secrets", "shop", "root"), ("create", "pods/portforward", "shop", "a")):  # fmt: skip
+        assert news(USUAL, [ev(*one, who="system:serviceaccount:shop:default", day=20)])[0][0] == "medium"
 
 
 def test_a_watch_belongs_to_the_day_it_began() -> None:
@@ -422,7 +565,12 @@ def test_a_watch_belongs_to_the_day_it_began() -> None:
     past = firstseen.learn(map(json.dumps, USUAL))
     r, _ = firstseen.report(past, map(json.dumps, [watch, ev("list", "pods", "build", day=20)]), (),
                             parse_time("2026-12-20T00:00:00Z"))  # fmt: skip
-    assert r["verdict"] == "ok" and r["log"]["events"] == 1
+    assert r["verdict"] == "ok" and r["log"]["events"] == 1 and r["notDetermined"] == []
+    # With a time that divides one log, what both say of that moment is no trouble.
+    late = firstseen.learn(map(json.dumps, [*USUAL, ev("list", "pods", "build", day=19)]))
+    slow = {**ev("list", "pods", "build", day=18), "requestReceivedTimestamp": None}
+    r, _ = firstseen.report(late, [json.dumps(slow), json.dumps(USUAL[0])], (), parse_time("2026-12-18T00:00:00Z"))
+    assert r["notDetermined"] == []
 
 
 def test_an_account_that_is_not_in_the_past() -> None:
@@ -430,10 +578,6 @@ def test_an_account_that_is_not_in_the_past() -> None:
     assert r["findings"][0]["title"] == "eve: 1 thing that it never did before (it is not in the past)"
     assert said(USUAL, [ev("list", "pods", "shop", who="eve", day=20)])["verdict"] == "ok"
     assert said(USUAL, [{**ev("list", "secrets", day=20), "user": {}}])["findings"][0]["objects"] == ["nobody"]
-    # A new application may read a Secret of its own namespace, and not that of another.
-    app = "system:serviceaccount:new:app"
-    assert news(USUAL, [ev("get", "secrets", "new", "a", who=app, day=20)]) == [("near", "reads secrets in new")]
-    assert news(USUAL, [ev("get", "secrets", "shop", "a", who=app, day=20)]) == [("medium", "reads secrets in shop")]
 
 
 # ------------------------------------------------------------------------------------------------- the answer
@@ -475,8 +619,14 @@ def test_lines_of_one_request_are_one_time() -> None:
     assert news([*USUAL, early], [ev("list", "secrets", day=20)])
     r = said(USUAL, [early])
     assert r["verdict"] == "not-determined"
-    assert "1 request of which the log does not hold the answer" in r["notDetermined"][0]["what"]
-    assert said([*USUAL, ev("list", "secrets")], [early, USUAL[0]])["verdict"] == "ok"
+    assert r["notDetermined"][0]["what"] == (f"the log does not hold the answer to 1 request: {CI}: reads all secrets "
+                                             "of every namespace")  # fmt: skip
+    # All of them are said, and the lines of two files can come in any order.
+    more = {**ev("get", "pods/portforward", "shop", "a", day=20), "stage": "RequestReceived", "responseStatus": None}
+    r = said(USUAL, [early, more])
+    assert len(r["notDetermined"][0]["all"]) == 2 and "portforward" in r["notDetermined"][0]["what"]
+    assert said(USUAL, [late, early])["notDetermined"] == []
+    assert said([*USUAL, ev("list", "secrets")], [early, ev("list", "pods", "build", day=20)])["verdict"] == "ok"
 
 
 def test_what_cannot_be_judged() -> None:
@@ -484,17 +634,25 @@ def test_what_cannot_be_judged() -> None:
     bare = [ev("create", "configmaps", "build", "a")]
     log = [ev("list", "secrets", day=20), ev("get", "pods", "a", day=20)]
     r = said(bare, log)
-    assert (
-        r["verdict"] == "not-determined" and "2 kinds of reads in the log not judged" in r["notDetermined"][0]["what"]
-    )
+    assert r["verdict"] == "not-determined" and r["notDetermined"][0]["what"].endswith(
+        f"these are not judged: {CI}: reads all secrets of every namespace")  # fmt: skip
+    assert r["otherNew"] == {CI: ["reads pods in a"]}
     # Once that is accepted they are written down, and judged from then on.
     past = firstseen.learn(map(json.dumps, bare))
-    r, past = firstseen.report(past, map(json.dumps, log), ("reads-not-in-the-past",))
+    key = (r["notDetermined"][0]["acceptAs"],)
+    assert said(bare, [*log, ev("get", "secrets", "a", "a", day=20)], key)["verdict"] == "not-determined"
+    r, past = firstseen.report(past, map(json.dumps, log), key)
     assert r["verdict"] == "ok" and past.reads
     r, past = firstseen.report(past, map(json.dumps, [*log, ev("list", "secrets", who="eve", day=21)]))
     assert [f["objects"] for f in r["findings"]] == [["eve"]]
-    # Two logs of the same days are no harm: what is new is new.
-    assert said([*USUAL, ev("list", "pods", "build", day=9)], [ev("list", "secrets", day=5)])["verdict"] == "at-risk"
+    # Two logs of the same days: what is new is new, and what the past took from the log itself is said.
+    old = [*USUAL, ev("list", "pods", "build", day=9)]
+    assert said(old, [ev("list", "secrets", day=5)])["verdict"] == "at-risk"
+    r = said([*old, ev("list", "secrets", day=5)], [ev("list", "secrets", day=5), ev("list", "pods", "build", day=20)])
+    assert r["verdict"] == "not-determined" and "1 line of the log are from the time" in r["notDetermined"][0]["what"]
+    watch = {**ev("watch", "pods", "build", day=9), "requestReceivedTimestamp": "2026-12-08T10:00:00Z",
+             "stageTimestamp": "2026-12-10T00:00:00Z"}  # fmt: skip
+    assert said(old, [watch])["verdict"] == "ok"
     assert "holds no audit event" in str(said(USUAL, [])["notDetermined"])
     r = said([], [ev("list", "secrets", day=20)])
     assert r["verdict"] == "not-determined" and r["findings"] == [] and "the past holds no" in str(r["notDetermined"])
@@ -549,12 +707,13 @@ def test_what_was_saved_says_the_same() -> None:
                 for kind, *rest in n.keys:
                     held = {"as": k.acted, "with": k.programs, "in": k.groups}.get(kind)
                     if held is None:
-                        assert not k.has((rest[0], rest[1], rest[2]), (rest[3], rest[4]), rest[5] == "done")
+                        assert not k.has((rest[0], rest[1], rest[2]), (rest[3], rest[4]), rest[5])
                     else:
                         assert rest[0] not in held
     head = firstseen.save(past).splitlines()[0]
     for bad in ('{"kube-noob first-seen": 2}', '{"kube-noob first-seen": 1}', head + "\n{}", head + "\n[]",
-                head + '\n{"open": "a", "level": "none"}'):  # fmt: skip
+                head + '\n{"open": "a", "level": "none"}', head + '\n{"open": "a", "thing": "t", "level": "high", '
+                '"what": "", "why": "", "first": "", "names": [], "keys": [["deed"]], "audits": []}'):  # fmt: skip
         with pytest.raises(ConfigError, match="cannot be read"):
             firstseen.learn(bad.splitlines())
     with pytest.raises(ConfigError, match="in the middle of a log"):
@@ -575,7 +734,7 @@ def test_what_was_saved_says_the_same() -> None:
     assert new.of(CI).first.startswith("2026-12-02") and new.of(CI).last.startswith("2026-12-09")
     third.unread = 3
     assert firstseen.learn(firstseen.save(third).splitlines()).unread == 3
-    assert both.of(CI).has(("read all", "secrets", ""), ("*", ""), True) and both.first == past.first
+    assert both.of(CI).has(("read all", "secrets", ""), ("*", ""), "done") and both.first == past.first
 
 
 def test_an_open_finding_is_told_until_it_is_accepted() -> None:
@@ -590,7 +749,8 @@ def test_an_open_finding_is_told_until_it_is_accepted() -> None:
     quiet = [ev("list", "pods", "build", day=3), ev("list", "nodes", day=3)]
     past = firstseen.learn(firstseen.save(past).splitlines())
     r, past = firstseen.report(past, map(json.dumps, quiet))
-    assert past.first and past.last and (past.first.day, past.last.day) == (1, 3)
+    assert past.first and past.last and past.taken
+    assert (past.first.day, past.last.day, past.taken.day) == (1, 3, 1)
     assert r["verdict"] == "at-risk" and r["otherNew"] == {} and tuple(f["acceptAs"] for f in r["findings"]) == keys
     assert not any(n["inThisLog"] for f in r["findings"] for n in f["new"]) and "open since then" in firstseen.text(r)
     # Another thing by the same account joins it, and what was accepted before is not that.
