@@ -2353,13 +2353,15 @@ LOW shop/nosy does this since it was started: 12 alerts in 2 pods
   container on its node and past the API server, or the container's own program. From there the audit log is followed, as
   `posture left-behind` does, to the tokens that he could read and the pods that he made or went into.
 - Nothing is dropped, and nothing is joined because it happened at about the same time. Who else was in the pod then, and
-  what else is only likely, is under `maybe`. Where two logins ran the same command there at once, neither is named as the one.
+  what else is only likely, is under `maybe`. Where two logins ran the same command there at once, or more processes began
+  than there are requests for them, nobody is named as the one.
 - What a workload does since it was started is one entry, whatever number of pods and alerts it has. Accept it once: more of
-  the same stays accepted. A new command, another rule, another file or another image comes up again, and so does every
-  other visit of a person.
-- A pod or a workload that somebody made in the time of the log is told with his name.
+  the same stays accepted, and so does a day on which it does less of it. A new command, another rule, file or image comes up
+  again, and so do the same things in a workload that somebody else made and every other visit of a person.
+- Who made a pod or its workload in the time of the log, or changed what its pods are, is told by name.
 - Tetragon says whether a process was put into a running container from outside, and which process came from which. Falco's
-  alerts say less of that, so more of them are told as `unknown`, with whoever was in the pod under `maybe`.
+  alerts say less of that: one that is no command of a request is told as such, with whoever was in the pod under `maybe`,
+  and never as something that a program does since its start.
 - It exits 5 where it would exit 0 when there is no `--audit-log`, when that does not reach the time of the alerts or has
   nobody who went into a pod, and when a sensor lost events.
 

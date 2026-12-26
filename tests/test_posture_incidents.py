@@ -448,9 +448,27 @@ def test_one_request_starts_one_process() -> None:
         shell = lab.process(t, "shop", "web-1", "/bin/sh", first=False)
         lab.process(t + 0.1, "shop", "web-1", "/bin/cat", "/token", first=False, parent=shell)
         lab.alert(t + 0.1)
-    r = lab.report()
-    assert shape(r) == [("entered", ["shop/web-1"], 1), ("login", ["shop/web-1"], 1)]
-    assert "eve" in str([f["maybe"] for f in r["findings"] if f["way"] == "entered"])
+    f = one(lab.report())  # there are two shells and one request, and nobody can say whose is which
+    assert f["way"] == "entered" and "alice" in str(f["maybe"]) and "eve" in str(f["maybe"])
+
+
+def test_a_process_without_an_alert_counts_as_well() -> None:
+    lab = Lab()
+    lab.exec(1, "alice", "shop", "web-1", ["sh"])
+    lab.process(1.1, "shop", "web-1", "/bin/sh", first=False)  # hers, and quiet
+    lab.process(9, "shop", "web-1", "/bin/sh", first=False)
+    lab.alert(9)
+    f = one(lab.report())
+    assert f["way"] == "entered" and "alice" in str(f["maybe"])
+
+
+def test_two_visits_with_one_login_are_both_his() -> None:
+    lab = Lab()
+    for t in (1, 4):
+        lab.exec(t, "alice", "shop", "web-1", ["cat", "/etc/shadow"])
+        lab.cat(t + 0.1, "shop", "web-1", first=False)
+    f = one(lab.report())
+    assert f["way"] == "login" and len(f["story"]) == 3
 
 
 def test_a_process_that_leaves_its_parent_is_still_not_the_program() -> None:
@@ -532,3 +550,146 @@ def test_many_alerts_and_many_who_went_in(monkeypatch: pytest.MonkeyPatch) -> No
     r = lab.report()
     assert len(r["findings"]) == 300 and len(asked) == 300 and sum(f["alerts"] for f in r["findings"]) == 300
     assert "not followed" in str(r["notDetermined"])
+
+
+def test_falco_tells_the_same_command_of_another_one_apart() -> None:
+    lab = Lab()
+    for t, who in ((1, "alice"), (5000, "mallory")):
+        lab.exec(t, who, "shop", "web-1", ["cat", "/etc/shadow"])
+        for rule in ("Read sensitive file untrusted", "Another rule"):  # two of one process
+            lab.alerts.append(falco(t + 0.2, rule, "Warning", "web-1", "cat /etc/shadow", "runc"))
+    r = lab.report()
+    assert [(f["title"].split()[0], f["alerts"]) for f in sorted(r["findings"], key=lambda f: f["title"])] == [
+        ("alice", 2), ("mallory", 2)]  # fmt: skip
+
+
+def test_what_is_accepted_with_somebody_beside_it_does_not_cover_the_next_one() -> None:
+    lab = Lab()
+    keys: tuple[str, ...] = ()
+    for t, who in ((1, "alice"), (90_000, "mallory")):
+        lab.exec(t, who, "shop", "web-1", ["sh"])
+        lab.alerts.append(falco(t + 0.2, "Terminal shell in container", "Notice", "web-1", "sh", "runc"))
+        lab.alerts.append(falco(t + 9, "Read sensitive file untrusted", "Warning", "web-1", "cat /etc/shadow", "sh"))
+        r = lab.report(keys)
+        assert r["verdict"] == "at-risk"
+        keys = tuple(f["acceptAs"] for f in r["findings"])
+        assert lab.report(keys)["verdict"] == "ok"
+
+
+WEB = "/apis/apps/v1/namespaces/shop/deployments/web"
+REF = {"resource": "deployments", "apiGroup": "apps", "namespace": "shop", "name": "web"}
+
+
+@pytest.mark.parametrize(("verb", "code", "did"), [("patch", 200, "changed"), ("patch", 201, "made"), ("update", 200,
+                                                   "changed"), ("create", 201, "made")])  # fmt: skip
+def test_who_changed_a_workload_is_said(verb: str, code: int, did: str) -> None:
+    lab = Lab()
+    body = {"spec": {"template": {"spec": {}}}}
+    lab.request(0, "ci", "create", WEB, REF, 201, requestObject=body)
+    lab.request(100, "eve", verb, WEB, REF, code, requestObject=body)
+    lab.request(110, "scaler", "patch", WEB, REF, requestObject={"spec": {"replicas": 3}})  # which changes no pod
+    lab.make(120, "system:kube-controller-manager", "shop", "web-88db5c59d-vzk7w")
+    lab.cat(121, "shop", "web-88db5c59d-vzk7w", "/host/etc/shadow")
+    lab.request(500, "late", "update", WEB, REF, requestObject=body)
+    f = one(lab.report())
+    assert f"shop/web, which eve from 10.0.0.9 {did}," in f["title"] and f["severity"] == "medium"
+
+
+def test_a_pod_of_a_cron_job_is_of_whoever_made_that() -> None:
+    lab = Lab()
+    lab.request(0, "eve", "create", "/apis/batch/v1/namespaces/shop/cronjobs",
+                {"resource": "cronjobs", "apiGroup": "batch", "namespace": "shop", "name": "backup"}, 201)  # fmt: skip
+    lab.make(60, "system:serviceaccount:kube-system:job-controller", "shop", "backup-29380321-x2m5n")
+    lab.cat(61, "shop", "backup-29380321-x2m5n")
+    assert "shop/backup, which eve" in one(lab.report())["title"]
+
+
+@pytest.mark.parametrize("account", ["aws-load-balancer-controller", "replicaset-controller"])
+def test_the_token_of_a_controller_is_one_like_any_other(account: str) -> None:
+    lab = Lab()
+    who = f"system:serviceaccount:kube-system:{account}"
+    lab.exec(1, who, "shop", "web-1", ["cat", "/etc/shadow"], token="t1", source="203.0.113.5")
+    lab.cat(1.1, "shop", "web-1", first=False)
+    lab.make(30, who, "shop", "evil", token="t1", source="203.0.113.5", requestObject={"metadata": {"name": "evil"}})
+    lab.cat(31, "shop", "evil")
+    f = one(lab.report())
+    assert account in f["title"] and "203.0.113.5" in f["title"] and f["objects"] == ["shop/web-1", "shop/evil"]
+
+
+def test_the_same_program_that_somebody_else_made_is_something_new() -> None:
+    lab = Lab()
+    lab.make(0, "system:kube-controller-manager", "shop", "nosy-88db5c59d-vzk7w")
+    lab.cat(1, "shop", "nosy-88db5c59d-vzk7w", workload="nosy")
+    keys = (one(lab.report())["acceptAs"],)
+    ref = {**REF, "name": "nosy"}
+    lab.request(100, "eve", "create", WEB, ref, 201, requestObject={"spec": {"template": {}}})
+    lab.make(101, "system:kube-controller-manager", "shop", "nosy-7f9c7f9c7-lgfcs")
+    lab.cat(102, "shop", "nosy-7f9c7f9c7-lgfcs", workload="nosy")
+    assert lab.report(keys)["verdict"] == "at-risk"
+
+
+def test_a_debug_container_is_his_however_long_he_waits() -> None:
+    lab = Lab()
+    lab.request(20, "eve", "patch", "/api/v1/namespaces/shop/pods/web-1/ephemeralcontainers",
+                {"resource": "pods", "subresource": "ephemeralcontainers", "namespace": "shop", "name": "web-1"},
+                requestObject={"spec": {"ephemeralContainers": [{"name": "debugger-x"}]}})  # fmt: skip
+    lab.process(9000, "shop", "web-1", "/bin/cat", "/etc/shadow")
+    lab.last["pod"]["container"]["name"] = "debugger-x"
+    lab.alert(9000)
+    assert one(lab.report())["title"].startswith("eve")
+
+
+def test_a_shell_that_is_open_for_hours_is_told_of_to_its_end() -> None:
+    lab = Lab()
+    lab.exec(1, "eve", "shop", "web-1", ["sh"])
+    x = json.loads(lab.log[-1])
+    lab.log[-1] = json.dumps({**x, "stage": "ResponseStarted"})
+    lab.log.append(json.dumps({**x, "stageTimestamp": at(20_000)}))
+    lab.alerts.append(falco(19_000, "Read sensitive file untrusted", "Warning", "web-1", "cat /etc/shadow", "sh"))
+    assert "eve" in str(one(lab.report())["maybe"])
+
+
+def test_what_is_accepted_stays_so_the_next_day_and_with_a_slow_pod() -> None:
+    lab = Lab()
+    for n, pod in enumerate(("nosy-88db5c59d-vzk7w", "nosy-88db5c59d-lgfcs")):
+        lab.make(0, "system:kube-controller-manager", "shop", pod)
+        lab.cat(1 + n, "shop", pod, workload="nosy")
+        lab.cat(5 + n, "shop", pod, "/etc/passwd", workload="nosy")
+    keys = (one(lab.report())["acceptAs"],)
+    lab.make(100, "system:kube-controller-manager", "shop", "nosy-88db5c59d-zzzzz")
+    lab.cat(300, "shop", "nosy-88db5c59d-zzzzz", workload="nosy")
+    assert lab.report(keys)["verdict"] == "ok"
+    tomorrow = Lab()
+    tomorrow.exec(90_000, CI, "shop", "x", ["true"])
+    tomorrow.cat(90_001, "shop", "nosy-88db5c59d-vzk7w", workload="nosy")
+    assert tomorrow.report(keys)["verdict"] == "ok"  # it did only one of the two
+    nothing = Lab()
+    nothing.exec(90_000, "admin", "shop", "db-1", ["cat", "/etc/shadow"])
+    nothing.cat(90_000.1, "shop", "db-1", first=False)
+    assert nothing.report((*keys, one(nothing.report())["acceptAs"]))["verdict"] == "ok"  # and none of them
+
+
+def test_the_port_that_a_connection_comes_from_is_no_part_of_it() -> None:
+    lab = Lab()
+    lab.exec(0, CI, "shop", "x", ["true"])
+    for port in (43122, 43999):
+        lab.alerts.append(falco(5, "Outbound", "Notice", "web-1", "curl x", "sh", **{
+            "fd.name": f"10.1.1.1:{port}->1.2.3.4:443"}))  # fmt: skip
+    assert one(lab.report())["acceptAs"].count(",") == 0
+
+
+def test_the_lines_that_are_followed_are_those_that_lead_on() -> None:
+    lab = Lab()
+    kube = "system:serviceaccount:kube-system:"
+    csr = {"resource": "certificatesigningrequests", "apiGroup": "certificates.k8s.io", "name": "b"}
+    lab.request(1, f"{kube}certificate-controller", "update", "/x", {**csr, "subresource": "status"})
+    lab.request(
+        2, "eve", "get", "/api/v1/namespaces/a/secrets/b", {"resource": "secrets", "namespace": "a", "name": "b"}
+    )
+    lab.exec(3, f"{kube}replicaset-controller", "shop", "web-1", ["sh"])
+    kept = list(lab.log)
+    lab.request(4, f"{kube}replicaset-controller", "update", WEB, REF)
+    lab.request(5, "eve", "update", WEB, {**REF, "subresource": "status"})
+    lab.request(6, "eve", "get", WEB, REF)
+    lab.request(7, "x", "create", "/x", {"resource": "subjectaccessreviews", "apiGroup": "authorization.k8s.io"}, 201)
+    assert joined.read_log(lab.log).lines == kept
