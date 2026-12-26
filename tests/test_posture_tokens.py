@@ -425,6 +425,17 @@ def test_the_way_of_all_kubelets_changes() -> None:
         said = open_(ask([*own, *KUBELETS[:1], *moves], world))
         assert f"the credentials of {n - 1} nodes were used from 10.0.0.11, an address of the control plane" in said
         assert "come from" not in said and "node=" not in said
+    # One node's credential on a control-plane node is no way that all take.
+    world = big()
+    world[5]["metadata"]["labels"] = {"node-role.kubernetes.io/control-plane": ""}
+    lines = [
+        *OWN,
+        *KUBELETS[:1],
+        *kubelets,
+        event("system:node:w4", "10.0.0.10", 5),
+        event("system:node:w4", "10.0.0.14", 9),
+    ]
+    assert "node w4 was used from 10.0.0.10 (node w0)" in ask(lines, world)["findings"][0]["title"]
     # Kubelets that go on at home are no part of a crowd.
     thief = [event(f"system:node:w{i}", "203.0.113.9", 600) for i in range(6)]
     on = [event(f"system:node:w{i}", f"10.0.0.{10 + i}", 900) for i in range(6)]
@@ -663,19 +674,27 @@ def test_strange_tokens_are_accepted_by_their_addresses() -> None:
 
 
 def test_two_exports_of_one_cluster() -> None:
-    old, new = cluster(), cluster()
-    new[-2]["metadata"]["uid"] = "new"
-    new[-2]["status"].update(podIP="10.244.2.50", podIPs=[{"ip": "10.244.2.50"}])
-    for both in ([*old, new[-2]], [new[-2], *old]):
-        assert ask(HOME, both)["verdict"] == "ok"
-    # The same Pod before its node started again and after
-    new[-2]["metadata"]["uid"] = "uid-web"
-    ready = {"type": "PodReadyToStartContainers", "status": "True", "lastTransitionTime": "2026-12-01T10:00:05Z"}
-    new[-2]["status"]["conditions"] = [ready]
-    lines = [*HOME[:2], used("1", "10.244.2.50", at=30)]
-    for both in ([*old, new[-2]], [new[-2], *old]):
-        assert ask(lines, both)["verdict"] == "ok"
-        assert ids(ask([*lines, used("1", "10.244.1.3", at=40)], both)) == ["used-elsewhere"]
+    def two(a: list[Obj], b: list[Obj]) -> Obj:
+        files = [(n, load_documents(json.dumps({"apiVersion": "v1", "kind": "List", "items": x})))
+                 for n, x in (("a.json", a), ("b.json", b))]  # fmt: skip
+        return tokens.report(files, tokens.read_log(HOME), every=True)
+
+    old = cluster()
+    assert two(old, cluster())["verdict"] == "ok"
+    for split in (2, -1):  # by kind, and the Pods of one namespace in two files
+        assert two(old[:split], old[split:])["verdict"] == "ok"
+    moved, ended, rolled = cluster(), cluster(), cluster()
+    moved[-2]["status"].update(podIP="10.244.2.9", podIPs=[{"ip": "10.244.2.9"}])
+    ended[-2]["status"]["phase"] = "Succeeded"
+    for i in (-1, -2):
+        rolled[i]["metadata"].update(uid="new", name=f"new{i}")
+    for new in (moved, ended, rolled, without("other"), [*cluster(), pod("late", "n1", "10.244.1.9")]):
+        for a, b in ((old, new), (new, old)):
+            with pytest.raises(ConfigError, match="hold the Pods of namespace shop at different times"):
+                two(a, b)
+    with pytest.raises(ConfigError, match=r"two parts of e\.json hold"):
+        ask(HOME, [*old, moved[-2]])
+    assert two(old, without("web", "other"))["verdict"] == "ok"  # nodes and rights
 
 
 def test_what_cannot_be_told() -> None:

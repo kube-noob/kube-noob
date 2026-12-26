@@ -26,7 +26,7 @@ import json
 import re
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -234,12 +234,12 @@ def _sane(t: datetime | None) -> datetime | None:
 
 @dataclass
 class _Known:
-    """A Pod of the files: its addresses and since when it has each, since when it has the last, and when it ended."""
+    """A Pod of the files: its addresses, since when it has them, and when it ended."""
 
     who: str
     node: str
     uid: str
-    own: dict[str, datetime | None]
+    own: set[str]
     since: datetime | None
     ended: datetime | None
     finished: bool
@@ -266,7 +266,7 @@ def _pod(d: Obj) -> _Known:
         f"{ap._ns(d)}/{ap._name(d)}",
         str(ap._get(d, "spec", "nodeName") or ""),
         str(ap._get(d, "metadata", "uid") or ""),
-        {runtime._address(x): since for x in held if isinstance(x, str) and x},
+        {runtime._address(x) for x in held if isinstance(x, str) and x},
         since,
         max(over) if finished and over and len(over) == len(ends) else None,
         finished,
@@ -279,10 +279,7 @@ class _Addresses:
 
     def __init__(self, docs: Sequence[Obj]) -> None:
         pods = [_pod(d) for d in docs if d.get("kind") == "Pod"]
-        self.pods: dict[tuple[str, str], _Known] = {}
-        for p in sorted(pods, key=lambda p: (p.since is not None, p.since or 0)):
-            was = self.pods.get((p.who, p.uid))  # in an earlier export, maybe at another address
-            self.pods[p.who, p.uid] = p if was is None else replace(p, own={**p.own, **was.own})
+        self.pods = {(p.who, p.uid): p for p in pods}
         self.nodes: dict[str, set[str]] = {}
         self.uids: dict[str, str] = {}
         self.since: dict[str, datetime | None] = {}
@@ -575,8 +572,8 @@ def _pods(st: _Answer, doubtful: set[tuple[str, str]]) -> None:
             where = homes[id(h)].get(ip, "")
             kind, name = known.whose(ip, at)
             home = known.node(h.node, at, h.node_uid)
-            here = set(h.at.own if h.at is not None else ()) | (home or set())
-            since = h.at.own.get(ip) if h.at is not None else None
+            here = (h.at.own if h.at is not None else set()) | (home or set())
+            since = h.at.since if h.at is not None else None
             ended = h.at.ended if h.at is not None else None
             unsure = ""
             if ended is not None and at.last is not None and at.last > ended + _SLACK:
@@ -607,7 +604,7 @@ def _pods(st: _Answer, doubtful: set[tuple[str, str]]) -> None:
                 unsure = f"the files have no address of the {'node of the Pod' if h.at and h.at.own else 'Pod'}"
             elif (h.node, ip) in doubtful:
                 unsure = "its node's own credential comes from there, and whether that is the node is not known"
-            elif h.at is not None and h.at.since is not None and at.last is not None and at.last < h.at.since:
+            elif since is not None and at.last is not None and at.last < since:
                 unsure = "the Pod got the address it has now later than that"
             elif homes[id(h)] or near(h) or (h.node in straight and len(never[ip]) == 1):
                 away[ip] = f"{kind} {name}".strip() or "nobody in the files"
@@ -668,9 +665,9 @@ def _nodes(st: _Answer) -> set[tuple[str, str]]:
     for node, places in st.trail.kubelets.items():
         for ip in places if known.nodes.get(node) else ():
             seen[ip].add(node)
-    moves = {ip for ip, nodes in seen.items() if ip in known.control_plane and len(nodes) > 1}
-    for ip in moves:
-        crowd[ip] = {n for n in seen[ip] if ip not in known.nodes[n]}
+    others = {ip: {n for n in nodes if ip not in known.nodes[n]} for ip, nodes in seen.items()}
+    moves = {ip for ip, nodes in others.items() if ip in known.control_plane and len(nodes) > 1}
+    crowd.update((ip, others[ip]) for ip in moves)
     for ip in sorted(ways | moves):
         why = "an address of the control plane" if ip in moves else (
             "most of all that were seen, where none of them was seen at its own address at that time")  # fmt: skip
@@ -847,6 +844,38 @@ def _controllers(docs: Sequence[Obj]) -> set[Account]:
     return out
 
 
+def _one_time(files: Sequence[tuple[str, Sequence[Document]]]) -> None:
+    """Refuse two exports of one cluster from different times: whose an address was cannot be told from both, and a
+    Pod that only the older one holds would hide or accuse another. Files that split one export are fine."""
+    seen: list[tuple[str, set[str], dict[str, dict[str, str]]]] = []
+
+    def refuse(where: str, ns: str) -> None:
+        raise ConfigError(
+            f"{where} hold the Pods of namespace {ns} at different times, and whose an address was cannot be told from "
+            "both: give one export, taken soon after the log ends"
+        )
+
+    for file, held in files:
+        things: set[str] = set()
+        pods: dict[str, dict[str, str]] = defaultdict(dict)
+        for d in held:
+            o = d.data
+            if not isinstance(o, dict) or o.get("kind") not in ("Pod", "Node"):
+                continue
+            ns, name = ap._ns(o), ap._name(o)
+            things.add(f"{o['kind']} {ns}/{name}")
+            if o["kind"] == "Pod":
+                p = _pod(o)
+                said = f"{p.uid} {sorted(p.own)} {p.finished}"
+                if pods[ns].setdefault(name, said) != said:
+                    refuse(f"two parts of {file}", ns)
+        for other, those, theirs in seen:
+            for ns in sorted(pods.keys() & theirs.keys()) if things & those else ():
+                if pods[ns] != theirs[ns]:
+                    refuse(f"{other} and {file}", ns)
+        seen.append((file, things, pods))
+
+
 def report(
     files: Sequence[tuple[str, Sequence[Document]]],
     trail: Trail,
@@ -857,6 +886,7 @@ def report(
     from kube_noob.sanitize import visible
 
     only = number(only)
+    _one_time(files)
     read = onenode._Reading(files)
     cluster = read.cluster()
     docs = [d.data for _, held in files for d in held if isinstance(d.data, dict)]
