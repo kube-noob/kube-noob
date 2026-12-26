@@ -2244,16 +2244,21 @@ kube-noob posture tokens -f export.yaml --audit-log audit-1.log --audit-log audi
 ```
 
 ```text
-HIGH the token of Pod shop/web was used from 203.0.113.9 (no Pod and no node of the files)
+HIGH the token of Pod shop/web was used from 203.0.113.9 (nobody in the files)
   Token JTI=80351fa5-e0d7-400b-9189-776d6d77fe64 of account shop/web, held by shop/web on node worker-2. 14 from 203.0.113.9 ...
   fix: Take it for stolen until you know better: delete Pod shop/web, which ends the token, ...
 ```
 
-- It finds a Pod's token used from another Pod, another node or an address that is neither; a node's credential that made
-  tokens from elsewhere; tokens somebody made by hand, with who made them; and tokens of the old kind, by their Secret.
+- It finds a Pod's token used from another Pod, another node or an address that is neither; a node's credential used away
+  from the node; tokens somebody made by hand, with who made them; and tokens of the old kind, by their Secret.
 - `--token JTI=...` prints the whole way of one: who made it, and each address it was used from. No token is printed.
-- The address of the Pod's own node counts as the Pod's. Where most Pods' tokens come from one address that is nothing in
-  the files, something stands before the API server, and the answer is not determined.
+- The address of the Pod's own node counts as the Pod's. Where no Pod of a node is ever seen at its own address, something
+  stands before the API server, and the answer is not determined. An egress gateway that only some Pods use looks like
+  somebody else: accept it once you know it.
+- A Pod that is gone left no address in the export, so what its token did is not determined, except where the nodes'
+  `podCIDRs` say it. Export soon after the log ends.
+- Give the logs of the kube-apiserver. Behind it, OpenShift's own API server writes the kube-apiserver's address for
+  everybody.
 - It needs the nodes and Pods of the export, and an audit policy that keeps the user's extra fields, which `Metadata` does.
 
 ### What does this node's kubelet really run with?

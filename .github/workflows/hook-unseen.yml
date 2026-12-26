@@ -1,7 +1,7 @@
 name: hook-unseen
 
-# `kube-noob hook unseen` (G627), `posture accounts` (G642) and `policy ready` (G673) against the audit log of a real
-# API server. Their own workflow, because no other job has a cluster that writes one.
+# `kube-noob hook unseen` (G627), `posture accounts` (G642), `policy ready` (G673) and `posture tokens` (G677) against
+# the audit log of a real API server. Their own workflow, because no other job has a cluster that writes one.
 on:
   push:
     paths:
@@ -10,6 +10,8 @@ on:
       - "src/kube_noob/accounts.py"
       - "src/kube_noob/onenode.py"
       - "src/kube_noob/policy_ready.py"
+      - "src/kube_noob/tokens.py"
+      - "src/kube_noob/containment/runtime.py"
       - "src/kube_noob/vap.py"
       - "scripts/unseen_kind_test.py"
       - "scripts/accounts_kind_test.py"

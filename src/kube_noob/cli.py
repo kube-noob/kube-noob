@@ -4502,7 +4502,7 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         description="The API server gives each token a number and writes it into its audit log when the token is made "
         "and with every request that shows it (Kubernetes 1.32 and later). This follows the numbers: a Pod's token "
         "that was used from another Pod, another node or an address that is neither; a node's credential that "
-        "made tokens from elsewhere; tokens that somebody made by hand; and tokens of the old kind, which never "
+        "was used from elsewhere; tokens that somebody made by hand; and tokens of the old kind, which never "
         "run out. --token prints the whole way of one. No token is read or printed, only its number. Offline: it "
         "reads files only. Exit codes: 0 nothing found, 1 at least one finding, 2 a usage error, 4 refused, such "
         "as more than 20,000 objects, 5 not determined. Example: kubectl get "
@@ -9997,6 +9997,7 @@ def _posture_tokens(a: argparse.Namespace, fmt: str) -> int:
     from kube_noob.attack_paths import refuse_if_no_objects
     from kube_noob.yamlio import load_documents
 
+    tokens.number(a.token)  # before anything is read
     files = [(name, load_documents(text)) for name, text in _yaml_files(a.file)]
     refuse_if_no_objects([d for _, docs in files for d in docs])
     trail = tokens.read_log(line for f in a.audit_log for line in _lines(f))

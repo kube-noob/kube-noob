@@ -35,7 +35,8 @@ KINDS = (
 URL = "https://kubernetes.default.svc/api/v1/namespaces/shop/pods"
 
 
-def pod(name: str, account: str, ns: str = "shop", **spec: Any) -> Obj:
+def pod(name: str, account: str, node: int, ns: str = "shop", **spec: Any) -> Obj:
+    spec["nodeSelector"] = {"kubernetes.io/hostname": f"{CLUSTER}-worker{node if node > 1 else ''}"}
     box = {"name": "c", "image": IMAGE, "args": ["pause"]}
     return {"apiVersion": "v1", "kind": "Pod", "metadata": {"name": name, "namespace": ns}, "spec": {
         "serviceAccountName": account, "terminationGracePeriodSeconds": 0, "containers": [box], **spec}}  # fmt: skip
@@ -56,9 +57,9 @@ def world() -> list[Obj]:
     old = {"apiVersion": "v1", "kind": "Secret", "type": "kubernetes.io/service-account-token", "metadata": {
         "name": "old", "namespace": "shop",
         "annotations": {"kubernetes.io/service-account.name": "reader"}}}  # fmt: skip
-    return [*spaces, *accounts, may, gives, old, pod("web", "web"), pod("maker", "maker"), pod("quiet", "web"),
-            pod("thief", "thief", "other"),
-            pod("host", "thief", "other", hostNetwork=True, dnsPolicy="ClusterFirstWithHostNet")]  # fmt: skip
+    return [*spaces, *accounts, may, gives, old, pod("web", "web", 1), pod("maker", "maker", 2), pod("quiet", "web", 2),
+            pod("thief", "thief", 1, "other"),
+            pod("host", "thief", 2, "other", hostNetwork=True, dnsPolicy="ClusterFirstWithHostNet")]  # fmt: skip
 
 
 def inside(ns: str, name: str, *words: str) -> str:
@@ -145,11 +146,10 @@ def main() -> int:
         gate = run(DOCKER, "network", "inspect", "kind", "-f", "{{range .IPAM.Config}}{{.Gateway}} {{end}}").split()
         outer = next(x for x in gate if ":" not in x)
         where = json.loads(run(KUBECTL, "-n", "other", "get", "pod", "host", "-o", "json"))
-        its = json.loads(run(KUBECTL, "-n", "shop", "get", "pod", "web", "-o", "json"))["spec"]["nodeName"]
         web = found.pop(("used-elsewhere", "Pod shop/web"), None)
         expect("the stolen token is found, and from outside", web is not None and outer in web["title"], r["findings"])
-        if where["spec"]["nodeName"] != its:
-            expect("and from the other node", web is not None and where["status"]["hostIP"] in web["title"], web)
+        expect("and from the other node", web is not None and where["status"]["hostIP"] in web["title"], web)
+        expect("and from the other Pod", web is not None and "Pod other/thief" in web["title"], web)
         hand = [f for k, f in found.items() if k[0] == "made-by-hand"]
         says = " ".join(f["title"] for f in hand)
         expect("who made a token by hand", "kubernetes-admin made" in says and "shop:maker made" in says, says)
@@ -158,10 +158,16 @@ def main() -> int:
         expect("each of them once", len(hand) == 2, says)
         node = found.get(("kubelet-elsewhere", f"Node {there}"))
         expect("the kubelet's credential from outside", node is not None and outer in node["title"], r["findings"])
-        rest = [
-            f["title"] for k, f in found.items() if k[0] in ("used-elsewhere", "kubelet-elsewhere") and f is not node
-        ]
+        rest = [f["title"] for f in found.values() if f is not node and f not in hand and f not in old]
         expect("and nobody else is accused", not rest, rest)
+        run(KUBECTL, "-n", "shop", "delete", "pod", "web", "--wait=true")
+        r = ask(home)
+        web = next((f for f in r["findings"] if f["objects"] == ["Pod shop/web"]), None)
+        expect(
+            "a Pod that is gone, and the Pod that took its token", web is not None and "other/thief" in web["title"], r
+        )
+        said = [x["what"] for x in r["notDetermined"] if "shop/web" in x["what"]]
+        expect("and what is not known of it", len(said) == 1 and outer in said[0], r["notDetermined"])
     finally:
         subprocess.run([KIND, "delete", "cluster", "--name", CLUSTER], capture_output=True, check=False, timeout=180)
     for x in problems:
