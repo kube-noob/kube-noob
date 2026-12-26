@@ -123,7 +123,7 @@ class Did:
     #: right that it, or a program that is no kubelet, asked about -> why. The log need not hold the answer, and a
     #: question is no use of it
     wonders: dict[Atom, str] = field(default_factory=dict)
-    #: The same as beside, for OpenShift
+    #: The same as beside, on OpenShift. A request that succeeded without it did not need it
     owners: dict[Atom, str] = field(default_factory=dict)
     #: It wrote roles or bindings
     gives: bool = False
@@ -278,9 +278,6 @@ def read_log(lines: Iterable[str]) -> Trail:
         _hidden(t, did, e, item)
 
     t.log = accounts.read_log(lines, each)
-    for did in t.did.values() if t.openshift else ():
-        for a, why in did.owners.items():
-            did.beside.setdefault(a, why)
     return t
 
 
@@ -480,7 +477,7 @@ def _shrink(own: list[Held], group: list[Rule], did: Did, t: Trail,
         take(a, f"{n} request{'s' if n != 1 else ''}")
         if a.verb in ("list", "watch"):  # one program does the one and then the other, and the log can hold one of them
             take(replace(a, verb="watch" if a.verb == "list" else "list"), f"goes with {a.verb}")
-    for a, why in did.beside.items():
+    for a, why in (*did.beside.items(), *(did.owners.items() if t.openshift else ())):
         take(a, why)
     for a in did.maybe:
         take(a, "it acted as somebody of that group", named=True)
