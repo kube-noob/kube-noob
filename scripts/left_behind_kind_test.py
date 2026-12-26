@@ -175,7 +175,7 @@ def main() -> int:
         print(f"new in the cluster, and his: {want}", flush=True)
         say("what he made is there to be found", len(want) >= 8, want)
         trail = leftbehind.follow([leftbehind.Login("user", CI)], lambda: iter(lines), since)
-        now = leftbehind.Now(list(after.values()), datetime.now(UTC))
+        now = leftbehind.Now([{"items": list(after.values())}], datetime.now(UTC))
         r = leftbehind.report(trail, now)
         print(leftbehind.text(r), flush=True)
         named = {f["objects"][0]: f for f in r["findings"] if f["id"] == "still-there"}
@@ -217,7 +217,7 @@ def main() -> int:
         maybe = {k for k in left if k[2] == "from-web" or (k[0] == "ReplicaSet" and k[2].startswith("metrics-"))}
         say("what the report has a command for is gone", left <= admins | maybe and len(maybe) == 2, sorted(left))
         trail = leftbehind.follow([leftbehind.Login("user", CI)], lambda: iter(log()), since)
-        r = leftbehind.report(trail, leftbehind.Now(list(last.values()), datetime.now(UTC)))
+        r = leftbehind.report(trail, leftbehind.Now([{"items": list(last.values())}], datetime.now(UTC)))
         ids = sorted(f["id"] for f in r["findings"])
         say("and the report still has what no command ends", ids == [
             "login-lasts", "still-inside", "still-there", "still-there"], r["findings"])  # fmt: skip

@@ -10509,8 +10509,11 @@ def _posture_left_behind(a: argparse.Namespace, fmt: str) -> int:
     since = parse_time(a.since) if a.since else None
     if "-" in a.audit_log:
         raise ConfigError("the log is read more than once, which standard input cannot be: give a file")
-    objects = [d.data for _, text in _yaml_files(a.file) for d in load_documents(text)] if a.file else []
-    now = leftbehind.Now(objects) if a.file else None
+    lists: dict[tuple[int, int], list[Any]] = {}  # each list as it was exported, since one of all namespaces shows it
+    for i, (_, text) in enumerate(_yaml_files(a.file) if a.file else ()):
+        for d in load_documents(text):
+            lists.setdefault((i, d.list_of if d.list_of >= 0 else -1 - d.index), []).append(d.data)
+    now = leftbehind.Now([{"items": held} for held in lists.values()]) if a.file else None
     if now is not None:
         now.taken = parse_time(a.taken) if a.taken else tokens._taken(list(now.held.values()))
     trail = leftbehind.follow(who, lambda: (line for f in a.audit_log for line in _lines(f)), since)

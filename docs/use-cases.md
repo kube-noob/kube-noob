@@ -2353,9 +2353,9 @@ The stolen token is revoked, the pod is deleted, and he comes back: through an a
 for it, or a CronJob that this one started. The audit log has every step. This follows him from login to login:
 
 ```bash
-kubectl get serviceaccounts,secrets,configmaps,pods,deployments,daemonsets,statefulsets,cronjobs,jobs,roles,\
-clusterroles,rolebindings,clusterrolebindings,certificatesigningrequests,validatingwebhookconfigurations,\
-mutatingwebhookconfigurations -A -o yaml > today.yaml   # keep it safe: it holds Secrets
+kubectl get namespaces,serviceaccounts,secrets,configmaps,services,pods,replicasets,deployments,daemonsets,\
+statefulsets,cronjobs,jobs,roles,clusterroles,rolebindings,clusterrolebindings,networkpolicies,\
+certificatesigningrequests,validatingwebhookconfigurations,mutatingwebhookconfigurations -A -o yaml > today.yaml   # keep it safe: it holds Secrets
 kube-noob posture left-behind --who system:serviceaccount:build:ci@203.0.113.7 --since 2026-12-26T10:00:00Z \
   --audit-log audit.log -f today.yaml --taken "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 ```
@@ -2374,16 +2374,21 @@ not determined:
 
 - `--who` is an account, an account from one address, or one token by its number, as `posture tokens` prints it. Give the
   address where the account also has honest work: its requests from elsewhere are then counted and not taken for his.
-- From there on he is also whoever uses a token that he had made, an account that he made, a certificate that he asked for
-  or approved, a token from a Secret that he read, or a pod that he started. What they do is followed again.
-- Some of these have other users: a pod that he only ran a command in, a certificate that the log shows by its name alone.
+- From there on he is also whoever uses a token that he had made, an account that he made, a certificate that he asked for, a token from a Secret that he read, or a pod that he started. What they do is followed again.
+- Some of these have other users: a pod that he only ran a command in, a certificate that he only approved or that the
+  log shows by its name alone.
   What comes from there is told as "maybe", a step lower and without a command.
+- An object that somebody else makes again under the same name is another one: neither it nor its pods are his.
 - An object is gone when it is not in an export that is newer than what he did and holds others of its kind. An export of
-  one namespace says nothing about another. A pod, Job or ReplicaSet that outlived what he had made is named too.
-- Guards, grants and workloads that he removed are findings until somebody put them back.
+  one namespace says nothing about another, so take one with `-A`. A pod, Job or ReplicaSet that outlived what he had
+  made is named too.
+- What he removed is a finding until somebody put it back.
 - What nobody can follow from an audit log is named one by one: rights that he gave to somebody else (ask again with
-  `--who`), a rule that has a controller make objects, a node that a pod of his took, a port that he opened, hours that
-  the log leaves out. Each has a key for `--accept` once you looked into it.
+  `--who`), an object for which a controller or a webhook acts, a node that a pod of his took, a port that he opened,
+  hours that the log leaves out. Each has a key for `--accept` once you looked into it. A new deed of the same kind has
+  another key.
+- The log of every API server has to be in it, and at level `Request` at least for pods and workloads: with `Metadata`
+  alone it says that it cannot tell which Secrets or node they got.
 - The log is read again for each step, so give a file. No value of a Secret is printed.
 
 It exits 0 when nothing of his is left, 1 when something is, and 5 when it could not be told. CI sends an intruder through a

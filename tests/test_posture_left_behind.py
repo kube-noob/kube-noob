@@ -7,6 +7,7 @@ from __future__ import annotations
 import base64
 import itertools
 import json
+import random
 from pathlib import Path
 from typing import Any
 
@@ -45,12 +46,17 @@ def thing(kind: str, ns: str, name: str, minute: int = 1, api: str = "v1") -> Ob
         "name": name, **({"namespace": ns} if ns else {}), "creationTimestamp": at(minute)}}  # fmt: skip
 
 
+def whole_of(now: list[Obj]) -> list[Obj]:
+    """What `kubectl get ... -A -o yaml` prints."""
+    return [{"apiVersion": "v1", "kind": "List", "items": now}]
+
+
 def told(log: list[Obj], now: list[Obj] | None = None, who: str = CI, accepted: tuple[str, ...] = (), since: int = 0,
          taken: int = 59, whole: bool = True) -> Obj:  # fmt: skip
     """What is told of a log that goes on until the export, unless it is not to."""
     log = [*log, *([ev(0, "list", "pods", who="alice"), ev(58, "list", "pods", who="alice")] if whole else [])]
     trail = leftbehind.follow([leftbehind.start(who)], lambda: iter(map(json.dumps, log)), parse_time(at(since)))
-    held = None if now is None else leftbehind.Now(now, parse_time(at(taken)))
+    held = None if now is None else leftbehind.Now(whole_of(now), parse_time(at(taken)))
     return leftbehind.report(trail, held, accepted)
 
 
@@ -80,7 +86,7 @@ def test_he_is_followed_from_login_to_login() -> None:
             "shop",
             "beacon",
             who="system:serviceaccount:kube-system:robot",
-            pod="cleanup-1-bcdfg",
+            pod="cleanup-29377000-bcdfg",
         ),
         ev(
             6, "create", "configmaps", "shop", "no-of-his", who="system:serviceaccount:kube-system:robot", pod="other-1"
@@ -236,6 +242,33 @@ def test_a_certificate_by_its_number() -> None:
     assert first["severity"] == "high" and "Take the rights away" in first["why"]
 
 
+def test_the_key_of_a_certificate_is_with_whoever_asked() -> None:
+    body, number = _certificate("backup")
+    asks = ev(1, "create", CSR, "", "c", who="backup", requestObject={"spec": {"request": _request("backup")}})
+    held = {"status": {"conditions": [{"type": "Approved"}]}}
+    log = [asks, ev(2, "update", f"{CSR}/approval", "", "c", code=200, requestObject=held),
+           ev(2, "update", f"{CSR}/status", "", "c", code=200, who="controller", requestObject={
+               "status": {"certificate": body}}),
+           ev(30, "create", "configmaps", "shop", "a", who="backup", jti=number)]  # fmt: skip
+    r = told(log, [*FULL, thing("ConfigMap", "shop", "a", 30)])
+    assert not _login(r, "certificate")["surelyHis"] and r["findings"][0]["severity"] == "medium"
+    assert "maybe made by certificate" in str(r["findings"]) and not any(f["remove"] for f in r["findings"])
+    asks["user"] = {"username": CI}
+    assert _login(told(log), "certificate")["surelyHis"]
+
+
+def test_a_request_of_a_name_that_is_used_again_at_once() -> None:
+    def soon(tenth: int, *a: Any, **k: Any) -> Obj:
+        when = f"2026-12-26T10:01:00.{tenth}00000Z"
+        return ev(1, *a, **k, requestReceivedTimestamp=when, stageTimestamp=when)
+
+    log = [soon(1, "create", CSR, "", "c", requestObject={"spec": {"request": _request("backup")}}),
+           soon(2, "update", f"{CSR}/approval", "", "c", code=200), soon(3, "delete", CSR, "", "c", code=200),
+           soon(4, "create", CSR, "", "c", requestObject={"spec": {"request": _request("nobody")}}),
+           ev(5, "create", "configmaps", "shop", "a", who="backup")]  # fmt: skip
+    assert [x["login"] for x in told(log)["logins"] if x["login"] != CI] == ["backup"]
+
+
 def test_what_he_changed_is_his_only_in_part() -> None:
     log = [ev(1, "patch", "deployments.apps", "shop", "web", code=200),
            ev(3, "create", "configmaps", "shop", "a", who="system:serviceaccount:shop:web",
@@ -265,9 +298,10 @@ def test_what_is_gone_and_what_nobody_knows() -> None:
         assert r["findings"] == [] and r["verdict"] == "not-determined"
     assert r["gone"] == ["configmaps shop/a: not in the export", "configmaps shop/b: he removed it",
                          "configmaps shop/c: alice removed it"]  # fmt: skip
-    assert "widgets.example.com shop/w" in r["notDetermined"][0]["what"] and len(r["notDetermined"]) == 1
-    key = (r["notDetermined"][0]["acceptAs"],)
-    assert told(log, FULL, accepted=key)["verdict"] == "ok"
+    said = [x["what"] for x in r["notDetermined"]]
+    assert len(said) == 2 and "widgets.example.com shop/w" in said[0] and "what a controller made" in said[1]
+    keys = tuple(x["acceptAs"] for x in r["notDetermined"])
+    assert told(log, FULL, accepted=keys)["verdict"] == "ok"
     # Without an export only what was removed in the log is known to be gone.
     r = told(log)
     assert "give an export of today with -f" in r["notDetermined"][0]["what"] and len(r["gone"]) == 2
@@ -341,7 +375,7 @@ def test_what_the_log_leaves_out() -> None:
     page = {"events": [{"message": json.dumps(one)}], "nextToken": "more"}
     assert "one page of a longer answer" in str(told([page], FULL)["notDetermined"])
     trail = leftbehind.follow([leftbehind.start(CI)], lambda: iter([json.dumps(one), "no json"]), None)
-    r = leftbehind.report(trail, leftbehind.Now(FULL, parse_time("2026-12-27T10:00:00Z")))
+    r = leftbehind.report(trail, leftbehind.Now(whole_of(FULL), parse_time("2026-12-27T10:00:00Z")))
     said = str(r["notDetermined"])
     assert "1 line of the log cannot be read" in said and "what he did in between is not known" in said
 
@@ -373,7 +407,14 @@ def test_strange_values_are_no_crash() -> None:
         ):
             log = [{**ev(1, *k, "shop", "a"), part: value} for k in kinds]
             leftbehind.text(told([*log, *log], FULL))
-    odd = [
+    odd_pod = {
+        "containers": [{"env": 5, "envFrom": [None], "securityContext": {"capabilities": {"add": 5}}}],
+        "volumes": [{"secret": {"secretName": ["x"]}}, {"projected": {"sources": 5}}, {"hostPath": 5}],
+    }
+    for body in ({"spec": odd_pod}, {"spec": {"template": 5}}, {"spec": 5}, {"spec": {"template": {"spec": odd_pod}}}):
+        for kind in ("widgets.example.com", "pods", "deployments.apps"):
+            assert told([ev(1, "create", kind, "shop", "a", requestObject=body)], FULL)["requests"] == 1
+    odd: list[Any] = [
         None,
         5,
         {"items": [None, {"kind": 5}]},
@@ -432,15 +473,35 @@ def test_an_object_has_a_history() -> None:
 
 def test_what_he_took_away() -> None:
     policy = "networkpolicies.networking.k8s.io"
-    log = [ev(1, "delete", policy, "shop", "n", code=200), ev(1, "delete", "pods", "shop", "p", code=200),
-           ev(1, "delete", "configmaps", "shop", "c", code=200)]  # fmt: skip
-    kind = thing("NetworkPolicy", "x", "x", 0, "networking.k8s.io/v1")
-    r = told(log, [*FULL, kind])
-    assert [f["title"] for f in r["findings"]] == [f"{policy} shop/n is still missing: removed by {CI}"]
-    assert len(r["removedByHim"]) == 3 and r["findings"][0]["severity"] == "medium"
-    r = told(log, [*FULL, thing("NetworkPolicy", "shop", "n", 9, "networking.k8s.io/v1")])
+    gone = ev(5, "delete", policy, "shop", "n", code=200)
+    log = [gone, ev(5, "delete", "pods", "shop", "p", code=200), ev(5, "delete", "configmaps", "shop", "c", code=200)]
+    full = [*FULL, thing("NetworkPolicy", "x", "x", 0, "networking.k8s.io/v1")]
+    r = told(log, full)
+    assert [(f["title"], f["severity"]) for f in r["findings"]] == [
+        (f"{policy} shop/n is still missing: removed by {CI}", "medium"),
+        (f"configmaps shop/c is still missing: removed by {CI}", "low")]  # fmt: skip
+    assert len(r["removedByHim"]) == 3
+    back = thing("NetworkPolicy", "shop", "n", 9, "networking.k8s.io/v1")
+    r = told([gone], [*full, back])
     assert r["findings"] == [] and r["verdict"] == "ok"
-    assert "does not tell whether they were put back" in str(told(log, FULL)["notDetermined"])
+    # What he did to it before or after does not make it his, and an error of the server may hide a deletion.
+    own = [gone, ev(6, "create", policy, "shop", "n"), ev(7, "delete", policy, "shop", "n", code=200)]
+    for more in ([ev(1, "patch", policy, "shop", "n", code=200), gone], own):
+        assert "is still missing: removed by" in str(told(more, full)["findings"]), more
+    r = told([{**gone, "responseStatus": {"code": 504}}], full)
+    assert [f["severity"] for f in r["findings"]] == ["low"] and "maybe removed by" in r["findings"][0]["title"]
+    # An export that is older, holds none of its kind or was not given cannot tell.
+    was = thing("NetworkPolicy", "shop", "n", 0, "networking.k8s.io/v1")
+    for held, taken in ((FULL, 59), ([*full, was], 3),
+                        (None, 59)):  # fmt: skip
+        r = told([gone], held, taken=taken)
+        assert r["verdict"] == "not-determined" and "whether they were put back" in str(r["notDetermined"])
+    r = told([gone, ev(6, "create", policy, "shop", "n", who="alice")])
+    assert "put back" not in str(r["notDetermined"])
+    # One of his own whose name the API server gave
+    r = told([ev(1, "create", "configmaps", "shop", requestObject={"metadata": {"generateName": "x-"}}),
+              ev(6, "delete", "configmaps", "shop", "x-bcdfg", code=200)], full)  # fmt: skip
+    assert r["findings"] == [] and r["removedByHim"] == [] and r["verdict"] == "ok"
 
 
 def test_the_export_has_to_be_able_to_tell() -> None:
@@ -451,7 +512,7 @@ def test_the_export_has_to_be_able_to_tell() -> None:
         assert r["gone"] == [] and "configmaps shop/a" in str(r["notDetermined"]), (taken, len(held))
     assert told(log, [*one, thing("ConfigMap", "shop", "b", 0)])["gone"] == ["configmaps shop/a: not in the export"]
     trail = leftbehind.follow([leftbehind.start(CI)], lambda: iter([json.dumps(log[0])]), None)
-    r = leftbehind.report(trail, leftbehind.Now(FULL))
+    r = leftbehind.report(trail, leftbehind.Now(whole_of(FULL)))
     assert r["gone"] == [] and "does not show when it was made" in str(r["notDetermined"])
     # Another group with the same word is another kind.
     other = thing("ConfigMap", "shop", "a", 5, "example.com/v1")
@@ -465,7 +526,7 @@ def test_the_log_has_to_be_there() -> None:
     assert "the log ends at" in str(told(log, FULL, whole=False, taken=50, since=30)["notDetermined"])
     later = {**ev(1, "list", "pods", who="alice"), "requestReceivedTimestamp": "2026-12-26T14:00:00Z"}
     trail = leftbehind.follow([leftbehind.start(CI)], lambda: (json.dumps(x) for x in (*log, later)), None)
-    r = leftbehind.report(trail, leftbehind.Now(FULL, parse_time("2026-12-26T14:01:00Z")))
+    r = leftbehind.report(trail, leftbehind.Now(whole_of(FULL), parse_time("2026-12-26T14:01:00Z")))
     assert "holds nothing between 2026-12-26T10:31:00Z and 2026-12-26T14:00:00Z" in str(r["notDetermined"])
     aks = {"category": "kube-audit-admin", "properties": {"log": json.dumps(log[0])}}
     assert "leaves out every get and list" in str(told([aks], FULL)["notDetermined"])
@@ -488,6 +549,8 @@ def test_the_names_of_pods() -> None:
         ("deployments", long, f"{long}-x"[:58] + "z2456", "apps"),
     ):  # fmt: skip
         assert names(kind, name, pod, api=api), (kind, pod)
+    given = {"requestObject": {"metadata": {"generateName": "b" * 54 + "-"}}}
+    assert names("jobs", "", "b" * 54 + "-bcdx2456", api="batch", **given)
     for kind, pod, api in (
         ("deployments", "web-admin-5f7d9b-bcdfg", "apps"), ("deployments", "web-bcdfg", "apps"),
         ("statefulsets", "web-admin-0", "apps"), ("jobs", "web-admin", "batch"), ("cronjobs", "web-bcdfg", "batch"),
@@ -516,6 +579,16 @@ def test_what_is_left_of_a_workload() -> None:
     left[1]["metadata"]["uid"] = "u1"
     left[0]["metadata"]["ownerReferences"] = [{"kind": "Job", "uid": "u1"}]
     assert "pods shop/tidy-29377000-bcdfg" not in there(told(log, [*FULL, *left]))
+
+
+def test_a_pod_of_what_is_there_is_told_with_it() -> None:
+    """Also where the export has no ReplicaSets to say whose it is."""
+    pod = thing("Pod", "shop", "web-5f7d9b-bcdfg", 5)
+    pod["metadata"]["ownerReferences"] = [{"kind": "ReplicaSet", "uid": "not-exported"}]
+    for verb, minute in (("create", 1), ("patch", 0)):
+        log = [ev(1, verb, "deployments.apps", "shop", "web", code=201 if verb == "create" else 200)]
+        r = told(log, [*FULL, thing("Deployment", "shop", "web", minute, "apps/v1"), pod])
+        assert set(there(r)) == {"deployments.apps shop/web"}, verb
 
 
 def test_a_pod_that_he_was_in() -> None:
@@ -577,9 +650,14 @@ def test_secrets_that_he_got() -> None:
         assert "maybe made" in str(r["findings"]) and "configmaps shop/a" in there(r), one
         assert "he read these Secrets" in str(r["notDetermined"]) and r["readSecrets"], one
     assert "configmaps shop/a" not in there(told([ev(1, "list", "secrets", "other", code=200), use], now))
-    # The Secret is not there any more: nothing is left to change.
-    gone = told([ev(1, "get", "secrets", "shop", "x", code=200)], FULL)
-    assert gone["verdict"] == "ok"
+    # The Secret is not there any more, and what was in it may still open something.
+    assert "shop/x" in str(told([ev(1, "get", "secrets", "shop", "x", code=200)], FULL)["notDetermined"])
+
+
+ADMISSION = "admissionregistration.k8s.io"
+SENDS = [f"mutatingwebhookconfigurations.{ADMISSION}", f"validatingwebhookconfigurations.{ADMISSION}",
+         f"mutatingadmissionpolicies.{ADMISSION}", "apiservices.apiregistration.k8s.io",
+         "customresourcedefinitions.apiextensions.k8s.io"]  # fmt: skip
 
 
 def test_what_is_not_followed_is_said() -> None:
@@ -595,7 +673,7 @@ def test_what_is_not_followed_is_said() -> None:
         ([ev(1, "create", binding, "", "b")], "rights to somebody that the log does not name"),
         ([ev(1, "create", "oauthaccesstokens.oauth.openshift.io", "", "t")], "can let somebody in"),
         ([ev(1, "create", "clusterpolicies.kyverno.io", "", "g")], "what a controller made or changed"),
-        ([ev(1, "create", "mutatingwebhookconfigurations.admissionregistration.k8s.io", "", "g")], "a controller made"),
+        *(([ev(1, "create", kind, "", "g")], "send what others ask") for kind in SENDS),
         ([ev(1, "create", "pods", "shop", "p", requestObject=node)], "is privileged: what was done there"),
         ([ev(1, "create", "pods", "shop", "p", requestObject=host)], "has / of its node"),
         ([ev(1, "create", "pods", "shop", "p", requestObject=pid)], "sees the processes"),
@@ -654,6 +732,205 @@ def test_a_name_with_an_at_is_a_name() -> None:
     assert leftbehind.start("bob@10.1") == leftbehind.Login("user", "bob@10.1")
 
 
+def test_a_trial_is_one_only_where_it_can_be() -> None:
+    """The API server does a read, a command in a pod and a token all the same, whatever the query says."""
+    uri = {"requestURI": "/x?dryRun=All"}
+    robot = {"who": "system:serviceaccount:shop:web"}
+    use = ev(5, "create", "configmaps", "shop", "a", **robot, pod="web-0", jti="JTI=1")
+    now = [*FULL, thing("ConfigMap", "shop", "a", 5), thing("ConfigMap", "shop", "b", 0)]
+    assert "every namespace/*" in str(told([ev(1, "list", "secrets", code=200, **uri)], FULL)["notDetermined"])
+    for did in (ev(1, "create", "serviceaccounts/token", "shop", "web", **uri, **ISSUED),
+                ev(1, "create", "pods/exec", "shop", "web-0", code=101, **uri)):  # fmt: skip
+        assert "configmaps shop/a" in there(told([did, use], now))
+    trial = {"requestObject": {"dryRun": ["All"]}}
+    assert there(told([ev(1, "patch", "configmaps", "shop", "b", code=200, **trial)], now)) == {
+        "configmaps shop/b": "low"}  # fmt: skip
+    for verb in ("create", "update", "patch", "delete"):
+        assert told([ev(1, verb, "configmaps", "shop", "b", code=200, **uri)], now)["verdict"] == "ok", verb
+
+
+def test_an_object_made_again_is_another_one() -> None:
+    controller = {"who": "system:serviceaccount:kube-system:statefulset-controller"}
+    robot = {"who": "system:serviceaccount:shop:web", "pod": "web-0"}
+    again = [ev(2, "delete", "pods", "shop", "web-0", who="alice", code=200),
+             ev(3, "create", "pods", "shop", "web-0", **controller)]  # fmt: skip
+    enter = ev(9, "create", "pods/exec", "shop", "web-0", code=101)
+    use = ev(10, "create", "configmaps", "shop", "a", **robot)
+    now = [*FULL, thing("Pod", "shop", "web-0", 3), thing("ConfigMap", "shop", "a", 10)]
+    for first in (
+        [],
+        [ev(1, "create", "pods/exec", "shop", "web-0", code=101)],
+        [ev(1, "create", "pods", "shop", "web-0")],
+    ):
+        r = told([*first, *again, enter, use], now)
+        assert "configmaps shop/a" in there(r) and "pods shop/web-0 still runs" in str(r["findings"]), first
+        assert not _login({"logins": r["logins"][::-1]}, "pod shop/web-0")["surelyHis"]
+        # He was in the one before, and that is gone.
+        r = told([*first, *again, use], now)
+        assert r["findings"] == [], first
+    # Pods of a workload that somebody else made under his name
+    log = [ev(1, "create", "deployments.apps", "shop", "web"),
+           ev(2, "create", "configmaps", "shop", "a", who=robot["who"], pod="web-5f7d9b-bcdfg"),
+           ev(3, "delete", "deployments.apps", "shop", "web", who="alice", code=200),
+           ev(4, "create", "configmaps", "shop", "late", who=robot["who"], pod="web-5f7d9b-bcdfg"),
+           ev(20, "create", "deployments.apps", "shop", "web", who="alice"),
+           ev(30, "create", "configmaps", "shop", "hers", who=robot["who"], pod="web-6f7d9b-bcdfg")]  # fmt: skip
+    held = [thing("ConfigMap", "shop", n, m) for n, m in (("a", 2), ("late", 4), ("hers", 30))]
+    assert set(there(told(log, [*FULL, *held]))) == {"configmaps shop/a", "configmaps shop/late"}
+    # The account that he had is made again: whether he has that one too is not known.
+    log = [
+        ev(5, "delete", "serviceaccounts", "build", "ci", who="alice", code=200),
+        ev(6, "create", "serviceaccounts", "build", "ci", who="alice"),
+        ev(7, "create", "configmaps", "shop", "a"),
+    ]
+    r = told(log, [*FULL, thing("ConfigMap", "shop", "a", 7)])
+    assert "maybe made by" in r["findings"][0]["title"]
+
+
+def test_a_slow_request_makes_its_object_late() -> None:
+    slow = {"stageTimestamp": at(1, 20)}
+    late = thing("ConfigMap", "shop", "agent-bcdfg", 1)
+    late["metadata"]["creationTimestamp"] = at(1, 20)
+    begins = {"requestObject": {"metadata": {"generateName": "agent-"}}}
+    for one in (ev(1, "create", "configmaps", "shop", **begins, **slow),
+                ev(1, "create", "configmaps", "shop", "agent-bcdfg", **slow),
+                ev(1, "create", "configmaps", "shop", "agent-bcdfg", stage="RequestReceived")):  # fmt: skip
+        f = told([one], [*FULL, late])["findings"][0]
+        assert f["title"] == f"configmaps shop/agent-bcdfg is still there: made by {CI}" and f["remove"], one
+
+
+def test_a_new_deed_needs_a_new_yes() -> None:
+    now = [*FULL, thing("Deployment", "shop", "web", 0, "apps/v1"), thing("Pod", "shop", "web-0", 0)]
+    for one in (("patch", "deployments.apps", "web"), ("create", "pods/exec", "web-0"), ("get", "secrets", "s"),
+                ("create", "serviceaccounts/token", "web"), ("create", "pods/portforward", "web-0"),
+                ("get", "nodes/proxy", "n1")):  # fmt: skip
+        log = [ev(5, one[0], one[1], "shop", one[2], code=200)]
+        keys = tuple(x["acceptAs"] for part in ("findings", "notDetermined") for x in told(log, now)[part])
+        assert keys and told(log, now, accepted=keys)["verdict"] == "ok", one
+        log.append(ev(40, one[0], one[1], "shop", one[2], code=200))
+        assert told(log, now, accepted=keys)["verdict"] != "ok", one
+    log = [ev(5, "list", "pods"), ev(5, "list", "pods", source="10.9.9.9")]
+    who = f"{CI}@203.0.113.7"
+    keys = tuple(x["acceptAs"] for x in told(log, now, who)["notDetermined"])
+    assert told(log, now, who, keys)["verdict"] == "ok"
+    log.append(ev(40, "create", "configmaps", "shop", "x", source="10.9.9.9"))
+    assert told(log, now, who, keys)["verdict"] == "not-determined"
+
+
+def test_what_the_pods_got() -> None:
+    def said(kind: str, verb: str, body: Any) -> str:
+        return str(told([ev(1, verb, kind, "shop", "web", code=201 if verb == "create" else 200, requestObject=body)])[
+            "notDetermined"])  # fmt: skip
+
+    unseen = "does not hold what the pods of these got"
+    spec = {"spec": {"template": {"spec": {"volumes": []}}}}
+    path = [{"op": "add", "path": "/spec/template/spec/volumes/-", "value": {}}]
+    for verb, kind, body, there_ in (
+        ("create", "pods", None, True), ("create", "pods", {"spec": {"containers": []}}, False),
+        ("create", "deployments.apps", {"spec": {}}, True), ("patch", "deployments.apps", spec, False),
+        ("patch", "deployments.apps", {"spec": {"replicas": 1}}, False), ("patch", "deployments.apps", path, True),
+        ("patch", "deployments.apps", {"spec": {"template": {"metadata": {}}}}, True),
+        ("patch", "deployments.apps", [{"path": "/spec/replicas"}], False),
+        ("patch", "deployments.apps", [{"path": "/metadata/labels/a"}], False), ("patch", "pods", None, True),
+        ("patch", "deployments.apps/scale", None, False), ("create", "configmaps", None, False),
+    ):  # fmt: skip
+        assert (unseen in said(kind, verb, body)) is there_, (verb, kind, body)
+    for name in ("SYS_ADMIN", "CAP_SYS_PTRACE", "all"):
+        box = {"securityContext": {"capabilities": {"add": ["NET_BIND_SERVICE", name]}}}
+        assert f"has {name}, a way to its node" in said("pods", "create", {"spec": {"containers": [box]}})
+    for name in ("hostNetwork", "hostIPC"):
+        assert "is on the network or in the memory" in said("pods", "create", {"spec": {"containers": [], name: True}})
+    fine = {"securityContext": {"capabilities": {"add": ["NET_BIND_SERVICE"]}}}
+    assert "node" not in said("pods", "create", {"spec": {"containers": [fine], "hostNetwork": False}})
+
+
+def test_the_token_of_a_pod_is_good_for_a_year() -> None:
+    def ends(where: str, seconds: int) -> str:
+        made = ev(1, "create", "serviceaccounts/token", "shop", "web", **ISSUED, **{where: {
+            "spec": {"expirationSeconds": seconds}, "status": {"expirationTimestamp": at(30)}}})  # fmt: skip
+        found = told([made], [*FULL, thing("ServiceAccount", "shop", "web", 0)])["findings"]
+        return str(found[0]["title"]) if found else ""
+
+    assert "lasts until 2027-12-26T10:01:00Z" in ends("responseObject", 3607)
+    assert "lasts until 2027-12-26T10:01:00Z" in ends("requestObject", 3607)
+    assert ends("responseObject", 36000) == "" and "until 2026-12-26T20:01:00Z" in ends("requestObject", 36000)
+
+
+def test_two_workloads_of_one_name() -> None:
+    log = [
+        ev(1, "create", "jobs.batch", "shop", "web"),
+        ev(9, "create", "configmaps", "shop", "a", who="system:serviceaccount:shop:web", pod="web-bcdfg"),
+    ]
+    now = [*FULL, thing("ConfigMap", "shop", "a", 9), thing("Job", "shop", "web", 1, "batch/v1")]
+    assert "still there: made by the pods of shop/web" in str(told(log, now)["findings"])
+    r = told(log, [*now, thing("DaemonSet", "shop", "web", 0, "apps/v1")])
+    assert "maybe made by the pods of shop/web" in str(r["findings"])
+    assert "another workload of the name web, in daemonsets" in str(r["findings"])
+
+
+def _world(rng: random.Random) -> tuple[list[Obj], list[Obj], dict[str, tuple[str, str]], set[str]]:
+    """A few accounts and pods that make, change and remove things, the intruder's among them, and what is his of the
+    end of it: "s" surely, "m" maybe."""
+
+    def when(i: int) -> str:
+        return at(i // 3, i % 3 * 20)
+
+    log: list[Obj] = []
+    held: dict[tuple[str, str], tuple[int, str]] = {("pods", "web-0"): (0, "n"), ("configmaps", "c0"): (0, "n")}
+    touched: dict[tuple[str, str], str] = {}
+    entered: set[str] = set()
+    names = {"configmaps": ["c0", "c1", "c2"], "serviceaccounts": ["h1", "h2"], "pods": ["web-0", "p1"]}
+    for i in range(1, rng.randint(6, 16)):
+        robots = [k for k in held if k[0] != "configmaps"]
+        kind, actor = rng.choice([("", "alice"), ("", CI), ("", CI), *robots])
+        level = {"alice": "n", CI: "s"}.get(actor) or held[kind, actor][1]
+        if kind == "pods" and level == "n" and actor in entered:
+            level = "m"
+        who = {"who": f"system:serviceaccount:shop:{'web' if kind == 'pods' else actor}"} if kind else {"who": actor}
+        pod = {"pod": actor} if kind == "pods" else {}
+        what = rng.choice(["configmaps"] * 3 + ["serviceaccounts", "pods"])
+        key = (what, rng.choice(names[what]))
+        verb = "create"
+        if key in held:
+            verb = rng.choice({"pods": ["delete", "exec"], "configmaps": ["delete", "patch"]}.get(what, ["delete"]))
+        kind_ = "pods/exec" if verb == "exec" else what
+        code = {"exec": 101, "create": 201}.get(verb, 200)
+        log.append(ev(0, "create" if verb == "exec" else verb, kind_, "shop", key[1], code=code, **who, **pod,
+                      requestReceivedTimestamp=when(i), stageTimestamp=when(i)))  # fmt: skip
+        if verb == "create":
+            held[key], touched[key] = (i, level), "n"
+        elif verb == "delete":
+            del held[key]
+            if what == "pods":
+                entered.discard(key[1])
+        elif level != "n" and verb == "exec":
+            entered.add(key[1])
+        elif level != "n" and touched.get(key) != "s":
+            touched[key] = level
+    now, truth = [], {}
+    for (what, name), (i, level) in held.items():
+        now.append(thing({"configmaps": "ConfigMap", "pods": "Pod"}.get(what, "ServiceAccount"), "shop", name))
+        now[-1]["metadata"]["creationTimestamp"] = when(i)
+        most = max(level, touched.get((what, name), "n"), key="nms".index)
+        if most != "n":
+            truth[f"{what} shop/{name}"] = most, "changed" if level == "n" else "made"
+    return log, now, truth, {f"pods shop/{n}" for n in entered if held["pods", n][1] == "n"}
+
+
+def test_small_worlds() -> None:
+    for seed in range(250):
+        rng = random.Random(seed)
+        log, now, truth, inside = _world(rng)
+        for _ in range(2):  # and in any order, since each API server writes its own log
+            r = told(log, [*FULL, *now])
+            found = {f["objects"][0]: ("m" if "maybe" in f["title"] else "s", "changed" if "changed by" in f["title"]
+                     else "made") for f in r["findings"] if f["id"] == "still-there"}  # fmt: skip
+            assert found == truth, seed
+            assert {f["objects"][0] for f in r["findings"] if f["id"] == "still-inside"} == inside, seed
+            assert not any(f["remove"] and "maybe" in f["title"] for f in r["findings"])
+            rng.shuffle(log)
+
+
 def test_the_command(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     log, now = tmp_path / "a.log", tmp_path / "now.yaml"
     log.write_text(
@@ -675,11 +952,23 @@ def test_the_command(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None
     assert cli.main(whole) == 1
     out = capsys.readouterr().out
     assert "LOW configmaps shop/a is still there" in out and "take it away: kubectl delete configmaps a -n shop" in out
-    key = out.split("--accept ")[1].split()[0]
-    assert cli.main([*whole, "--accept", key]) == 0
+    keys = [x for part in out.split("--accept ")[1:] for x in ("--accept", part.split()[0])]
+    assert cli.main([*whole, *keys[2:]]) == 1 and cli.main([*whole, *keys]) == 0
+    # Two exports of one namespace each are no export of all of them.
+    log.write_text(json.dumps(ev(1, "create", "configmaps", "other", "a")))
+    parts = []
+    for ns in ("shop", "build"):
+        (tmp_path / f"{ns}.yaml").write_text(json.dumps({"kind": "List", "items": [thing("ConfigMap", ns, "x", 0)]}))
+        parts += ["-f", str(tmp_path / f"{ns}.yaml")]
+    both = tmp_path / "both.yaml"
+    both.write_text("\n---\n".join((tmp_path / f"{ns}.yaml").read_text() for ns in ("shop", "build")))
+    capsys.readouterr()
+    for files, known in ((parts, False), (["-f", str(both)], False), (["-f", str(now)], True)):
+        assert cli.main([*line, "--who", CI, "--since", at(0), *files, "--taken", at(2)]) == (0 if known else 5)
+        assert ("not known whether still there" in capsys.readouterr().out) is not known
     capsys.readouterr()
     assert cli.main(["--format", "json", *line, "--who", CI]) == 5
-    assert json.loads(capsys.readouterr().out)["requests"] == 2
+    assert json.loads(capsys.readouterr().out)["requests"] == 1
     for wrong in (["--who", ""], ["--who", CI, "--since", "soon"], ["--who", CI, "--taken", "x", "-f", str(now)],
                   ["--who", CI, "--audit-log", "-"]):  # fmt: skip
         assert cli.main([*line, *wrong]) == 2, wrong
