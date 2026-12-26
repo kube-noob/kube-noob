@@ -18,6 +18,8 @@ from kube_noob.yamlio import load_documents
 Obj = dict[str, Any]
 KEY = "authentication.kubernetes.io/"
 RBAC = "rbac.authorization.k8s.io"
+#: When the nodes of the export last said that they are there
+BEAT = "2026-12-01T10:30:00Z"
 NODES = {"n1": "172.18.0.2", "n2": "172.18.0.4"}
 
 
@@ -35,7 +37,8 @@ def pod(name: str, node: str, ip: str, account: str = "web", made: str = "2026-1
 
 def cluster() -> list[Obj]:
     nodes = [{"apiVersion": "v1", "kind": "Node", "metadata": {"name": n}, "status": {
-        "addresses": [{"type": "InternalIP", "address": ip}, {"type": "Hostname", "address": n}]}}
+        "addresses": [{"type": "InternalIP", "address": ip}, {"type": "Hostname", "address": n}],
+        "conditions": [{"type": "Ready", "lastHeartbeatTime": BEAT}]}}
         for n, ip in NODES.items()]  # fmt: skip
     accounts = [{"apiVersion": "v1", "kind": "ServiceAccount", "metadata": {"name": n, "namespace": "shop"}}
                 for n in ("web", "reader", "maker")]  # fmt: skip
@@ -97,7 +100,8 @@ def change(line: str, **more: Any) -> str:
 
 def node(name: str, ip: str, **more: Any) -> Obj:
     return {"apiVersion": "v1", "kind": "Node", "metadata": {"name": name, **more}, "status": {
-        "addresses": [{"type": "InternalIP", "address": ip}] if ip else []}}  # fmt: skip
+        "addresses": [{"type": "InternalIP", "address": ip}] if ip else [],
+        "conditions": [{"type": "Ready", "lastHeartbeatTime": BEAT}]}}  # fmt: skip
 
 
 def open_(r: Obj) -> str:
@@ -683,18 +687,46 @@ def test_two_exports_of_one_cluster() -> None:
     assert two(old, cluster())["verdict"] == "ok"
     for split in (2, -1):  # by kind, and the Pods of one namespace in two files
         assert two(old[:split], old[split:])["verdict"] == "ok"
-    moved, ended, rolled = cluster(), cluster(), cluster()
+    assert two(old, [*old[:2], pod("more", "n1", "10.244.1.9")])["verdict"] == "ok"  # by application, nodes in both
+    assert two(old, old[-2:-1])["verdict"] == "ok"  # all of them, and one alone
+    manifest = {k: v for k, v in old[-2].items() if k != "status"}
+    manifest["metadata"] = {"name": "web", "namespace": "shop"}
+    assert two(old, [manifest])["verdict"] == "ok"
+    moved, ended, later = cluster(), cluster(), cluster()
     moved[-2]["status"].update(podIP="10.244.2.9", podIPs=[{"ip": "10.244.2.9"}])
     ended[-2]["status"]["phase"] = "Succeeded"
-    for i in (-1, -2):
-        rolled[i]["metadata"].update(uid="new", name=f"new{i}")
-    for new in (moved, ended, rolled, without("other"), [*cluster(), pod("late", "n1", "10.244.1.9")]):
+    later[1]["status"]["conditions"] = [{"type": "Ready", "lastHeartbeatTime": "2026-12-01T10:46:00Z"}]
+    for new, why in ((moved, "Pod shop/web at different"), (ended, "Pod shop/web at different"), (later, "node n2 at"),
+                     ([*without("other"), pod("late", "n1", "10.244.1.9")], "some Pods of namespace")):  # fmt: skip
         for a, b in ((old, new), (new, old)):
-            with pytest.raises(ConfigError, match="hold the Pods of namespace shop at different times"):
+            with pytest.raises(ConfigError, match=why):
                 two(a, b)
-    with pytest.raises(ConfigError, match=r"two parts of e\.json hold"):
+    with pytest.raises(ConfigError, match=r"e\.json and e\.json hold Pod shop/web"):
         ask(HOME, [*old, moved[-2]])
-    assert two(old, without("web", "other"))["verdict"] == "ok"  # nodes and rights
+
+
+def test_a_log_that_goes_on_after_the_export() -> None:
+    late = [event("system:node:n1", NODES["n1"], 60 * m) for m in range(3, 60, 5)]
+    assert ask([*HOME, *late[:8]])["verdict"] == "ok"  # until 10:38, and the export is of 10:30
+    r = ask([*HOME, *late])
+    assert "the log goes on until 2026-12-01 10:58:00Z and the newest thing in the export is of" in open_(r)
+    assert ask([*HOME, *late], accepted=[r["notDetermined"][0]["acceptAs"]])["verdict"] == "ok"
+    # Whoever has the address of a Pod of the export by then is not that Pod, and the Pod may have another one.
+    said = open_(ask([*HOME, *late, used("7", "10.244.2.2", "gone", "n1", at=3500)]))
+    assert "shop/gone (account shop/web) was used from 10.244.2.2: the Pod is not in the files" in said
+    said = open_(ask([*HOME, *late, used("1", "10.244.2.7", at=3500)]))
+    assert "the export is older than that, and the Pod may have got another address" in said
+    said = open_(ask([*HOME, *late, event("system:node:n2", "172.18.0.77", 3500)]))
+    assert "the export is older than that, and the node may have" in said
+    # What was seen before that is judged as ever, and so is another node.
+    r = ask([*HOME, *late, used("1", "203.0.113.9", at=9), used("1", "203.0.113.9", at=3500)])
+    assert ids(r) == ["used-elsewhere"]
+    assert ids(ask([*HOME, *late, used("1", NODES["n1"], at=3500)])) == ["used-elsewhere"]
+    world = cluster()
+    for o in world:
+        o["metadata"].pop("creationTimestamp", None)
+        o.get("status", {}).pop("conditions", None)
+    assert "do not say when they were taken" in open_(ask(HOME, world))
 
 
 def test_what_cannot_be_told() -> None:
@@ -723,9 +755,11 @@ def test_a_log_that_leaves_reads_out() -> None:
 
 def test_a_hole_in_the_log() -> None:
     late = change(used("1", "10.244.2.2", at=5), requestReceivedTimestamp="2026-12-05T10:00:00.000000Z")
-    r = ask([*HOME, late])
+    world = cluster()
+    world[0]["status"]["conditions"] = [{"type": "Ready", "lastHeartbeatTime": "2026-12-05T10:01:00Z"}]
+    r = ask([*HOME, late], world)
     assert "the log holds nothing between 2026-12-01 10:00:02Z and 2026-12-05 10:00:00Z" in open_(r)
-    assert ask([*HOME, late], accepted=[r["notDetermined"][0]["acceptAs"]])["verdict"] == "ok"
+    assert ask([*HOME, late], world, accepted=[r["notDetermined"][0]["acceptAs"]])["verdict"] == "ok"
 
 
 def test_the_whole_way_of_one_token(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

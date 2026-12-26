@@ -2256,7 +2256,7 @@ HIGH the token of Pod shop/web was used from 203.0.113.9 (nobody in the files)
   stands before the API server, and the answer is not determined. An egress gateway that only some Pods use looks like
   somebody else: accept it once you know it.
 - A Pod that is gone left no address in the export, so what its token did is not determined, except where the nodes'
-  `podCIDRs` say it. Export soon after the log ends.
+  `podCIDRs` say it. Export soon after the log ends: what was asked later than the export is not determined either.
 - One export can be split over several files. Two of different times are refused, because whose an address was cannot be
   told from both.
 - It was held to real clusters of kind (Kubernetes 1.33 and 1.37). OpenShift and the managed clusters were not tried.

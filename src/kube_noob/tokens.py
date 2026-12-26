@@ -57,6 +57,8 @@ _NUMBER = re.compile(r"JTI=[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
 _MANY = 3
 #: How far a node's clock may be from that of the API server
 _SLACK = timedelta(minutes=1)
+#: How long after its newest time an export still says whose an address is. A node writes its own every five minutes.
+_ROOM = timedelta(minutes=15)
 _KINDS = 200  # so many different things asked for are kept for one address
 _ORDER = ("high", "medium", "low")
 
@@ -68,7 +70,8 @@ _LIMITS = [
     "node. Whoever took that node, or a Pod on its network, is not told from the Pod by this. Of a Pod that is "
     "gone, only the range of its node is known, so one of its neighbours is not told from it either.",
     "The address is the one that the API server saw. A proxy in front of it hides who asked, and an address that only "
-    "some Pods go out by, such as an egress gateway's, looks like somebody else's: accept it once you know it.",
+    "some Pods go out by, such as an egress gateway's, looks like somebody else's. So does one that two "
+    "control-plane nodes share. Accept it once you know it.",
     "Give the logs of the kube-apiserver. An API server behind it, such as OpenShift's, writes the kube-apiserver's "
     "address for everybody.",
 ]
@@ -274,11 +277,34 @@ def _pod(d: Obj) -> _Known:
     )
 
 
+def _beat(node: Obj) -> datetime | None:
+    """When a node last said that it is there."""
+    held = [
+        _when(c, "lastHeartbeatTime") for c in ap._list(ap._get(node, "status", "conditions")) if isinstance(c, dict)
+    ]
+    return max((t for t in held if t), default=None)
+
+
+def _newest(docs: Sequence[Obj]) -> datetime | None:
+    """The newest time in the Pods and nodes: the export was taken after it."""
+    out = []
+    for d in docs:
+        if d.get("kind") == "Node":
+            out += [_beat(d), _when(d, "metadata", "creationTimestamp")]
+        elif d.get("kind") == "Pod":
+            p = _pod(d)
+            out += [p.since, p.ended, _when(d, "metadata", "creationTimestamp")]
+            out += [_when(c, "lastTransitionTime") for c in ap._list(ap._get(d, "status", "conditions"))
+                    if isinstance(c, dict)]  # fmt: skip
+    return max((t for t in out if t), default=None)
+
+
 class _Addresses:
     """Whose an address is, by the files."""
 
     def __init__(self, docs: Sequence[Obj]) -> None:
         pods = [_pod(d) for d in docs if d.get("kind") == "Pod"]
+        self.newest = _newest(docs)
         self.pods = {(p.who, p.uid): p for p in pods}
         self.nodes: dict[str, set[str]] = {}
         self.uids: dict[str, str] = {}
@@ -332,12 +358,18 @@ class _Addresses:
         clocks may differ in favour of the Pod that asks, and not against it."""
         out = []
         for kind, name, since, ended in self.of.get(ip, []):
+            if kind == "Pod" and self.too_late(at):
+                continue  # it may have been anybody's by then
             slack = _SLACK if name == me else timedelta(0)
             if at.last is None or (
                 (since is None or since - slack <= at.last) and (ended is None or at.last <= ended + slack)
             ):
                 out.append((kind, name))
         return out
+
+    def too_late(self, at: _Place) -> bool:
+        """Whether all of it was asked after the export was taken."""
+        return self.newest is not None and at.first is not None and at.first > self.newest + _ROOM
 
     def inside(self, ip: str) -> bool:
         """Whether an address can be one of the cluster or of the machines around it."""
@@ -606,6 +638,8 @@ def _pods(st: _Answer, doubtful: set[tuple[str, str]]) -> None:
                 unsure = "its node's own credential comes from there, and whether that is the node is not known"
             elif since is not None and at.last is not None and at.last < since:
                 unsure = "the Pod got the address it has now later than that"
+            elif kind != "node" and known.too_late(at):
+                unsure = "the export is older than that, and the Pod may have got another address"
             elif homes[id(h)] or near(h) or (h.node in straight and len(never[ip]) == 1):
                 away[ip] = f"{kind} {name}".strip() or "nobody in the files"
             else:
@@ -691,6 +725,8 @@ def _nodes(st: _Answer) -> set[tuple[str, str]]:
                 unsure["the control plane passed it on and says that it came from the node", ip].add(node)
             elif ip in ways and node in crowd[ip]:
                 unsure["", ip].add(node)
+            elif kind != "a Pod of node" and known.too_late(at) and instead(node, at):
+                unsure["the export is older than that, and the node may have got another address", ip].add(node)
             elif kind in ("Pod", "a Pod of node") or (homes[node] and not (begins and at.last and at.last < begins)):
                 away[ip] = f"{kind} {name}".strip() or "nobody in the files"
             else:
@@ -826,6 +862,12 @@ def _gaps(st: _Answer, every: bool, ours: set[Account]) -> None:
     for (_, end), (start, _) in itertools.pairwise(times):
         st.open(f"hole={end:%Y%m%dT%H%M%S}-{start:%Y%m%dT%H%M%S}",
                 f"the log holds nothing between {_at(end)} and {_at(start)}")  # fmt: skip
+    if known.newest is None:
+        st.open("", "the files do not say when they were taken: export nodes and pods with kubectl get -o yaml")
+    elif times and times[-1][1] > known.newest + _ROOM:
+        st.open(f"older={known.newest:%Y%m%dT%H%M%S}-{times[-1][1]:%Y%m%dT%H%M%S}", f"the log goes on until "
+                f"{_at(times[-1][1])} and the newest thing in the export is of {_at(known.newest)}: whose an address "
+                "was after that is not known. Export again")  # fmt: skip
     if not every:
         st.open("every-api-server", "each API server writes a log of its own: are these the logs of every one "
                 "(--every-api-server)?")  # fmt: skip
@@ -847,33 +889,30 @@ def _controllers(docs: Sequence[Obj]) -> set[Account]:
 def _one_time(files: Sequence[tuple[str, Sequence[Document]]]) -> None:
     """Refuse two exports of one cluster from different times: whose an address was cannot be told from both, and a
     Pod that only the older one holds would hide or accuse another. Files that split one export are fine."""
-    seen: list[tuple[str, set[str], dict[str, dict[str, str]]]] = []
-
-    def refuse(where: str, ns: str) -> None:
-        raise ConfigError(
-            f"{where} hold the Pods of namespace {ns} at different times, and whose an address was cannot be told from "
-            "both: give one export, taken soon after the log ends"
-        )
-
+    fix = "whose an address was cannot be told from both: give one export, taken soon after the log ends"
+    nodes: dict[str, tuple[str, datetime]] = {}
+    pods: dict[str, tuple[str, str]] = {}
+    spaces: dict[str, dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))  # namespace -> file -> Pods
     for file, held in files:
-        things: set[str] = set()
-        pods: dict[str, dict[str, str]] = defaultdict(dict)
         for d in held:
             o = d.data
-            if not isinstance(o, dict) or o.get("kind") not in ("Pod", "Node"):
-                continue
-            ns, name = ap._ns(o), ap._name(o)
-            things.add(f"{o['kind']} {ns}/{name}")
-            if o["kind"] == "Pod":
-                p = _pod(o)
+            if isinstance(o, dict) and o.get("kind") == "Node" and (beat := _beat(o)) is not None:
+                other, before = nodes.setdefault(ap._name(o), (file, beat))
+                if abs(beat - before) > _ROOM:
+                    when = f"at {_at(before)} and {_at(beat)}"
+                    raise ConfigError(f"{other} and {file} hold node {ap._name(o)} {when}, and {fix}")
+            if isinstance(o, dict) and o.get("kind") == "Pod" and (p := _pod(o)).uid:
                 said = f"{p.uid} {sorted(p.own)} {p.finished}"
-                if pods[ns].setdefault(name, said) != said:
-                    refuse(f"two parts of {file}", ns)
-        for other, those, theirs in seen:
-            for ns in sorted(pods.keys() & theirs.keys()) if things & those else ():
-                if pods[ns] != theirs[ns]:
-                    refuse(f"{other} and {file}", ns)
-        seen.append((file, things, pods))
+                other, was = pods.setdefault(p.who, (file, said))
+                if said != was:
+                    raise ConfigError(f"{other} and {file} hold Pod {p.who} at different times, and {fix}")
+                spaces[ap._ns(o)][file].add(p.who)
+    for ns, by in sorted(spaces.items()):
+        # With more files than that, each holds a Pod or two.
+        for (one, mine), (two, theirs) in itertools.combinations(by.items(), 2) if len(by) <= _KINDS else ():
+            if mine & theirs and mine - theirs and theirs - mine:
+                raise ConfigError(f"{one} and {two} hold some Pods of namespace {ns} both and others alone, so they "
+                                  f"may be of different times, and {fix}")  # fmt: skip
 
 
 def report(
