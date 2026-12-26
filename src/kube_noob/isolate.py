@@ -658,18 +658,28 @@ def _by_name(world: _World, left: running._Report) -> None:
         behind = world.behind(*at)
         ip = str(running._sub(world.services[ns, name], "spec", "clusterIP") or "")
         for caller in world.all if behind else []:
-            where = next((what for what, value in texts[caller.ref] if (name in value or (ip and ip in value))
-                          and _says(value, name, ns, caller.ns == ns, ip)), None)  # fmt: skip
-            if where is None:
+            found = [(what, value) for what, value in texts[caller.ref] if (name in value or (ip and ip in value))
+                     and _says(value, name, ns, caller.ns == ns, ip)]  # fmt: skip
+            if not found:
                 continue
+            where = found[0][0]
             for w in behind:
                 ports: list[Port | None] = [*_ports(world, *at, w)[0]]
                 if running._sub(world.services.get(at), "spec", "clusterIP") == "None" or not ports:
                     ports = [None]  # a headless Service leads to the Pod itself, on whatever port the client names
                 for way, me, other in (("ingress", w, caller), ("egress", caller, w)):
                     if way in world.ways and me is not other:
-                        me.sides[way].allow(None if other.on_host else _of(me, other.ns, other.selector or {}), *ports)
-                        shown = ", ".join(f"{p[0]} {p[1]}" if p else "every port" for p in ports)
+                        some = ports
+                        if other.on_host and None in ports:  # the port alone names it, so it takes one
+                            spelled = re.compile(rf"{re.escape(name)}[\w.-]*:(\d{{1,5}})(?!\d)")
+                            numbers = {int(m) for _, v in found for m in spelled.findall(v)}
+                            some = [*_ports(world, *at, w)[0], *(("TCP", n) for n in sorted(numbers) if 0 < n < 65536)]
+                        if not some:
+                            me.sides[way].why.append(f"{caller.ref} names Service {ns}/{name} in {where} and no port, "
+                                                     f"and {other.ref} is on the host's network")  # fmt: skip
+                            continue
+                        me.sides[way].allow(None if other.on_host else _of(me, other.ns, other.selector or {}), *some)
+                        shown = ", ".join(f"{p[0]} {p[1]}" if p else "every port" for p in some)
                         me.sides[way].kept.append(
                             f"{shown} {_SIDE[way]} {other.ref}: {caller.ref} names Service {ns}/{name} in {where}"
                         )
@@ -756,6 +766,8 @@ def _is_outside(host: str, world: _World) -> bool:
 
 def _policy(w: _Workload, way: str) -> Obj:
     side = w.sides[way]
+    # What somebody wrote beside the rule for everybody is kept for the day when that one goes.
+    rules = [{}, *side.before] if side.why else side.spec(way)
     about = {MARK: "open" if side.why else "keep", "kube-noob.io/for": w.ref}
     if side.why:
         about["kube-noob.io/left-open"] = "; ".join(dict.fromkeys(side.why))[:500]
@@ -764,7 +776,7 @@ def _policy(w: _Workload, way: str) -> Obj:
         "kind": "NetworkPolicy",
         # The same name whether it is open or not, so that a later run replaces it.
         "metadata": {"name": tripwires._policy_name(way, w.kind, w.name), "namespace": w.ns, "annotations": about},
-        "spec": {"podSelector": w.selector, "policyTypes": [_TYPE[way]], way: [{}] if side.why else side.spec(way)},
+        "spec": {"podSelector": w.selector, "policyTypes": [_TYPE[way]], way: rules},
     }
 
 
@@ -1098,6 +1110,11 @@ def _steps(
     for n, (_, ns, ways, inside) in enumerate(sorted(rows, key=lambda r: r[0]), 1):
         policies, says = [], []
         told: dict[str, list[str]] = {"closes": [], "leftOpen": [], "keptDeclared": [], "keptWider": []}
+        for w in inside:
+            for way in ways:
+                # Whatever led to it: a side that everybody may use on every port is open, and is called so.
+                if not w.sides[way].why and any(_anybody(x) for x in w.sides[way].spec(way)):
+                    w.sides[way].why.append("what is kept for it lets everybody through on every port")
         for way in ways:
             for w in inside:
                 side = w.sides[way]
@@ -1110,8 +1127,6 @@ def _steps(
                     told["leftOpen"].append(f"{way} of {w.ref}: the policy that leaves {by[0]} open selects it too")
                     left.open(f"left open, because the policy that leaves {by[0]} open selects it too",
                               f"{way} of {w.ref}", f"open={way}:{w.ref}")  # fmt: skip
-                elif any(_anybody(x) for x in policies[-1]["spec"][way]) and not side.why:
-                    raise KubeNoobError(f"the policy for {w.ref} would leave {way} open and say that it is closed")
                 elif side.why:
                     why = list(dict.fromkeys(side.why))
                     told["leftOpen"].append(f"{way} of {w.ref}: {why[0]}")

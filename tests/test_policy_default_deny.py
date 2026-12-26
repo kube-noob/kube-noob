@@ -799,10 +799,13 @@ def test_a_rule_beside_the_one_that_lets_everybody_in() -> None:
     held = policies(files)
     db = next(p for p in held if p["metadata"]["name"] == "kube-noob-ingress-deployment-db")
     db["spec"]["ingress"].append({"from": [{"podSelector": {"matchLabels": {"app": "idle"}}}]})
-    r, again = ask([*shop(), *held], watched(*SEEN))
-    assert r["verdict"] == "ready"
-    assert passes(shop(), again, "shop/idle", "shop/db", 5432) == "allowed"
-    assert passes(shop(), again, "web/front", "shop/db", 5432) == "denied"
+    for between in (False, True):
+        if between:  # a run that still cannot tell does not lose it either
+            held = policies(ask([*shop(), *held], watched()[:9])[1])
+        r, again = ask([*shop(), *held], watched(*SEEN))
+        assert r["verdict"] == "ready"
+        assert passes(shop(), again, "shop/idle", "shop/db", 5432) == "allowed"
+        assert passes(shop(), again, "web/front", "shop/db", 5432) == "denied"
 
 
 def test_what_an_open_policy_selects_too_is_not_closed_today() -> None:
@@ -814,3 +817,27 @@ def test_what_an_open_policy_selects_too_is_not_closed_today() -> None:
     canary[1]["metadata"]["creationTimestamp"] = AFTER
     r, _ = ask([*shop(), *canary, *policies(files)], watched(*SEEN))
     assert "open=ingress:Deployment/shop/canary" in str(r["notDetermined"])
+
+
+@pytest.mark.parametrize(("value", "ports", "closed"), [
+    ("db.shop.svc:5432", [], True), ("db.shop.svc", [{"port": 5432}], True), ("db.shop.svc", [], False),
+])  # fmt: skip
+@pytest.mark.parametrize("on_host", ["caller", "server"])
+def test_a_headless_service_and_a_host_network(value: str, ports: list[Obj], closed: bool, on_host: str) -> None:
+    agent, db = app("agent", "web", hostNetwork=on_host == "caller"), app("db2", hostNetwork=on_host == "server")
+    for o in agent:
+        o["spec"].get("template", o)["spec"]["containers"][0]["env"] = [
+            {"name": "DB", "value": value.replace("db", "db2")}
+        ]
+    head = service("db2", clusterIP="None", ports=ports)
+    world = [*shop(), *agent, *db, head]
+    r, files = ask(world, watched(*SEEN), egress=True)
+    side = "ingress of Deployment/shop/db2" if on_host == "caller" else "egress of Deployment/web/agent"
+    assert (side in str([s["closes"] for s in r["steps"]])) is closed
+    assert (f"open={side.replace(' of ', ':')}" in str(r["notDetermined"])) is not closed
+    policy = next(
+        p
+        for p in policies(files)
+        if p["metadata"]["name"].endswith(("ingress-deployment-db2", "egress-deployment-agent"))
+    )
+    assert ({} in policy["spec"][policy["spec"]["policyTypes"][0].lower()]) is not closed
