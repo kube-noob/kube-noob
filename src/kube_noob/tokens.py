@@ -876,14 +876,15 @@ def _gaps(st: _Answer, every: bool, ours: set[Account]) -> None:
                 f"the log holds nothing between {_at(end)} and {_at(start)}")  # fmt: skip
     old = {name: t for name, t in known.taken.items() if t is not None and times and times[-1][1] > t + _ROOM}
     if silent := sorted(name for name, t in known.taken.items() if t is None):
-        st.open("", f"{_cut(silent, 3)} does not say when it was taken: export nodes and pods into one file, with "
-                "kubectl get -o yaml", names=silent)  # fmt: skip
+        st.open("", f"{_cut(silent, 3)} does not say when it was taken: export with one "
+                "kubectl get nodes,pods -A -o yaml", names=silent)  # fmt: skip
     if old:
         first, end = min(old.values()), times[-1][1]
         key = f"older={first:%Y%m%dT%H%M%S}-{end:%Y%m%dT%H%M%S}@{_digest(sorted(old))}"
         st.open(key, f"the log goes on until {_at(end)}, "
                 f"and the newest time in {_cut(sorted(old), 3)} is {_at(first)}: whose an address was "
-                "after that is not known. Export nodes and pods again, into one file", names=old)  # fmt: skip
+                "after that is not known. Export again, with one kubectl get nodes,pods -A -o yaml",
+                names=old)  # fmt: skip
     if not every:
         st.open("every-api-server", "each API server writes a log of its own: are these the logs of every one "
                 "(--every-api-server)?")  # fmt: skip
