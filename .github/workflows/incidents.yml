@@ -9,9 +9,8 @@ jobs:
     steps:
       - run: |
           set +e; uname -r
-          try() { v=$1; shift; docker run -d --name ff --privileged -v /sys/kernel/tracing:/sys/kernel/tracing:ro -v /proc:/host/proc:ro -v /etc:/host/etc:ro -v /var/run/docker.sock:/host/var/run/docker.sock docker.io/falcosecurity/falco:$v falco -o json_output=true -o engine.kind=modern_ebpf -U "$@" > /dev/null
-            sleep 15; docker run --rm alpine:3.22 sh -c 'cat /etc/shadow > /dev/null; nc -h 2> /dev/null; id'; sleep 6
-            echo "== $v $*"; docker logs ff 2>&1 | grep -E '^\{|^Error|invalid mem' | cut -c1-1800 | head -5; docker rm -f ff > /dev/null; }
-          for v in 0.39.2 0.40.0 0.41.3 0.42.1 0.43.0 0.43.1 0.44.1; do try $v; done
-          try 0.45.0 -o 'base_syscalls.custom_set[]=execve' -o 'base_syscalls.repair=true'
-          for v in v1.6.0 v1.7.0; do docker run -d --name tt --pid=host --cgroupns=host --privileged -v /sys/kernel/btf/vmlinux:/var/lib/tetragon/btf quay.io/cilium/tetragon:$v > /dev/null; sleep 12; docker run --rm alpine:3.22 id; sleep 3; echo "== tetragon $v"; docker logs tt 2>&1 | tail -3 | cut -c1-300;  docker exec tt tetra getevents -o json --timeout 3s 2>&1 | head -2 | cut -c1-600; docker rm -f tt > /dev/null; done
+          for v in 0.41.0 0.41.3 0.42.0; do
+            docker run -d --name ff --privileged -v /sys/kernel/tracing:/sys/kernel/tracing:ro -v /proc:/host/proc:ro -v /etc:/host/etc:ro -v /var/run/docker.sock:/host/var/run/docker.sock docker.io/falcosecurity/falco:$v falco -o json_output=true -o engine.kind=modern_ebpf -U > /dev/null
+            sleep 20; docker run -d --name aa alpine:3.22 sleep 300 > /dev/null; sleep 2; docker exec aa cat /etc/shadow > /dev/null; docker exec aa sh -c 'cp /bin/busybox /tmp/x; /tmp/x id; ln -s /etc/shadow /tmp/l'; script -qec 'docker exec -it aa sh -c id' /dev/null; sleep 8
+            echo "== $v"; docker ps -a --format '{{.Names}} {{.Status}}'; docker logs ff 2>&1 | tail -25 | cut -c1-2500; docker rm -f ff aa > /dev/null
+          done
