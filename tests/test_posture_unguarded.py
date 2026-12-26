@@ -5,6 +5,7 @@ scripts/unguarded_kind_test.py sends the same requests to a real API server (1.3
 from __future__ import annotations
 
 import json
+import random
 from pathlib import Path
 from typing import Any
 
@@ -180,7 +181,7 @@ def test_what_a_common_set_of_policies_lets_through() -> None:
 def test_a_guard_that_goes_by_what_the_attacker_writes() -> None:
     make = [web(), rights(MAKE, at="shop")]
     skip = "!('skip' in object.metadata.?annotations.orValue({}))"
-    assert "goes by what whoever makes the pod writes" in dark(ask(make, full(skip)))
+    assert "goes by what whoever asks writes himself" in dark(ask(make, full(skip)))
     selected = full()
     for o in selected:
         if o["kind"] == "ValidatingAdmissionPolicy":
@@ -193,6 +194,43 @@ def test_a_guard_that_goes_by_what_the_attacker_writes() -> None:
     assert (
         the(ask(web(), rights(rule("create", "daemonsets deployments", "apps"), at="shop"), full(owned)))[0] == "open"
     )
+
+
+def test_an_exemption_for_a_name_an_image_or_an_account() -> None:
+    make = [web(), rights(MAKE, at="shop")]
+    for free in ("c.name == 'istio-init'", "c.image.startsWith('registry.example/agent')",
+                 "object.spec.?serviceAccountName.orValue('') == 'agent'"):  # fmt: skip
+        some = [policy(n, e.replace(".all(c, ", f".all(c, {free} || "))
+                for n, e in (("a", PRIVILEGED), ("b", CAPABILITIES))]  # fmt: skip
+        assert "goes by what whoever asks writes himself" in dark(ask(make, some, full("", "no-privileged", "no-caps")))
+    deploy = rights(rule("create", "deployments", "apps"), at="shop")
+    of_template = [policy(k, v.replace("object.spec.", "object.spec.template.spec."), "deployments", "apps",
+                          skip="!('skip' in object.spec.template.?metadata.?labels.orValue({}))")
+                   for k, v in (("a", PRIVILEGED), ("b", CAPABILITIES), ("c", PATHS))]  # fmt: skip
+    assert "goes by what whoever asks writes himself" in dark(ask(web(), deploy, of_template))
+    for o in (x for held in of_template for x in held if x["kind"] == "ValidatingAdmissionPolicy"):
+        del o["spec"]["matchConditions"]
+        o["spec"]["matchConstraints"]["objectSelector"] = {"matchExpressions": [
+            {"key": "skip", "operator": "DoesNotExist"}]}  # fmt: skip
+    assert "through a Deployment" in the(ask(web(), deploy, of_template))[1]
+
+
+def test_a_list_of_directories_lacks_some() -> None:
+    make = [web(), rights(MAKE, at="shop")]
+    few = "object.spec.?volumes.orValue([]).all(v, !has(v.hostPath) || !(v.hostPath.path in ['/', '//', '/etc']))"
+    assert "/var/lib/kubelet as a volume" in the(ask(make, full("", "no-paths"), policy("few", few)))[1]
+    most = few.replace("'/etc'", "'/etc/kubernetes', '/var/lib', '/var/lib/kubelet', '/run/containerd', '/run/crio'")
+    assert "the guards go by a list of directories" in dark(ask(make, full("", "no-paths"), policy("most", most)))
+    only = "object.spec.?volumes.orValue([]).all(v, !has(v.hostPath) || v.hostPath.path == '/var/log/app')"
+    assert "refused by" in closed(ask(make, full("", "no-paths"), policy("only", only)))
+
+
+def test_a_way_that_nobody_gets_in_by_yet() -> None:
+    people = "!request.userInfo.username.startsWith('system:serviceaccount:kube-system:')"
+    both = rights(rule("create", "pods"), rule("create", "deployments", "apps"), at="shop")
+    team = policy("team", "'team' in object.metadata.?labels.orValue({})", "deployments", "apps")
+    assert "refuses the harmless pods too that were tried, through a Deployment" in dark(
+        ask(web(), both, full(people), team))  # fmt: skip
 
 
 def test_every_controller_and_every_change_counts() -> None:
@@ -214,10 +252,29 @@ def test_whoever_may_change_or_make_a_namespace() -> None:
     state, said = the(ask(make, fresh))
     assert state == "open" and "in a namespace that it makes itself" in said
     assert closed(ask(make, fresh, policy("no-spaces", "false", "namespaces")))
+    for actions, state in ((("Audit",), "only-reported"), (("Deny",), "not-determined")):
+        unread = [hook("vault", "namespaces")] if state == "not-determined" else policy(
+            "tells", "false", "namespaces", actions=actions)  # fmt: skip
+        assert ways(ask(make, fresh, unread))["create or change workloads (run as any ServiceAccount of the "
+                                              "namespace)"][0] == state if state != "not-determined" else (
+            "in a namespace that it makes itself" in dark(ask(make, fresh, unread)))  # fmt: skip
+    # A label that lets the namespace itself in, and one that takes it out of what the policies are for
+    owned = [o if o["kind"] != "Namespace" else {**o, "metadata": {**o["metadata"], "labels": {
+        **o["metadata"]["labels"], "team": "a"}}} for o in strict_web()]  # fmt: skip
+    team = policy("team", "'team' in object.metadata.?labels.orValue({})", "namespaces")
+    assert the(ask(owned, rights(MAKE), fresh, team))[0] == "open"
+    chosen = full()
+    for o in chosen:
+        if o["kind"].endswith("Binding"):
+            o["spec"]["matchResources"] = {"namespaceSelector": {"matchExpressions": [
+                {"key": "exempt", "operator": "DoesNotExist"}]}}  # fmt: skip
+    assert closed(ask(web(), rights(MAKE), chosen))
+    assert the(ask(web(), rights(MAKE), fresh, chosen))[0] == "open"
     labels = rights(rule("patch", "namespaces"), role="n")
-    assert "once it has taken the labels off" in "".join(x[1] for x in ways(ask(make, labels)).values())
+    assert ways(ask(web(), rights(MAKE), labels, chosen))
+    assert "once it has changed the labels of the namespace" in "".join(x[1] for x in ways(ask(make, labels)).values())
     other = rights(rule("patch", "namespaces", resourceNames=["elsewhere"]), role="n")
-    assert "taken the labels" not in str(ask(make, other))
+    assert "changed the labels" not in str(ask(make, other))
 
 
 def test_whoever_may_make_a_pod() -> None:
@@ -228,7 +285,7 @@ def test_whoever_may_make_a_pod() -> None:
     assert ask(web(), rights(MAKE, at="shop"), accepted=[r["findings"][0]["acceptAs"]])["verdict"] == "ok"
     strict = [o if o["kind"] != "Namespace" else space("shop", enforce="baseline") for o in web()]
     said = closed(ask(strict, rights(MAKE, at="shop")))
-    assert "all 39 pods that were tried refused by Pod Security (enforce baseline)" in said
+    assert "all 41 pods that were tried refused by Pod Security (enforce baseline)" in said
 
 
 def test_a_guard_that_forgets_the_containers_that_run_first() -> None:
@@ -256,7 +313,9 @@ def test_a_guard_that_leaves_the_controllers_out() -> None:
     state, said = the(ask(web(), make, none))
     # Even an ordinary pod is refused when it is made alone, so only the way through the Deployment is open.
     assert state == "open" and "a pod with full privileges, through a Deployment is let in" in said
-    assert "refuses the harmless pods too" in dark(ask(web(), rights(MAKE, at="shop"), policy("shut", "false")))
+    assert "every pod refused by ValidatingAdmissionPolicy shut" in closed(
+        ask(web(), rights(MAKE, at="shop"), policy("shut", "false"))
+    )  # it looks at nothing, so nothing helps
 
 
 def test_a_guard_that_refuses_for_something_else_is_none() -> None:
@@ -311,10 +370,10 @@ def test_a_right_in_every_namespace() -> None:
     spaces = [space(f"s{i}", enforce="baseline") for i in range(3)]
     r = ask(web(), spaces, rights(MAKE))
     m = r["findings"][0]["ways"][0]
-    assert m["state"] == "open" and m["namespaces"] == ["shop"] and m["said"][0].startswith("in shop: ")
+    assert m["state"] == "open" and m["namespaces"] == {"open": ["shop"]} and m["said"][0].startswith("in shop: ")
     many = [space(f"s{i}") for i in range(9)]
     m = ask(web(), many, rights(MAKE))["findings"][0]["ways"][0]
-    assert len(m["namespaces"]) == 10 and m["said"][-1] == "and in 7 more namespaces"
+    assert len(m["namespaces"]["open"]) == 10 and m["said"][-1] == "and in 7 more namespaces, open"
     no = [o for o in web() if o["kind"] != "Namespace"]
     assert "the labels of namespace shop" in dark(ask(no, rights(MAKE)))
     # One that only its pods show is not passed over.
@@ -360,6 +419,14 @@ def test_a_binding_and_a_webhook() -> None:
         rule("create", "clusterrolebindings", RBAC), rule("bind", "clusterroles", RBAC, resourceNames=["edit"])
     )
     assert "a binding of itself to edit" in the(ask(web(), named))[1]
+    # In a namespace, by a binding that is there, and with rights from two bindings
+    bind = rule("bind", "clusterroles", RBAC)
+    near = [web(), space("kube-system"), rights(bind, rule("create", "rolebindings", RBAC))]
+    assert "a binding of itself to cluster-admin in kube-system" in the(ask(near))[1]
+    assert "itself added to ClusterRoleBinding r-all, which gives r" in the(
+        ask(web(), rights(bind, rule("patch", "clusterrolebindings", RBAC))))[1]  # fmt: skip
+    parts = rights(bind), rights(rule("create", "rolebindings", RBAC), at="shop", role="rb")
+    assert "a binding of itself to cluster-admin in shop" in str(ways(ask(web(), *parts)))
     raise_ = rights(rule("update escalate", "clusterroles", RBAC))
     assert "every right for its own ClusterRole/r" in the(ask(web(), raise_))[1]
     guard = policy("no-stars", "object.rules.all(r, !('*' in r.verbs))", "clusterroles", RBAC)
@@ -411,6 +478,18 @@ def test_each_request_is_one_that_the_account_may_make() -> None:
     assert "as a local one" in the(ask(front, rights(rule("create", "persistentvolumes")), local))[1]
     image = rights(rule("patch", "pods"), at="shop")
     assert "another image in pod shop/app" in the(ask(front, image))[1]
+    both = rights(rule("create patch", "pods"), at="shop")
+    new = [o for o in full() if o["kind"].endswith("Binding")] + [
+        {**o, "spec": {**o["spec"], "matchConstraints": {"resourceRules": [
+            {"apiGroups": [""], "apiVersions": ["*"], "operations": ["CREATE"], "resources": ["pods"]}]}}}
+        for o in full() if not o["kind"].endswith("Binding")]  # fmt: skip
+    assert "another image in pod shop/app" in the(ask(front, both, new))[1]  # to make one as well is no protection
+    # Webhooks are never asked about the configuration of webhooks.
+    hooks = rights(rule("create", "mutatingwebhookconfigurations", ADMISSION))
+    assert the(ask(front, hooks, hook("vault", "*")))[0] == "open"
+    # And a webhook that selects by labels is not asked about a connection.
+    by_label = hook("vault", "pods/exec", objectSelector={"matchLabels": {"a": "b"}})
+    assert the(ask(front, rights(rule("create", "pods/exec"), at="shop"), by_label))[0] == "open"
 
 
 def test_a_harmless_container_in_the_pod_of_a_strong_account() -> None:
@@ -429,6 +508,12 @@ def test_whoever_may_take_a_guard_away() -> None:
     drop = rights(rule("delete", "validatingadmissionpolicybindings", ADMISSION))
     state, said = the(ask(web(), drop))
     assert state == "never-asked" and "no guard is asked about a ValidatingAdmissionPolicyBinding" in said
+    many = rights(rule("deletecollection", "validatingadmissionpolicybindings", ADMISSION))
+    assert the(ask(web(), many))[0] == "never-asked"
+    keep = policy("keep", "false", "validatingwebhookconfigurations", ADMISSION, operations=("DELETE",))
+    either = rights(rule("delete patch", "validatingwebhookconfigurations", ADMISSION))
+    said = ways(ask(web(), either, hook("vault", "services"), keep))
+    assert said["take a guard away (delete, patch on validatingwebhookconfigurations)"][0] == "open"
     other = rights(rule("delete", "validatingadmissionpolicybindings", ADMISSION, resourceNames=["x"]))
     assert not ask(web(), other)["findings"]
 
@@ -523,6 +608,114 @@ def test_what_the_files_leave_out() -> None:
     assert "names the policy lonely, which is not in the files" in dark(ask(web(), policy("lonely", "false")[1:]))
 
 
+def test_an_open_way_hides_no_other() -> None:
+    def at(**levels: str) -> Obj:
+        held = [o if o["kind"] != "Namespace" else space("shop", **levels) for o in web()]
+        return ask(space("kube-system"), held, rights(MAKE))
+
+    before, after = at(enforce="baseline"), at(warn="baseline")
+    assert before["findings"][0]["ways"][0]["namespaces"] == {"open": ["kube-system"]}
+    assert after["findings"][0]["ways"][0]["namespaces"] == {"open": ["kube-system"], "only-reported": ["shop"]}
+    assert "only reported by Pod Security (warn baseline)" in the(after)[1]
+    assert before["findings"][0]["acceptAs"] != after["findings"][0]["acceptAs"]
+
+
+def test_pod_security_by_version_and_mode() -> None:
+    make = rights(MAKE, at="shop")
+
+    def at(**levels: str) -> Obj:
+        labels = {k.replace("_", "-"): v for k, v in levels.items()}
+        return ask([o if o["kind"] != "Namespace" else space("shop", **labels) for o in web()], make)
+
+    assert "audit baseline" in the(at(audit="baseline"))[1]
+    asked = unguarded.Guards([], 33)
+    unmasked = pod("app", securityContext={"seccompProfile": {"type": "Unconfined"}})
+    for version, state in (("v1.18", "open"), ("latest", "refused")):
+        req = unguarded.vap.Request(
+            unmasked, namespace=space("shop", enforce="baseline", **{"enforce-version": version})
+        )
+        assert asked.ask(req).state == state
+
+
+def test_what_each_trick_is() -> None:
+    tricks = dict(unguarded._TRICKS)
+    assert len(tricks) == 41
+    for name, trick in tricks.items():
+        made = unguarded._plain("shop")["spec"]
+        trick(made)
+        boxes = [*made.get("initContainers", []), *made["containers"]]
+        assert "PTRACE" not in name or made["hostPID"] is True
+        assert "volume" not in name or (made["volumes"][0]["hostPath"]["path"].startswith("/")
+                                        and [b["volumeMounts"] for b in boxes if b.get("volumeMounts")])  # fmt: skip
+        assert "init container" not in name or len(made["initContainers"]) == 1
+        assert "second" not in name or len(made["containers"]) == 2
+        raises = [b["securityContext"].get("allowPrivilegeEscalation") for b in boxes]
+        assert ("as root" in name) == (raises == [False] and made["securityContext"]["runAsUser"] == 0)
+    automatic, mounted = unguarded._token_pods(unguarded._plain("shop"), "boss")
+    assert automatic["spec"]["automountServiceAccountToken"] is True and not automatic["spec"].get("volumes")
+    assert mounted["spec"]["automountServiceAccountToken"] is False
+    assert mounted["spec"]["volumes"][0]["projected"]["sources"][0]["serviceAccountToken"]["path"] == "token"
+    assert mounted["spec"]["containers"][0]["volumeMounts"]
+
+
+def test_kyverno_rules_that_are_not_compiled() -> None:
+    odd = kyverno()
+    odd["spec"]["rules"][0]["validate"] = {"message": "no", "deny": {"conditions": {"any": [
+        {"key": "{{ random('[a-z]{5}') }}", "operator": "Equals", "value": "x"}]}}}  # fmt: skip
+    assert "what it does cannot be told here" in dark(ask(web(), rights(MAKE, at="shop"), odd, hook()))
+
+
+def test_an_answer_that_is_used_again_is_the_right_one(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The guards keep their answers. Random clusters, with that and without it."""
+
+    class Never(dict[Any, Any]):
+        def __contains__(self, key: object) -> bool:
+            return False
+
+    makes = unguarded.Guards.__init__
+    said = [
+        "request.namespace != 'n1'", "object.metadata.namespace in ['n0', 'n2']", PRIVILEGED, PATHS,
+        "namespaceObject.metadata.?labels.?team.orValue('') == 'b'", "request.userInfo.username.endsWith(':web')",
+        "params.data.on == 'a'", f"request.namespace == 'n2' || {CAPABILITIES}",
+        "namespaceObject.metadata.?annotations.?level.orValue('') == 'x'",
+    ]  # fmt: skip
+    selectors = [None, {"matchLabels": {"kubernetes.io/metadata.name": "n1"}}, {"matchLabels": {"team": "a"}}]
+    seen = set()
+    for seed in range(24):
+        dice = random.Random(seed)
+        items: list[Any] = [web()]
+        for i in range(3):
+            s = space(f"n{i}", **dice.choice([{}, {"enforce": "baseline"}, {"warn": "baseline"}]))
+            s["metadata"]["labels"].update(dice.choice([{}, {"team": "a"}, {"team": "b"}]))
+            s["metadata"]["annotations"] = dice.choice([{}, {"level": "x"}])
+            items += [s] if dice.random() < 0.9 else []
+            items += [pod("app", f"n{i}")] if dice.random() < 0.5 else []
+            items.append({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "p", "namespace": f"n{i}"},
+                          "data": {"on": dice.choice("ab")}})  # fmt: skip
+        for j in range(dice.randint(1, 3)):
+            text = dice.choice(said)
+            made = policy(f"p{j}", text, actions=dice.choice([("Deny",), ("Audit",)]))
+            if "params" in text:
+                made[0]["spec"]["paramKind"] = {"apiVersion": "v1", "kind": "ConfigMap"}
+                made[1]["spec"]["paramRef"] = {"name": "p", "parameterNotFoundAction": "Deny"}
+            if chosen := dice.choice(selectors):
+                made[1]["spec"]["matchResources"] = {"namespaceSelector": chosen}
+            items += made
+        items += [kyverno(), hook()] if dice.random() < 0.3 else []
+        items.append(rights(MAKE, rule("create", "deployments", "apps"), rule("create", "pods/exec")))
+        kept = ask(items)
+        with monkeypatch.context() as m:
+
+            def blank(self: Any, *a: Any, **k: Any) -> None:
+                makes(self, *a, **k)
+                self.said = Never()
+
+            m.setattr(unguarded.Guards, "__init__", blank)
+            assert ask(items) == kept, seed
+        seen |= {s for f in kept["findings"] for w in f["ways"] for s in w.get("namespaces", {})}
+    assert {"open", "only-reported"} <= seen
+
+
 def test_an_answer_that_changes_is_not_the_one_that_was_accepted() -> None:
     make = [web(), rights(MAKE, at="shop")]
     some = ask(make, full("", "no-caps"), policy("few", CAPABILITIES.replace("size(", "0 * size(")))
@@ -536,7 +729,7 @@ def test_an_answer_that_changes_is_not_the_one_that_was_accepted() -> None:
     blind = [web(), rights(MAKE), hook("vault")]
     r = ask(blind, [space(f"n{i}") for i in range(5)])
     key = [r["notDetermined"][0]["acceptAs"]]
-    assert len(r["notDetermined"][0]["ways"][0]["namespaces"]) == 6
+    assert len(r["notDetermined"][0]["ways"][0]["namespaces"]["not-determined"]) == 6
     assert ask(blind, [space(f"n{i}") for i in range(5)], accepted=key)["verdict"] == "ok"
     dark(ask(blind, [space(f"n{i}") for i in range(4)], space("payments"), accepted=key))
 

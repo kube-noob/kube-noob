@@ -2282,7 +2282,7 @@ MEDIUM Deployment/shop/ci, reached by internet (public load balancer): no guard 
   OPEN: create or change workloads (run as any ServiceAccount of the namespace) in build
     a pod with full privileges in an init container is let in
   refused: create or change workloads (run as any ServiceAccount of the namespace) in shop
-    all 39 pods that were tried refused by Pod Security (enforce baseline)
+    all 41 pods that were tried refused by Pod Security (enforce baseline)
 ```
 
 - It writes the requests that somebody there would make, as far as the account's roles allow: pods that take their node in

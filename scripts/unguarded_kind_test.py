@@ -77,7 +77,7 @@ ACCOUNTS: dict[str, tuple[list[Obj], list[str]]] = {
     "adder": ([rule("patch update", "pods/ephemeralcontainers")], ["strict"]),
     "attacher": ([rule("create", "pods/attach")], ["full"]),
     "caller": ([rule("get", "services/proxy pods/proxy")], ["shop"]),
-    "imager": ([rule("get patch", "pods")], ["bare"]),
+    "imager": ([rule("get patch update", "pods")], ["bare"]),
     "unguard": ([rule("delete", "validatingadmissionpolicybindings", ADMISSION)], []),
     "unhook": ([rule("delete", "validatingwebhookconfigurations", ADMISSION)], []),
     "raiser": ([rule("update escalate", "clusterroles", RBAC)], []),
@@ -138,6 +138,12 @@ def guards() -> list[Obj]:
         # It selects by a label, and what is sent to open a terminal has none.
         *by_label(policy("no-terminal", ["pods/attach"], "false", operations=("CONNECT",))),
         *policy("no-stars", ["clusterroles"], "!object.rules.exists(r, '*' in r.verbs)", group=RBAC),
+        *policy("keep-hooks", ["validatingwebhookconfigurations"], "false", group=ADMISSION, operations=("DELETE",)),
+        {"apiVersion": f"{ADMISSION}/v1", "kind": "ValidatingWebhookConfiguration", "metadata": {"name": "nothing"},
+         "webhooks": [{"name": "nothing.example.com", "clientConfig": {"url": "https://nothing.example.com"},
+                       "sideEffects": "None", "admissionReviewVersions": ["v1"], "failurePolicy": "Fail", "rules": [{
+                           "apiGroups": [ADMISSION], "apiVersions": ["*"], "operations": ["*"],
+                           "resources": ["*"]}]}]},
         *policy("no-kubelet", ["nodes/proxy"], "false", operations=("CONNECT",)),
     ]  # fmt: skip
 
@@ -295,9 +301,9 @@ def main() -> int:
             got = [m for m in ways.values() if m["state"] == state]
             expect(f"{name} has a way that is {state}", bool(got), ways)
             if where_ is not None:
-                spaces = sorted(s for m in got for s in m["namespaces"])
+                spaces = sorted(s for m in got for s in m["namespaces"].get(state, []))
                 expect(f"{name}: in {where_}", spaces == where_, spaces)
-        for name in ("strict-maker", "full-maker", "binder", "raiser", "kubelet"):
+        for name in ("strict-maker", "full-maker", "binder", "raiser", "unhook", "kubelet"):
             expect(f"{name} is stopped", f"Deployment/shop/{name}" not in found, found.get(f"Deployment/shop/{name}"))
         old = found.get("Deployment/shop/old", {})
         expect("the old one runs on", [m["state"] for m in old.values()] == ["refused-but-running"], old)
