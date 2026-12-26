@@ -4655,6 +4655,11 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         action="store_true",
         help="you checked that the logs hold the requests of every API server; each writes its own",
     )
+    prg.add_argument(
+        "--narrow",
+        action="store_true",
+        help="write what an account holds in every namespace for those alone in which it used it",
+    )
     prg.add_argument("--output-dir", help="write the new rights, the commands and the way back into this new folder")
     prg.add_argument("--accept", action="append", default=[], metavar="KEY", help="one that is meant to be so; repeat")
 
@@ -10488,12 +10493,11 @@ def _posture_rights(a: argparse.Namespace, fmt: str) -> int:
     files = [(name, load_documents(text)) for name, text in _yaml_files(a.file)]
     refuse_if_no_objects([d for _, docs in files for d in docs])
     trail = smallest.read_log(line for f in a.audit_log for line in _lines(f))
-    report = smallest.report(files, trail, only, a.days, a.every_api_server, a.accept)
-    out = smallest.written(report) if target is not None else {}
+    report, out = smallest.report(files, trail, only, a.days, a.every_api_server, a.accept, a.narrow)
     if target is not None and out:
         target.mkdir(parents=True, exist_ok=True)
         for name, body in out.items():
-            (target / name).write_text(body, encoding="utf-8")
+            (target / name).write_text(body, encoding="utf-8", errors="replace")
     report["written"] = [str(target / name) for name in out] if target is not None else []
     _tprint(smallest.text(report)) if a.format == "text" else _emit(report, fmt)
     return smallest.exit_code(report)

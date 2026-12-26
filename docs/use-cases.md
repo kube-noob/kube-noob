@@ -2367,18 +2367,25 @@ not determined:
     CronJob/shop/month-end did not run while the log was written
 ```
 
-The folder has three files: `1-new-rights.yaml` with the new roles, `2-take-away.sh` with the commands that end the old
-bindings, and `3-way-back.yaml`, which gives the old rights again. Nothing is changed until you run them. Then watch the
-log for refusals of the account.
+The folder has three files: `1-new-rights.yaml` with the new roles, `2-take-away.sh`, which ends the old bindings once
+the new ones are there and leaves alone what was changed since the export, and `3-way-back.yaml`, which gives the old
+rights again. Nothing is changed until you run them. Then watch the log for refusals of the account.
 
 - Some rights are used and no request shows it, and a role made from a log alone breaks there. `use` of a
-  SecurityContextConstraints, `bind`, `escalate` and an owner's `finalizers` stay if the account holds them. `create` is
-  added where an apply made something new, and beside `get` for a command in a pod. The metrics of a kubelet are kept
-  where the log shows that the kubelet asked about them, or where it does not say.
+  SecurityContextConstraints, `bind`, `escalate`, an owner's `finalizers` and parts that no client asks for, such as
+  `imagestreams/layers`, stay if the account holds them. `create` is added where an apply made something new, and beside
+  `get` for a command in a pod. The metrics of a kubelet are kept unless the log shows whom the kubelets asked about.
+- Many audit policies leave out Events and Leases. A kind for which nobody's request is in the log is taken for left
+  out, and rights on it are kept. Without its Lease a controller cannot become the leader.
 - An account that writes roles or bindings has to hold everything that it gives, so nothing is proposed for it.
 - The answer for an account is "not determined", and nothing is written, when the log is shorter than `--days` (7), when
-  a workload of it did not start in that time or a CronJob did not run, when a role is not in the files, or when the
-  account did something that the files do not allow.
+  a workload of it did not start in that time with an hour after it or a CronJob did not run, when a role is not in the
+  files, when it asked about its own rights and the log does not hold which, or when it did something that the files do
+  not allow.
+- What an account holds in every namespace and used in some is told, and `--narrow` writes it for those alone. That
+  breaks a program that works in each new namespace.
+- Rights that everybody in a namespace or in the cluster has by a group are findings of their own when they are
+  dangerous: no log says who needs them.
 - Accounts in `kube-*`, `openshift-*` and other namespaces of the platform are only counted. Name one with `--for`.
 - A binding that Helm, an operator, Argo CD or Flux wrote is named with its writer, who would put it back.
 

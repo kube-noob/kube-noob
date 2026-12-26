@@ -145,6 +145,18 @@ def refused(lines: list[str], since: datetime) -> list[str]:
     return out
 
 
+def judge(home: Path, lines: list[str], *more: str) -> tuple[int, Obj]:
+    (home / "audit.log").write_text("\n".join(lines), encoding="utf-8")
+    (home / "export.yaml").write_text(run(KUBECTL, "get", KINDS, "-A", "-o", "yaml"), encoding="utf-8")
+    mine = [x for name in [*(f"work/{w}" for w in WORKERS), *PARTS] for x in ("--for", name)]
+    line = [KUBE_NOOB, "--format", "json", "posture", "rights", "-f", str(home / "export.yaml"), "--audit-log",
+            str(home / "audit.log"), "--days", "0", "--every-api-server", *mine, *more]  # fmt: skip
+    p = subprocess.run(line, capture_output=True, text=True, timeout=300, check=False)
+    if p.returncode not in (0, 1, 5):
+        raise RuntimeError(f"posture rights exited {p.returncode}: {p.stderr[-2000:]}")
+    return p.returncode, json.loads(p.stdout)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
     parser.add_argument("--image", required=True)
@@ -172,28 +184,21 @@ def main() -> int:
         work = Work(Lab(home))
         work.round()
         time.sleep(4)
-        (home / "audit.log").write_text("\n".join(log()), encoding="utf-8")
-        (home / "export.yaml").write_text(run(KUBECTL, "get", KINDS, "-A", "-o", "yaml"), encoding="utf-8")
         out = home / "smaller"
-        mine = [x for name in [*(f"work/{w}" for w in WORKERS), *PARTS] for x in ("--for", name)]
-        line = [KUBE_NOOB, "--format", "json", "posture", "rights", "-f", str(home / "export.yaml"), "--audit-log",
-                str(home / "audit.log"), "--days", "0", "--every-api-server", "--output-dir", str(out),
-                *mine]  # fmt: skip
-        p = subprocess.run(line, capture_output=True, text=True, timeout=300, check=False)
-        r = json.loads(p.stdout)
+        code, r = judge(home, log(), "--output-dir", str(out))
         for x in r["accounts"]:
             print(f"{x['account']}: {x['state']}, holds {x['holds']}, used {x['used']}, waits {x['waits']}")
             for n in x["needs"]:
                 what = n.get("path") or f"{n['resource']} {n.get('name', '')}"
                 print(f"    {n['verb']} {what} in {n['namespace'] or 'all'}: {n['why']}", flush=True)
         states = {x["account"]: x["state"] for x in r["accounts"]}
-        say("it finds rights that nobody uses", p.returncode == 1, p.stderr[-2000:])
+        say("it finds rights that nobody uses", code == 1, r["notDetermined"])
         want = {**{f"work/{w}": "ready" for w in WORKERS}, "work/giver": "wait"}
         say("each worker has a smaller role, and who gives rights has none",
             {k: v for k, v in states.items() if k.startswith("work/")} == want, states)  # fmt: skip
         say(
             "the parts of the cluster are judged",
-            all(states.get(x) in ("ready", "small") for x in PARTS),
+            all(states.get(x) in ("ready", "small", "wide") for x in PARTS),
             r["notDetermined"],
         )
 
@@ -206,6 +211,13 @@ def main() -> int:
         time.sleep(4)
         no = refused(log(), since)
         say("everything does its work with the smaller rights, and nothing was refused", not no, no[:20])
+        # Asked again, by the log since then: what it wrote is what they use.
+        again = [x for x in log() if datetime.fromisoformat(
+            json.loads(x)["requestReceivedTimestamp"].replace("Z", "+00:00")) >= since]  # fmt: skip
+        _, r = judge(home, again)
+        left = {x["account"]: (x["state"], x["unused"][:5]) for x in r["accounts"] if x["account"].startswith("work/")}
+        say("asked again, it takes nothing away from the workers",
+            {k for k, v in left.items() if v[0] not in ("small", "wide")} == {"work/giver"}, left)  # fmt: skip
         gone = {
             "work/reporter": ("get", "secrets", "-A"), "work/applier": ("create", "deployments.apps", "-n", "work"),
             "work/scraper": ("list", "secrets", "-A"), "work/runner": ("get", "secrets", "-n", "work"),
