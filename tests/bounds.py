@@ -43,6 +43,10 @@ The environment enters twice, because the two things that go wrong on a shared r
 
 So: `ceiling = honest x slack x SLOWDOWN + STALL_ALLOWANCE`, clamped into `[MIN_CEILING, MAX_CEILING]`.
 
+The allowance was not enough on 2026-12-26: 0.2 s of work took 3.09 s against 3.00 s. So `bounded` also asks how much
+processor time the block took. A regression of the kinds below does more work and shows there; a runner that stops the
+process does not.
+
 Both environment terms are read once, at import, from the environment and from whether a coverage tracer is
 loaded. They are frozen into module constants, so no fixture, no `monkeypatch` and no test ordering can change
 what a later test's ceiling is -- a calibration loop would have given a ceiling that depended on what else the
@@ -241,6 +245,17 @@ def _environment() -> str:
     )
 
 
+def _worked() -> float:
+    """The processor time of this process and of the ones it started and waited for. It stands still while a shared
+    runner runs something else, which the clock on the wall does not."""
+    return sum(os.times()[:4])
+
+
+#: A block over its ceiling by the clock and not by the work it did was held up, and not slow. For longer than this
+#: it is a wait that ignores its end or a hang, which does no work either.
+LONGEST_STALL = 20.0
+
+
 @contextmanager
 def bounded(shape: Shape, *, honest_seconds: float, guards: str) -> Iterator[None]:
     """Fail if the block takes long enough to mean ``shape``'s regression, and not before.
@@ -259,11 +274,11 @@ def bounded(shape: Shape, *, honest_seconds: float, guards: str) -> Iterator[Non
             f"{_environment()}. Drop the clock and rely on this block's deterministic assertions, or keep a "
             f"strict assertion and say in the test why it is safe -- do not loosen this one until it passes."
         )
-    start = time.perf_counter()
+    start, worked = time.perf_counter(), _worked()
     yield
-    elapsed = time.perf_counter() - start
+    elapsed, worked = time.perf_counter() - start, _worked() - worked
     _report(_caller(), shape.name, elapsed, ceiling)
-    if elapsed >= ceiling:
+    if elapsed >= ceiling and (worked >= ceiling or elapsed >= ceiling + LONGEST_STALL):
         asked = derived_ceiling(shape, honest_seconds)
         capped = (
             f" The shape asked for {asked:.1f}s and `MAX_CEILING_SECONDS` capped it at {ceiling:.2f}s, so the cap "
@@ -273,7 +288,8 @@ def bounded(shape: Shape, *, honest_seconds: float, guards: str) -> Iterator[Non
             else f" The headroom above the honest time is {ceiling - honest_seconds * shape.slack * SLOWDOWN:.2f}s."
         )
         raise AssertionError(
-            f"{elapsed:.2f}s, over a ceiling of {ceiling:.2f}s. This assertion guards {guards}; the shape is "
+            f"{elapsed:.2f}s ({worked:.2f}s of it at work), over a ceiling of {ceiling:.2f}s. "
+            f"This assertion guards {guards}; the shape is "
             f"{shape.name}, so it is written to catch {shape.regression}. The ceiling is {honest_seconds:.3f}s "
             f"measured honest x{shape.slack:.1f} ({_environment()}).{capped} At {elapsed:.2f}s the work has "
             f"regressed by at least {elapsed / max(honest_seconds, 1e-9):.0f}x, or this machine is more loaded "

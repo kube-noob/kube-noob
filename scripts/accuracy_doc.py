@@ -28,8 +28,9 @@ ROOT = Path(__file__).resolve().parent.parent
 RECORD = ROOT / "docs" / "accuracy-record.json"
 PAGE = ROOT / "docs" / "accuracy.md"
 REPO = "kube-noob/kube-noob"
-#: The predictions ran in e2e-kind before they had a job of their own.
-_JOB = re.compile(r"(?:e2e|predict|change)-kind \(.*Kubernetes (\d+\.\d+)\)\Z")
+#: The predictions ran in e2e-kind before they had a job of their own. In next-kubernetes the version stands at the end:
+#: one that is out counts here, and a candidate of it does not.
+_JOB = re.compile(r"(?:e2e|predict|change)-kind (?:\(.*Kubernetes (?=\d+\.\d+\)\Z)|on v(?=\d+\.\d+\.\d+\Z))(\d+\.\d+)")
 _LINE = re.compile(r"^\S+Z (ok  |FAIL) ([a-z][a-z-]+): (.*)$")
 
 #: Every prediction there is, by its case in the scripts, and what it asks in words.
@@ -283,6 +284,9 @@ def page(record: list[dict[str, Any]]) -> str:
         f"**{len({c for c, _ in latest})} different predictions**, each on Kubernetes {', '.join(versions)}: "
         f"{held} of {len(latest)} hold today. The record covers {runs} CI runs. Making the same prediction again "
         "guards against a regression; it is not evidence that other commands are predicted right.",
+        "",
+        "Every week the same predictions are made on the Kubernetes after these, from its first alpha on: "
+        f"[the latest runs](https://github.com/{REPO}/actions/workflows/next-kubernetes.yml).",
         "",
     ]
     for _, title, cases in KINDS:
