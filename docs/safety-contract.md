@@ -332,6 +332,7 @@ Where it is applied (found in the code):
 - `kube_noob/cli.py` `_policy_test` calls `sanitize.one_line`
 - `kube_noob/cli.py` `_policy_verify_images` calls `sanitize.one_line`
 - `kube_noob/cli.py` `_posture_drift` calls `sanitize.defuse_workflow_commands`
+- `kube_noob/cli.py` `_posture_queries` calls `sanitize.loads_bounded`
 - `kube_noob/cli.py` `_unexpected` calls `sanitize.one_line`
 - `kube_noob/cli.py` `_unexpected` calls `sanitize.yaml_problem`
 - `kube_noob/cli.py` `_vuln_cmd` calls `sanitize.one_line`

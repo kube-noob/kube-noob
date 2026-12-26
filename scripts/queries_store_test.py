@@ -75,7 +75,7 @@ def close() -> list[Obj]:
     for r in found:
         hit = next(e for e in events if r.on(detections._Line(e, whole=True)))
         for path in sorted({str(x[1]) for x in queries._leaves(r.part.tree)} if r.part else ()):
-            for turn in (lambda v: f"x{v}", lambda v: f"{v}x", lambda v: f"{v}/x", str.upper):
+            for turn in (lambda v: f"x{v}", lambda v: f"{v}x", lambda v: f"{v}/x", str.upper, lambda v: f"\x03{v}"):
                 new = json.loads(json.dumps(hit))
                 if change(new, queries._steps(path), turn):
                     out.append(new)

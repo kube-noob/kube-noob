@@ -22,6 +22,7 @@ import yaml
 
 from kube_noob import detections as sigma
 from kube_noob import re2
+from kube_noob.errors import ConfigError
 from kube_noob.yamlio import Document
 
 Obj = dict[str, Any]
@@ -43,7 +44,8 @@ _LONG = ("requestURI", "userAgent")
 _TIMES = {"requestReceivedTimestamp": "date"}
 _WORD = re.compile(r"[A-Za-z0-9_.:-]{4,}")
 _PLAIN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
-_SEP = "\\x1f"
+#: What stands around each value of a list in a label, and any text within one value
+_FROM, _TO, _IN = "\\x02", "\\x03", "[^\\x02\\x03]"
 
 
 class Cannot(Exception):
@@ -125,20 +127,19 @@ def _leaves(tree: Tree) -> Iterator[Tree]:
 # ------------------------------------------------------------------------------------------------- Loki
 
 
-def _go(c: int) -> str:
+def _go(c: int, some: str = ".") -> str:
     """One character in a regular expression of Go, in a text between backticks."""
-    if c == -2:
-        return ".*"
-    if c == -1:
-        return "."
+    if c < 0:
+        return f"{some}*" if c == -2 else some
     ch = chr(c)
     return ch if ch.isalnum() and c < 128 else f"\\x{{{c:x}}}" if c < 32 or c > 126 or ch == "`" else (
         ch if ch in " _-/:,=%&@~#<>;!\"'" else f"\\{ch}")  # fmt: skip
 
 
 def _way(steps: Sequence[str], name: str) -> str:
-    """The templates that go down one path, and write each value that is there between two separators. A whole number
-    is written as one: Go has 1000650000, a user of OpenShift, as 1.00065e+09."""
+    """The templates that go down one path, and write each value that is there between two marks, which are taken out
+    of the values: whoever sends the request would hide in one that has them. A whole number is written as one: Go has
+    1000650000, a user of OpenShift, as 1.00065e+09."""
     listed, mapped = ('eq (printf "%.1s" (printf "%T" .)) "["', 'eq (printf "%.1s" (printf "%T" .)) "m"')
     out = ""
     for i, step in enumerate(steps):
@@ -149,9 +150,10 @@ def _way(steps: Sequence[str], name: str) -> str:
                 )  # fmt: skip
     last = f"{name}{len(steps)}"
     return (f'{out}{{{{define "{last}"}}}}{{{{if {listed}}}}}{{{{range .}}}}{{{{template "{last}" .}}}}{{{{end}}}}'
-            f'{{{{else if ne (printf "%T" .) "<nil>"}}}}{{{{"{_SEP}"}}}}{{{{if ne (printf "%T" .) "float64"}}}}'
-            '{{.}}{{else if eq (printf "%f" .) (printf "%.0f.000000" .)}}{{printf "%.0f" .}}{{else}}{{.}}{{end}}'
-            f'{{{{"{_SEP}"}}}}{{{{end}}}}{{{{end}}}}')  # fmt: skip
+            f'{{{{else if ne (printf "%T" .) "<nil>"}}}}{{{{"{_FROM}"}}}}{{{{if eq (printf "%T" .) "string"}}}}'
+            f'{{{{regexReplaceAll "[{_FROM}{_TO}]" . "\\x01"}}}}{{{{else if ne (printf "%T" .) "float64"}}}}{{{{.}}}}'
+            '{{else if eq (printf "%f" .) (printf "%.0f.000000" .)}}{{printf "%.0f" .}}{{else}}{{.}}{{end}}'
+            f'{{{{"{_TO}"}}}}{{{{end}}}}{{{{end}}}}')  # fmt: skip
 
 
 _SIGNS = {"lt": ("<", ">="), "lte": ("<=", ">"), "gt": (">", "<="), "gte": (">=", "<")}
@@ -260,9 +262,9 @@ class _Loki:
                 return gone if no else there
             empty = not pieces
             fold = "i" if "cased" not in how and _has_case(pieces) else ""
-            text = "".join(map(_go, pieces))
+            text = "".join(_go(c, _IN if many else ".") for c in pieces)
             # Loki takes `a|b` and `a.*` on a label for any text with an `a` in it, unless both ends are written.
-            text = f"(?{fold}s)^(?:.*{_SEP}{text}{_SEP}.*)$" if many else f"(?{fold}s)^(?:{text})$"
+            text = f"(?{fold}s)^(?:.*{_FROM}(?:{text}){_TO}.*)$" if many else f"(?{fold}s)^(?:{text})$"
         test = f"{label}{'!~' if no else '=~'}`{text}`"
         if empty and not many:  # a field that is not there is an empty label
             return f"({gone} or {test})" if no else f"({there} and {test})"
@@ -454,7 +456,7 @@ class Index:
             self.of = {str(k): v["mappings"] for k, v in inner.items()
                        if isinstance(v, dict) and isinstance(v.get("mappings"), dict)}  # fmt: skip
         if not self.of:
-            raise ValueError("no mapping in it: save what GET INDEX/_mapping answers")
+            raise ConfigError("no mapping in it: save what GET INDEX/_mapping answers")
 
     def __call__(self, path: str) -> list[_Kept]:
         return [self.look(m, ".".join([*self.under, *path.split(".")]), 0) for m in self.of.values()]

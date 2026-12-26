@@ -2301,6 +2301,37 @@ It exits 0 when every attack is seen by a rule and every rule can fire, 1 when n
 `--log` it exits 0 when no rule fired and 1 when one did. The rules are read as the Sigma specification has it, and the tests
 hold that to the reference implementation, pySigma.
 
+### How do I get these rules into Loki or Elasticsearch?
+
+A rule in a file watches nothing. This writes it in the language of the store that holds your audit log:
+
+```bash
+kube-noob posture queries --for loki --output-dir alerts           # alerts for the ruler of Loki
+kube-noob posture queries --for elastic --output-dir queries       # Elasticsearch and OpenSearch, with a mapping
+kube-noob posture queries --for elastic --mapping mapping.json     # can they fire on the index you have
+```
+
+```text
+HIGH A privileged container can never fire on this index: verb is of the type text, which is cut into words, so no value is found whole
+MEDIUM a requestURI longer than 256 characters is not in the index (ignore_above), and whoever sends the request chooses how long it is
+```
+
+- Without `-r` it writes kube-noob's own 23 rules, which see each of the recorded attacks. With `-r` it writes yours.
+- CI puts the recordings, and copies of them with one value changed a little, into a real Loki, Elasticsearch and
+  OpenSearch, two versions of each. Every query has to find the events that the rule finds, and no other. Loki's own ruler
+  has to fire each alert.
+- `mapping.json` is what `GET INDEX/_mapping` answers. Elasticsearch gives a text without a mapping an exact copy of at most
+  256 characters. A longer one is left out of it and nothing says so, so an attacker who puts blanks into his command is not
+  found by a rule that asks for the address of the request. CI shows this on a real Elasticsearch.
+- The mapping that it writes keeps the fields that the rules ask for, each as the type it has to be, and leaves the rest of
+  an event in its source: the objects of all kinds together have more fields than an index takes.
+- `--under kubernetes.audit` is for a shipper that puts the event inside a field, and `--selector '{job="audit"}'` for the
+  labels that your stream has in Loki. The default is `{log_type="audit"}`, as OpenShift's logging names it.
+- What a store cannot be asked in the same meaning is not written, and named with the reason: a search word without a field,
+  a network, or a regular expression in Elasticsearch. It exits 5 then, 1 when a rule cannot fire, and 0 when all are
+  written and can.
+- Splunk is not among them: a query that was never run there would only be a guess.
+
 ### Did an account do something it never did before?
 
 A stolen token is let in: its rights are its rights. But most accounts of a cluster do the same few things every day, and a
