@@ -53,6 +53,9 @@ _WORKLOADS = {
     ("batch", "Job"), ("batch", "CronJob"), ("", "ReplicationController"),
 }  # fmt: skip
 _MADE = {("", "Pod"), ("apps", "ReplicaSet"), ("batch", "Job")}
+_ANYBODY = {"username": "somebody", "uid": "0", "groups": ["system:authenticated"]}
+_THEIR_LABELS = {"pod-template-hash", "controller-uid", "job-name", "batch.kubernetes.io/controller-uid",
+                 "batch.kubernetes.io/job-name"}  # fmt: skip
 _THEIR_NOTES = {"kubectl.kubernetes.io/last-applied-configuration", "deployment.kubernetes.io/revision"}
 _ABOVE = {"Deployment": "deployment-controller", "CronJob": "cronjob-controller"}
 _NOTES = {
@@ -74,6 +77,7 @@ _LIMITS = [
     "owner are filled in, and not what else the API server or a webhook writes into a Pod.",
     "A ReplicaSet at no replicas that something made is taken for an old version, and not asked about. That of a "
     "rollout tool that is scaled to none looks the same.",
+    "Where a match condition reads who asks, it is tried for an ordinary user, and not for every user there is.",
 ]
 
 
@@ -309,13 +313,12 @@ class _World:
     def pods(self, o: Obj) -> list[tuple[Obj, bool | None]]:
         """The Pods that run of a workload, each with whether it is of the template that the workload has now. None
         where the files do not say."""
-        kind = o.get("kind")
         out: list[tuple[Obj, bool | None]] = []
         for x in self.made[id(o)]:
             if x.get("kind") != "Pod":
                 # An older set makes its Pods again by its own template, and is asked about by itself.
-                same = _template(x) == _template(o) if kind == "Deployment" else None
-                out += [(p, same) for p in self.made[id(x)] if same is not False and p.get("kind") == "Pod"]
+                if _template(x) == _template(o):
+                    out += [(p, True) for p in self.made[id(x)] if p.get("kind") == "Pod"]
             else:
                 out.append((x, _current(x, o, self.maker[id(o)] is not None)))
         return out
@@ -331,12 +334,13 @@ def _place(o: Obj) -> tuple[str, str]:
 
 
 def _template(o: Obj) -> Obj:
-    """The template of a set, without the label that its Deployment adds: how the controller finds the set of today."""
-    held = running._sub(o, "spec", "template")
+    """The template of the Pods, without the labels that a controller adds: how a Deployment finds its set of today."""
+    inside = ("jobTemplate", "spec") if o.get("kind") == "CronJob" else ()
+    held = running._sub(o, "spec", *inside, "template")
     held = dict(held) if isinstance(held, dict) else {}
     about = dict(held["metadata"]) if isinstance(held.get("metadata"), dict) else {}
     if isinstance(about.get("labels"), dict):
-        about["labels"] = {k: v for k, v in about["labels"].items() if k != "pod-template-hash"}
+        about["labels"] = {k: v for k, v in about["labels"].items() if k not in _THEIR_LABELS}
     about.pop("creationTimestamp", None)
     return {**held, "metadata": {k: v for k, v in about.items() if v}}
 
@@ -375,9 +379,12 @@ def _ask(policy: Obj, binding: Obj, world: _World, parameters: Sequence[Obj], ou
         # Who asks is not known, so whether it looks is not. That is no matter where it allows the object either way.
         always: dict[str, Any] = {"validations": [{"expression": "true"}]}
         told = [c for c in conditions if with_([c], **always).outcome != "undetermined"]
-        if len(told) < len(conditions) and (least := with_(told)).outcome in ("allowed", "not-matched"):
-            return least
-        return d
+        if len(told) == len(conditions) or (least := with_(told)).outcome not in ("allowed", "not-matched"):
+            return d
+        # One that reads the user can also fail, and then the request is refused.
+        anybody = {**_ANYBODY, **(user or {})}
+        req = vap.Request(o, old=old, operation=req.operation, namespace=space, user=anybody)
+        return least if vap.decide(policy, [strict], req, parameters).outcome in ("allowed", "not-matched") else d
 
     def decide(o: Obj, user: Obj | None, old: Obj | None = None) -> tuple[str, str]:
         """What it does with one request: "" where it does not look or allows it, denied with the message, or why
@@ -410,8 +417,10 @@ def _ask(policy: Obj, binding: Obj, world: _World, parameters: Sequence[Obj], ou
             account = _MAKERS.get(str(owner.get("kind"))) if _kind(owner) in _WORKLOADS else None
             out.say(_name(o), "Pod", running_pod(_by(account) if account else None, o))
             continue
-        above = _name(maker) if maker is not None else ""
-        what = f"{_name(o)} of {above}" if above else _name(o)
+        what, above = _name(o), ""
+        if maker is not None:
+            what += f" of {_name(maker)}"
+            above = _name(maker) if _template(o) == _template(maker) else ""  # an older one is told by itself
         out.say(what, "", decide(o, None, old=o), above, kind)
         for child, account in _made_by(o):
             of, answer = str(child["kind"]), decide(child, _by(account))
@@ -482,7 +491,7 @@ def _watched(
     own |= {_where(vap.resource_of(p)[2], vap.meta(p).get("namespace"), vap.meta(p).get("name")) for p in parameters}
     by_label = [x for x in (running._sub(policy, "spec", "matchConstraints", "namespaceSelector"),
                             running._sub(binding, "spec", "matchResources", "namespaceSelector"))
-                if x and vap._by_name_only(x) is None]  # fmt: skip
+                if x and not _by_name(x)]  # fmt: skip
     since = max([t for t in changed if t] + [at for what, at in seen.touched.items() if what in own])
     spaces = [at for what, at in seen.touched.items() if by_label and what[0] == "namespaces"]
     cause = "the last change of it"
@@ -527,6 +536,14 @@ def _watched(
             "what was tried in between is not known"
         ] = ""
     return failed if short else []
+
+
+def _by_name(selector: Any) -> bool:
+    """Whether a namespaceSelector reads only the label that is the namespace's name, which nobody can change."""
+    try:
+        return vap._by_name_only(selector) is True
+    except TypeError:
+        return False
 
 
 def _long(t: timedelta) -> str:

@@ -311,10 +311,8 @@ def _by_name_only(selector: Any) -> bool | None:
     """True where the selector reads only the label every namespace has, with its own name."""
     if not isinstance(selector, dict):
         return None
-    labels, rows = selector.get("matchLabels") or {}, selector.get("matchExpressions") or []
-    if not isinstance(labels, dict) or not isinstance(rows, list):
-        return None
-    keys = [*labels, *(r.get("key") for r in rows if isinstance(r, dict))]
+    keys = [*(selector.get("matchLabels") or {})]
+    keys += [r.get("key") for r in selector.get("matchExpressions") or [] if isinstance(r, dict)]
     return True if keys and all(k == "kubernetes.io/metadata.name" for k in keys) else None
 
 

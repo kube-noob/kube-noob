@@ -258,13 +258,22 @@ def test_an_old_version_that_still_runs_is_asked_about() -> None:
     assert r["findings"][0]["made"] == ["ReplicaSet shop/web-1 of Deployment shop/web"]
     r = ask([*policy(), SPACE, *rollout(False, False, of("web-1", initContainers=[BAD]), old=3)])
     assert found(r) == ["ReplicaSet shop/web-1 of Deployment shop/web"]
-    r = ask([*policy(), SPACE, *rollout(True, True, old=3)])
+    r = ask([*policy(), SPACE, *rollout(True, True, old=3)])  # and it is part of what somebody accepts
+    assert r["findings"][0]["made"] == ["Deployment shop/web", "ReplicaSet shop/web-1 of Deployment shop/web"]
+    r = ask([*policy(), SPACE, *rollout(True, True)])
     assert r["findings"][0]["made"] == r["findings"][0]["changes"] == ["Deployment shop/web"]
     job = workload("n-1", True, "Job", ownerReferences=by("CronJob", "nightly")) | {"apiVersion": "batch/v1"}
     nightly = workload("nightly", kind="CronJob") | {"apiVersion": "batch/v1"}
     nightly["spec"] = {"jobTemplate": {"spec": {"template": workload()["spec"]["template"]}}}
     r = ask([*policy(), SPACE, nightly, job])
     assert r["findings"][0]["made"] == ["Job shop/n-1 of CronJob shop/nightly"]
+    nightly["spec"]["jobTemplate"]["spec"]["template"] = workload(privileged=True)["spec"]["template"]
+    job["spec"]["template"] = workload()["spec"]["template"]
+    pod = running("n-1-x")
+    pod["metadata"]["ownerReferences"] = by("Job", "n-1")
+    pods_only = cel_policy("object.spec.containers.all(c, !c.securityContext.privileged)", "pods")
+    r = ask([*pods_only, SPACE, nightly, job, pod])
+    assert r["findings"][0]["made"][0] == "CronJob shop/nightly"
 
 
 def test_a_stateful_set_makes_older_pods_again() -> None:
@@ -338,6 +347,20 @@ def test_a_condition_that_fails_is_not_forgotten() -> None:
     p[0]["spec"] |= {"failurePolicy": "Fail", "matchConditions": [user, fails]}
     assert ask([*p, SPACE, workload()])["verdict"] == "not-determined"
     assert ask([*p, SPACE, workload(labels={"skip": "no"})])["verdict"] == "ready"
+    p[0]["spec"]["failurePolicy"] = "Ignore"
+    assert ask([*p, SPACE, workload()])["verdict"] == "ready"
+
+
+@pytest.mark.parametrize("expression", [
+    "'breakglass' in request.userInfo.groups || object.metadata.labels['tier'] == 'web'",
+    "request.userInfo.username != 'bot' && object.metadata.labels['tier'] == 'web'",
+    "request.userInfo.extra['authentication.kubernetes.io/node-name'][0] != 'n1' || has(object.metadata.labels)",
+])  # fmt: skip
+def test_a_condition_that_reads_the_user_can_fail_too(expression: str) -> None:
+    p = cel_policy("object.spec.replicas < 5", "deployments", "apps", ops=("CREATE", "UPDATE"))
+    p[0]["spec"] |= {"failurePolicy": "Fail", "matchConditions": [{"name": "c", "expression": expression}]}
+    assert ask([*p, SPACE, workload()])["verdict"] == "not-determined"
+    assert ask([*p, SPACE, workload(labels={"tier": "web"})])["verdict"] == "ready"
     p[0]["spec"]["failurePolicy"] = "Ignore"
     assert ask([*p, SPACE, workload()])["verdict"] == "ready"
 
