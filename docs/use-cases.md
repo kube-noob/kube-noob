@@ -2277,20 +2277,25 @@ kube-noob posture detections -r rules/ --log audit.log   # the same rules over a
 
 ```text
 HIGH Privileged pod can never fire: no audit event has a field capabilities
-MEDIUM no rule sees guard-taken-away: deletes the binding of an admission policy (T1685)
-    kubectl delete validatingadmissionpolicybinding no-host-network
-how often they fire on 412 requests of ordinary work:
-  9 times: Somebody runs a command in a pod
+MEDIUM no rule sees shell-in-a-pod: Runs a command in a running pod and reads its token (T1609, T1528)
+    kubectl -n shop exec web-55bdd496b8-x2m5n -- sh -c id; env
+  almost: Exec into container would see it but for verb, which is get
+how often they fire on 484 requests of ordinary work:
+  5 times: An application asks for what it may not have
 ```
 
 - Only requests that the attacker made count. A rule that fires on what a controller does beside them sees something else.
 - A rule that asks for a field no audit event has can never fire, on any cluster. Some products rename the fields first:
-  `--map capabilities=requestObject.spec.containers.securityContext.capabilities.add` tells it what yours does.
+  `--map capabilities=requestObject.spec.containers.securityContext.capabilities.add` tells it what yours does, and
+  `--map kubernetes.audit.=` that it puts a prefix before each.
+- `almost` names a rule that sees the attack without one of its fields: `kubectl exec` is a `get` in the audit log today,
+  and many rules ask for `create`.
 - `--export recordings/` writes the recordings out as JSON lines, with the numbers of the attacker's requests, for your
   SIEM or any other tool, and `rules.yml` with a rule for each attack, to start from. They are under kube-noob's licence.
-- Rules that count events or join several are not run, and said to be so. Rules for other logs are left out.
+- Rules that count events or join several are not run, and said to be so. Rules for other logs are left out and counted.
 - It is one small cluster and one audit policy. A rule that sees these attacks can miss one that is done another way, and
-  your own audit policy may not keep what a rule needs: `--log` says so where a rule goes by objects your log does not have.
+  your own audit policy may not keep what a rule needs. `--log` names each rule that goes by the object of a request which
+  your log does not have, line by line, and a log that leaves out reads or stops at a page.
 
 It exits 0 when every attack is seen by a rule and every rule can fire, 1 when not, and 5 when a rule could not be run. With
 `--log` it exits 0 when no rule fired and 1 when one did. The rules are read as the Sigma specification has it, and the tests

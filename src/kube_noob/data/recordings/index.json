@@ -353,7 +353,7 @@
   },
   {
    "id": "names-answered-by-another",
-   "title": "Changes the settings of the cluster's name server",
+   "title": "Writes to the settings of the cluster's name server",
    "techniques": [],
    "commands": [
     "kubectl -n kube-system annotate configmap coredns checked=yes --overwrite"

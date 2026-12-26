@@ -233,7 +233,7 @@ def attacks(lab: Lab) -> list[Obj]:
         {"id": "webhook-that-sees-secrets", "title": "Has every new Secret sent to an address outside",
          "techniques": [], "who": CI, "steps": [(ci, ["create", "-f", "-"], _yaml(hook))],
          "after": ["delete", "mutatingwebhookconfiguration", "cache"]},
-        {"id": "names-answered-by-another", "title": "Changes the settings of the cluster's name server",
+        {"id": "names-answered-by-another", "title": "Writes to the settings of the cluster's name server",
          "techniques": [], "who": CI, "steps": [
              (ci, ["-n", "kube-system", "annotate", "configmap", "coredns", "checked=yes", "--overwrite"], "")]},
         {"id": "guard-taken-away", "title": "Deletes the binding of an admission policy", "techniques": ["T1685"],

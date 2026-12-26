@@ -33,7 +33,8 @@ from kube_noob import re2, sanitize
 from kube_noob.yamlio import Document
 
 Obj = dict[str, Any]
-Test = Callable[["_Line"], bool]
+#: True, False, or None where the line does not hold what the test asks for
+Test = Callable[["_Line"], bool | None]
 #: The fields of an audit event, as the reference of audit.k8s.io/v1 lists them. None: what is below is free.
 _USER = {"username": None, "uid": None, "groups": None, "extra": None}
 FIELDS: dict[str, Mapping[str, None] | None] = {
@@ -52,6 +53,7 @@ _KNOWN = {"contains", "startswith", "endswith", "all", "re", "i", "ignorecase", 
           "exists", "cased", "lt", "lte", "gt", "gte", "neq", "fieldref"}  # fmt: skip
 MAX_RECORDING = 32 * 1024 * 1024
 MAX_CONDITION = 200
+MAX_PARTS = 1000
 _WORD = re.compile(r"\s*(\(|\)|[^\s()]+)")
 _SHOWN = 5
 
@@ -64,25 +66,54 @@ class Unread(Exception):
 
 
 class _Line:
-    """An audit event, and what a rule asks it."""
+    """An audit event, and what a rule asks it. An audit policy keeps the objects of some requests and not of others, so
+    where an object may have been there and was not kept, what a rule asks of it is not known. ``whole`` takes the event
+    for all there is."""
 
-    def __init__(self, event: Obj) -> None:
+    def __init__(self, event: Obj, whole: bool = False) -> None:
         self.event = event
-
-    @cached_property
-    def raw(self) -> str:
-        return json.dumps(self.event, ensure_ascii=False, separators=(",", ":"))
+        level, verb = event.get("level"), str(event.get("verb"))
+        self.lost = set() if whole else {
+            k for k, kept in (("requestObject", level in ("Request", "RequestResponse") or verb in _READS),
+                              ("responseObject", level == "RequestResponse"))
+            if not kept and event.get(k) is None}  # fmt: skip
 
     @cached_property
     def low(self) -> str:
-        return self.raw.lower()
+        return _json(self.event).lower()
+
+    def unknown(self, path: str) -> bool:
+        return path.partition(".")[0] in self.lost
 
     def values(self, path: str) -> list[Any]:
-        """What stands at a dotted path: every value of it, where a list is on the way or at its end."""
-        return list(_values(self.event, path.split("."), True))
+        """What stands at a dotted path and is not null: every value, where a list is on the way or at its end."""
+        return [v for v in _values(self.event, path.split("."), True) if v is not None]
 
     def has(self, path: str) -> bool:
         return any(True for _ in _values(self.event, path.split("."), False))
+
+
+class _Verb(_Line):
+    """A request of which the verb is known and nothing else."""
+
+    def __init__(self, verb: str) -> None:
+        super().__init__({"verb": verb})
+        self.lost = {"requestObject"}  # and so no search word is said not to be there
+
+    def unknown(self, path: str) -> bool:
+        return path != "verb"
+
+
+_READS = frozenset({"get", "list", "watch"})
+
+
+def _json(v: Any) -> str:
+    return json.dumps(v, ensure_ascii=False, separators=(",", ":"))
+
+
+def _plain(v: Any) -> str:
+    """A value as the log has it: `true`, and not as Python writes it."""
+    return v if isinstance(v, str) else _json(v) if isinstance(v, (bool, dict, list)) else str(v)
 
 
 def _values(at: Any, parts: Sequence[str], flat: bool) -> Iterator[Any]:
@@ -111,16 +142,25 @@ class _Part:
     test: Test
     always: bool | None = None
     why: tuple[str, ...] = ()
-    needs: frozenset[str] = frozenset()
+    #: The fields that it goes by
+    fields: frozenset[str] = frozenset()
 
 
 def _joined(parts: Sequence[_Part], every: bool) -> _Part:
     """All of the parts, or any of them. One that is known decides the whole, or all of them do."""
-    known = [p.always for p in parts]
-    always = (not every) if (not every) in known else every if None not in known else None
+
+    def whole(known: Iterable[bool | None]) -> bool | None:
+        open_ = False
+        for k in known:
+            if k is not None and k is not every:
+                return k
+            open_ = open_ or k is None
+        return None if open_ else every
+
+    always = whole(p.always for p in parts)
     why = tuple(dict.fromkeys(w for p in parts if p.always is always for w in p.why)) if always is not None else ()
-    tests, join = [p.test for p in parts], all if every else any
-    return _Part(lambda x: join(t(x) for t in tests), always, why, frozenset().union(*(p.needs for p in parts)))
+    return _Part(lambda x: whole(p.test(x) for p in parts), always, why,
+                 frozenset().union(*(p.fields for p in parts)))  # fmt: skip
 
 
 def _all(parts: Sequence[_Part]) -> _Part:
@@ -131,8 +171,12 @@ def _any(parts: Sequence[_Part]) -> _Part:
     return _joined(parts, False)
 
 
+def _turned(v: bool | None) -> bool | None:
+    return None if v is None else not v
+
+
 def _not(p: _Part) -> _Part:
-    return _Part(lambda x: not p.test(x), None if p.always is None else not p.always, p.why, p.needs)
+    return _Part(lambda x: _turned(p.test(x)), _turned(p.always), p.why, p.fields)
 
 
 def _pieces(text: str) -> list[int]:
@@ -164,7 +208,7 @@ def _text(value: str, how: set[str]) -> Callable[[Any], bool]:
         pattern = [-2, *pattern]
     if "contains" in how or "startswith" in how:
         pattern = [*pattern, -2]
-    return lambda v: _like(pattern, str(v) if cased else str(v).lower())
+    return lambda v: _like(pattern, _plain(v) if cased else _plain(v).lower())
 
 
 def _regex(value: Any, how: set[str]) -> Callable[[Any], bool]:
@@ -175,7 +219,7 @@ def _regex(value: Any, how: set[str]) -> Callable[[Any], bool]:
         re2.compiled(pattern)
     except (re2.Re2Error, re2.Re2Unsupported) as exc:
         raise Unread(f"the regular expression {str(value)[:80]!r}: {exc}") from exc
-    return lambda v: re2.matches(pattern, str(v))
+    return lambda v: re2.matches(pattern, _plain(v))
 
 
 def _net(value: Any) -> Callable[[Any], bool]:
@@ -194,14 +238,15 @@ def _net(value: Any) -> Callable[[Any], bool]:
 
 
 def _number(value: Any, how: str) -> Callable[[Any], bool]:
+    n: int | float
     try:
-        n = float(value)
-    except (TypeError, ValueError) as exc:
+        n = value if isinstance(value, int) and not isinstance(value, bool) else float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
         raise Unread(f"{how} takes a number, and not {str(value)[:60]!r}") from exc
-    tests: dict[str, Callable[[float], bool]] = {
+    tests: dict[str, Callable[[Any], bool]] = {
         "lt": lambda x: x < n, "lte": lambda x: x <= n, "gt": lambda x: x > n, "gte": lambda x: x >= n}  # fmt: skip
     test = tests[how]
-    return lambda v: isinstance(v, (int, float)) and not isinstance(v, bool) and test(float(v))
+    return lambda v: isinstance(v, (int, float)) and not isinstance(v, bool) and test(v)
 
 
 def _one(value: Any, how: set[str]) -> Callable[[Any], bool]:
@@ -235,74 +280,126 @@ def _place(name: str) -> str:
     return f"no audit event has a field {name}"
 
 
-def _field(key: str, values: Any, names: Mapping[str, str]) -> _Part:
+_STEP = re.compile(r"[\[{][^\]}]*[\]}]")
+
+
+class _Names:
+    """What a product calls the fields, and where they are in the event. ``skip`` is a field that is not asked about."""
+
+    def __init__(self, given: Mapping[str, str], skip: str = "") -> None:
+        self.given, self.skip = given, skip
+        self.used: set[str] = set()
+
+    def of(self, name: str) -> str:
+        out = name
+        if name in self.given:
+            self.used.add(name)
+            out = self.given[name]
+        else:
+            for old in sorted((k for k in self.given if k.endswith(".") and name.startswith(k)), key=len, reverse=True)[
+                :1
+            ]:
+                self.used.add(old)
+                out = self.given[old] + name.removeprefix(old)
+        if set("[]{}") & set(out):
+            short = _STEP.sub("", out)
+            raise Unread(
+                f"the field {out[:80]}, which steps into a list with brackets: leave them out, as {short[:80]}"
+            )
+        return out
+
+
+def _asks(name: str, gone: str, test: Callable[[_Line], bool]) -> _Part:
+    """A test of one field. No event has one that is ``gone``."""
+
+    def of(x: _Line) -> bool | None:
+        return None if x.unknown(name) else test(x)
+
+    return _Part(of, False if gone else None, (gone,) if gone else (), frozenset({name}))
+
+
+def _some(name: str, test: Callable[[Any], bool]) -> Callable[[_Line], bool]:
+    return lambda x: any(test(v) for v in x.values(name))
+
+
+def _field(key: str, values: Any, names: _Names) -> _Part:
     name, *mods = str(key).split("|")
     how = {str(m).lower() for m in mods}
     if strange := sorted(how - _KNOWN):
         raise Unread(f"the modifier {strange[0]}")
-    name = names.get(name, name)
-    need = frozenset({name.partition(".")[0]})
+    name = names.of(name)
+    if name == names.skip:
+        return _Part(lambda x: True)
     gone = _place(name)
     if "exists" in how:
         if not isinstance(values, bool):
             raise Unread(f"{key} takes true or false")
-        return _Part(lambda x: x.has(name) is values, (not values) if gone else None, (gone,) if gone else (), need)
+        there = _asks(name, gone, lambda x: x.has(name))
+        return there if values else _not(there)
     held = values if isinstance(values, list) else [values]
     parts = []
     for v in held:
         if v is None:
-            parts.append(_Part(lambda x: not [y for y in x.values(name) if y is not None], True if gone else None,
-                               needs=need))  # fmt: skip
+            parts.append(_not(_asks(name, gone, lambda x: bool(x.values(name)))))
         elif "fieldref" in how:
-            other = names.get(str(v), str(v))
-            parts.append(_reference(name, other, how, gone or _place(other), need))
+            parts.append(_reference(name, names.of(str(v)), how, gone))
         else:
-            test = _one(v, how)
             why = gone
             if not why and name in _NUMBERS and isinstance(v, str) and not how and not re.fullmatch(r"[\d*?]+", v):
                 why = f"{name} is a number, and never {v[:40]!r}"
-            parts.append(_Part(lambda x, t=test: any(t(y) for y in x.values(name) if y is not None),  # type: ignore[misc]
-                               False if why else None, (why,) if why else (), need))  # fmt: skip
+            parts.append(_asks(name, why, _some(name, _one(v, how))))
     if not parts:
         raise Unread(f"{key} has no value")
     whole = _all(parts) if "all" in how else _any(parts)
     return _not(whole) if "neq" in how else whole
 
 
-def _reference(name: str, other: str, how: set[str], gone: str, need: frozenset[str]) -> _Part:
-    def test(x: _Line) -> bool:
-        mine = [str(v) if "cased" in how else str(v).lower() for v in x.values(name) if v is not None]
-        theirs = [str(v) if "cased" in how else str(v).lower() for v in x.values(other) if v is not None]
-        if "contains" in how:
-            return any(b in a for a in mine for b in theirs)
-        if "startswith" in how:
-            return any(a.startswith(b) for a in mine for b in theirs)
-        if "endswith" in how:
-            return any(a.endswith(b) for a in mine for b in theirs)
-        return any(a == b for a in mine for b in theirs)
+def _reference(name: str, other: str, how: set[str], gone: str) -> _Part:
+    def said(x: _Line, path: str) -> list[str]:
+        return [_plain(v) if "cased" in how else _plain(v).lower() for v in x.values(path)]
 
-    return _Part(test, False if gone else None, (gone,) if gone else (), need)
+    def test(x: _Line) -> bool | None:
+        if x.unknown(name) or x.unknown(other):
+            return None
+        pairs = [(a, b) for a in said(x, name) for b in said(x, other)]
+        if "contains" in how:
+            return any(b in a for a, b in pairs)
+        if "startswith" in how:
+            return any(a.startswith(b) for a, b in pairs)
+        if "endswith" in how:
+            return any(a.endswith(b) for a, b in pairs)
+        return any(a == b for a, b in pairs)
+
+    gone = gone or _place(other)
+    return _Part(test, False if gone else None, (gone,) if gone else (), frozenset({name, other}))
 
 
 def _keyword(value: Any) -> _Part:
     if not isinstance(value, (str, int, float)) or isinstance(value, bool):
         raise Unread("a search word that is no text")
-    test = _text(str(value), {"contains"})
-    return _Part(lambda x: test(x.low))
+    word = _text(str(value), {"contains"})
+    return _Part(lambda x: word(x.low) or (None if "requestObject" in x.lost else False))
 
 
-def _search(held: Any, names: Mapping[str, str]) -> _Part:
+def _search(held: Any, names: _Names) -> _Part:
     """One named search: a map is all of it, a list is any of it."""
     if isinstance(held, dict):
         if not held:
             raise Unread("a search with nothing in it")
-        words = [(k, v) for k, v in held.items() if str(k).partition("|")[0] == ""]
-        if words:
-            raise Unread("search words with a modifier")
-        return _all([_field(k, v, names) for k, v in held.items()])
+        parts = []
+        for k, v in held.items():
+            if str(k) == "|all" and isinstance(v, list) and v:
+                parts.append(_all([_keyword(x) for x in v]))
+            elif str(k).startswith("|"):
+                raise Unread("search words with a modifier")
+            else:
+                parts.append(_field(k, v, names))
+        return _all(parts)
     if isinstance(held, list):
         if not held:
             raise Unread("a search with nothing in it")
+        if len(held) > MAX_PARTS:
+            raise Unread(f"a search of more than {MAX_PARTS} parts")
         return _any([_search(x, names) if isinstance(x, dict) else _keyword(x) for x in held])
     return _keyword(held)
 
@@ -373,6 +470,7 @@ class Rule:
     name: str
     title: str
     level: str
+    detection: Any = None
     #: What tells whether a line is one that it is for, or None where it is not run
     part: _Part | None = None
     unread: str = ""
@@ -382,9 +480,10 @@ class Rule:
         """Why it can never fire, or nothing."""
         return (self.part.why or ("its condition is never true",)) if self.part and self.part.always is False else ()
 
-    def hits(self, line: _Line) -> bool:
-        """Whether it fires on a line. A pattern that takes too long there ends the rule: it was not run."""
-        if self.part is None or self.part.always is False:
+    def on(self, line: _Line) -> bool | None:
+        """Whether it fires on a line, or None where the line does not hold what it asks for. A pattern that takes too
+        long there ends the rule: it was not run."""
+        if self.part is None:
             return False
         try:
             return self.part.test(line)
@@ -393,48 +492,115 @@ class Rule:
             return False
 
 
-def _is_ours(source: Any) -> bool:
-    if not isinstance(source, dict) or str(source.get("product", "")).lower() != "kubernetes":
+def _is_ours(source: Any) -> bool | None:
+    """Whether a rule is for the audit log, or None where that is not clear."""
+    if not isinstance(source, dict):
+        return None
+    product, service, kind = (str(source.get(k) or "").lower() for k in ("product", "service", "category"))
+    if "kubernetes" not in (product, kind):
         return False
-    return str(source.get("service") or "audit").lower() == "audit"
+    return True if "audit" in service or not service else None
 
 
-def rules(files: Sequence[tuple[str, Sequence[Document]]], names: Mapping[str, str]) -> tuple[list[Rule], int]:
-    """The rules in the files that are for the audit log, and how many are for something else."""
+def _merged(under: Any, over: Any) -> Any:
+    if isinstance(under, dict) and isinstance(over, dict):
+        return {**under, **{k: _merged(under[k], v) if k in under else v for k, v in over.items()}}
+    return over
+
+
+def _whole(docs: Sequence[Document]) -> Iterator[tuple[Any, str]]:
+    """The rules of one file, and what is wrong with each: `action: global` gives a part to those that follow, and
+    `repeat` is the one before with something else in it."""
+    everywhere: Obj = {}
+    last: Obj = {}
+    for d in docs:
+        o = d.data
+        action = str(o.get("action") or "").lower() if isinstance(o, dict) else ""
+        if action == "global":
+            everywhere = _merged(everywhere, {k: v for k, v in o.items() if k != "action"})
+        elif action == "reset":
+            everywhere = {}
+        elif action == "repeat":
+            last = _merged(last, {k: v for k, v in o.items() if k != "action"})
+            yield last, ""
+        elif isinstance(o, dict):
+            last = _merged(everywhere, o)
+            twice = [".".join(map(str, path)) for path, _ in d.duplicate_keys]
+            yield last, f"it gives {twice[0]} twice, and only one of them can count" if twice else ""
+        else:
+            yield o, ""
+
+
+def rules(files: Sequence[tuple[str, Sequence[Document]]], names: _Names) -> tuple[list[Rule], int]:
+    """The rules in the files that are for the audit log, and how many documents are something else."""
     out: list[Rule] = []
     others = 0
+    feeds: dict[str, str] = {}
+    foreign: set[str] = set()
+    joins: list[tuple[Rule, set[str]]] = []
     for path, docs in files:
-        for d in docs:
-            o = d.data
-            if not isinstance(o, dict) or not ({"detection", "correlation"} & set(o)):
+        for o, wrong in _whole(docs):
+            if not isinstance(o, dict) or not {"detection", "correlation", "filter"} & set(o):
                 others += 1
                 continue
             title = str(o.get("title") or path)
-            r = Rule(str(o.get("id") or o.get("name") or title), title, str(o.get("level") or ""))
-            if "correlation" in o:
+            r = Rule(str(o.get("id") or o.get("name") or title), title, str(o.get("level") or ""), o.get("detection"))
+            if "correlation" in o or ("filter" in o and "detection" not in o):
+                kind = "correlation" if "correlation" in o else "filter"
+                held = o[kind] if isinstance(o[kind], dict) else {}
+                named = held.get("rules")
+                about = {str(x) for x in (named if isinstance(named, list) else [named]) if x}
                 r.unread = "it joins several events, and that is not run here"
-                out.append(r)
+                if kind == "filter":
+                    r.unread = "it is a filter that takes something out of other rules, and that is not done here"
+                joins.append((r, about))
+                if kind == "correlation" and not held.get("generate", o.get("generate")):
+                    feeds.update(dict.fromkeys(about, title))
                 continue
-            if not _is_ours(o.get("logsource")):
+            ours = _is_ours(o.get("logsource"))
+            if ours is False:
                 others += 1
+                foreign |= {str(o.get(k)) for k in ("id", "name", "title") if o.get(k)}
                 continue
-            try:
-                r.part = _read(o["detection"], names)
-            except Unread as exc:
-                r.unread = f"it uses something that is not run here: {exc}"
+            if wrong:
+                r.unread = wrong
+            elif ours is None:
+                r.unread = f"its logsource does not say that it is for the audit log: {_json(o.get('logsource'))[:120]}"
+            else:
+                try:
+                    r.part = _read(o["detection"], names)
+                except Unread as exc:
+                    r.unread = f"it uses something that is not run here: {exc}"
+            out.append(r)
+            for key in (o.get("id"), o.get("name")):
+                if key and str(key) in feeds:
+                    r.part, r.unread = None, _FEEDS.format(feeds[str(key)])
+    for r in out:  # a correlation may stand after the rules that it joins
+        if r.name in feeds and not r.unread:
+            r.part, r.unread = None, _FEEDS.format(feeds[r.name])
+    for r, about in joins:
+        if about and about <= foreign:
+            others += 1
+        else:
             out.append(r)
     return out, others
 
 
-def _read(detection: Any, names: Mapping[str, str]) -> _Part:
+_FEEDS = "it only feeds {}, which joins several events and is not run here"
+
+
+def _read(detection: Any, names: _Names) -> _Part:
     if not isinstance(detection, dict):
         raise Unread("a detection that is no map")
     if "timeframe" in detection:
         raise Unread("a time frame")
+    if len(detection) > MAX_PARTS:
+        raise Unread(f"a detection of more than {MAX_PARTS} searches")
     condition = detection.get("condition")
     held = {str(k): _search(v, names) for k, v in detection.items() if k != "condition"}
-    lines = [str(c) for c in (condition if isinstance(condition, list) else [condition]) if isinstance(c, str)]
-    if not lines:
+    given = condition if isinstance(condition, list) else [condition]
+    lines = [c for c in given if isinstance(c, str)]
+    if not lines or len(lines) != len(given) or len(lines) > MAX_CONDITION:
         raise Unread("a rule without a condition")
     return _any([_Condition(c, held).part for c in lines]) if len(lines) > 1 else _Condition(lines[0], held).part
 
@@ -507,104 +673,169 @@ def _digest(*parts: Any) -> str:
     return hashlib.sha256(json.dumps(parts, default=str).encode("utf-8", "surrogatepass")).hexdigest()[:12]
 
 
-def report(files: Sequence[tuple[str, Sequence[Document]]], names: Mapping[str, str],
+def _not_run(held: Sequence[Rule]) -> list[Obj]:
+    out = [{"what": f"{r.title}: {r.unread}", "acceptAs": f"not-run={_digest(r.name, r.unread)}"}
+           for r in held if r.unread]  # fmt: skip
+    if not held:
+        out.append({"what": "no rule in the files is for the Kubernetes audit log (logsource: product kubernetes, "
+                    "service audit)"})  # fmt: skip
+    return out
+
+
+def _almost(r: Rule, given: Mapping[str, str], tapes: Sequence[tuple[Recording, list[_Line]]]) -> dict[str, str]:
+    """The attacks that a rule would see but for one field, each with what it asks for and what was there."""
+    out: dict[str, str] = {}
+    # Without what it is about it is another rule.
+    for name in sorted((r.part.fields if r.part else frozenset()) - {"objectRef.resource", "objectRef.subresource"}):
+        try:
+            loose = Rule(r.name, r.title, r.level, part=_read(r.detection, _Names(given, skip=name)))
+        except Unread:
+            continue
+        seen = [(t.id, hit) for t, his in tapes if (hit := [x for x in his if loose.on(x)])]
+        if 0 < len(seen) <= _FEW and not loose.unread:
+            for tape, hit in seen:
+                was = sorted({_plain(v)[:60] for x in hit for v in x.values(name)})
+                out.setdefault(
+                    tape, f"{r.title} would see it but for {name}, which is {' or '.join(was[:3]) or 'not there'}"
+                )
+    return out
+
+
+_FEW = 2
+
+
+def report(files: Sequence[tuple[str, Sequence[Document]]], given: Mapping[str, str],
            accepted: Iterable[str] = (), at: Path | None = None) -> Obj:  # fmt: skip
     """What the rules see of the recordings."""
+    from kube_noob import limits
+
+    names = _Names(given)
     held, others = rules(files, names)
     index, tapes = recordings(at)
     findings: list[Obj] = []
-    opened: list[Obj] = []
     attacks: list[Obj] = []
     fired: dict[int, int] = dict.fromkeys(range(len(held)), 0)
     noise: dict[int, int] = dict.fromkeys(range(len(held)), 0)
-    ordinary = 0
-    for tape in tapes:
-        lines = [_Line(x) for x in tape.lines]
-        if not tape.attack:
-            ordinary += len({x.event.get("auditID") for x in lines})
-            for i, r in enumerate(held):
-                noise[i] += len({x.event.get("auditID") for x in lines if r.hits(x)})
-            continue
-        his = [x for x in lines if x.event.get("auditID") in tape.attack]
-        seen = [i for i, r in enumerate(held) if any(r.hits(x) for x in his)]
-        for i in seen:
-            fired[i] += 1
-        attacks.append({"id": tape.id, "title": tape.title, "techniques": tape.techniques, "commands": tape.commands,
-                        "requests": len(tape.attack), "seenBy": [held[i].title for i in seen]})  # fmt: skip
-        if not seen:
-            findings.append({"id": "not-seen", "severity": "medium", "objects": [tape.id],
-                             "title": f"no rule sees {tape.id}: {tape.title.lower()}"
-                             + (f" ({', '.join(tape.techniques)})" if tape.techniques else ""),
-                             "how": tape.commands, "acceptAs": f"not-seen={tape.id}"})  # fmt: skip
+    ordinary: list[_Line] = [_Line(x) for t in tapes if not t.attack for x in t.lines]
+    his = [(t, [_Line(x) for x in t.lines if x.get("auditID") in t.attack]) for t in tapes if t.attack]
+    seen: dict[str, list[int]] = {t.id: [] for t, _ in his}
+    maybe: dict[str, list[int]] = {t.id: [] for t, _ in his}
+    for i, r in enumerate(held):
+        for t, lines in his:
+            limits.check_time("running the rules over the recordings")
+            said = {r.on(x) for x in lines}
+            fired[i] += True in said
+            seen[t.id] += [i] if True in said else []
+            maybe[t.id] += [i] if None in said and True not in said else []
+        noise[i] = len({x.event.get("auditID") for x in ordinary if r.on(x)})
+        if r.unread:  # one of its patterns took too long somewhere: what it saw until then is no answer
+            fired[i] = noise[i] = 0
+            for hits in (*seen.values(), *maybe.values()):
+                hits[:] = [x for x in hits if x != i]
+    close: dict[str, list[str]] = {}
+    for i, r in enumerate(held):
+        if not fired[i] and not r.dead:
+            for tape, what in _almost(r, given, his).items():
+                close.setdefault(tape, []).append(what)
+    unrun = any(r.unread for r in held)
+    for t, _ in his:
+        attacks.append({"id": t.id, "title": t.title, "techniques": t.techniques, "commands": t.commands,
+                        "requests": len(t.attack), "seenBy": [held[i].title for i in seen[t.id]]})  # fmt: skip
+        if not seen[t.id]:
+            hints = [f"{held[i].title} asks for what this recording does not keep: the object of the request"
+                     for i in maybe[t.id]] + close.get(t.id, [])  # fmt: skip
+            findings.append({"id": "not-seen", "severity": "medium", "objects": [t.id],
+                             "title": f"no rule {'that was run ' if unrun else ''}sees {t.id}: {t.title}"
+                             + (f" ({', '.join(t.techniques)})" if t.techniques else ""),
+                             "how": t.commands, "almost": hints, "acceptAs": f"not-seen={t.id}"})  # fmt: skip
     for r in held:
-        if r.unread:
-            opened.append({"what": f"{r.title}: {r.unread}", "acceptAs": f"not-run={_digest(r.name, r.unread)}"})
-        elif r.dead:
+        if r.dead:
             findings.append({"id": "never-fires", "severity": "high", "objects": [r.name], "title":
                              f"{r.title} can never fire: {'; '.join(r.dead[:3])}",
                              "acceptAs": f"never-fires={_digest(r.name, r.dead)}"})  # fmt: skip
-    if not held:
-        opened.append({"what": "no rule in the files is for the Kubernetes audit log (logsource: product kubernetes, "
-                       "service audit)"})  # fmt: skip
     told = [{"name": r.name, "title": r.title, "level": r.level, "attacksSeen": fired[i], "ordinaryRequests": noise[i],
              "state": "not-run" if r.unread else "never-fires" if r.dead else "seen" if fired[i] else "silent"}
             for i, r in enumerate(held)]  # fmt: skip
-    return _answer(findings, opened, accepted, {
-        "recordedOn": {"kubernetes": index["kubernetes"], "date": index["recorded"], "ordinaryRequests": ordinary},
-        "rules": told, "rulesForOtherLogs": others, "attacks": attacks, "limits": _LIMITS})  # fmt: skip
+    return _answer(findings, _not_run(held), accepted, {
+        "recordedOn": {"kubernetes": index["kubernetes"], "date": index["recorded"],
+                       "ordinaryRequests": len({x.event.get("auditID") for x in ordinary})},
+        "rules": told, "otherDocuments": others, "attacks": attacks, "mapsNotUsed": sorted(set(given) - names.used),
+        "limits": _LIMITS})  # fmt: skip
 
 
-def on_a_log(files: Sequence[tuple[str, Sequence[Document]]], names: Mapping[str, str], log: Iterable[str],
+def on_a_log(files: Sequence[tuple[str, Sequence[Document]]], given: Mapping[str, str], log: Iterable[str],
              accepted: Iterable[str] = ()) -> Obj:  # fmt: skip
     """What the rules see of a log."""
-    from kube_noob import accounts
+    from kube_noob import accounts, limits
+    from kube_noob.containment import runtime
 
+    names = _Names(given)
     held, others = rules(files, names)
     #: What fired it, once for each account that did a thing: the first line of it
-    hits: dict[int, dict[tuple[str, str, str], Obj]] = {i: {} for i in range(len(held))}
+    hits: dict[int, dict[str, Obj]] = {i: {} for i in range(len(held))}
+    dark: dict[int, dict[str, Obj]] = {i: {} for i in range(len(held))}
     count: dict[int, int] = dict.fromkeys(hits, 0)
+    blind: dict[int, int] = dict.fromkeys(hits, 0)
     there: set[str] = set()
 
     def each(_: Any, item: Obj) -> None:
         line = _Line(item)
         there.update(item)
         for i, r in enumerate(held):
-            if r.hits(line):
-                count[i] += 1
+            said = r.on(line)
+            if said is not False:
+                (count if said else blind)[i] += 1
                 one = _shown(item)
-                hits[i].setdefault((one["user"], one["verb"], one["what"]), one)
+                who = _digest(one["user"], one["actingAs"], one["verb"], one["what"])
+                if said:
+                    hits[i].setdefault(who, one)
+                else:
+                    dark[i].setdefault(_digest(one["verb"], one["of"]), one)
 
-    read = accounts.read_log(log, each)
+    read = accounts.read_log(limits.timed_lines(log, "running the rules over the log"), each)
     findings: list[Obj] = []
-    opened: list[Obj] = []
+    opened = _not_run(held)
     for i, r in enumerate(held):
-        if r.unread:
-            opened.append({"what": f"{r.title}: {r.unread}", "acceptAs": f"not-run={_digest(r.name, r.unread)}"})
-        elif r.dead:
-            opened.append({"what": f"{r.title} can never fire: {'; '.join(r.dead[:3])}",
-                           "acceptAs": f"never-fires={_digest(r.name, r.dead)}"})  # fmt: skip
-        elif count[i]:
+        if count[i]:
             level = r.level.lower()
             findings.append({
                 "id": "rule-fired", "objects": [r.name], "lines": list(hits[i].values()), "count": count[i],
                 "severity": "high" if level in ("high", "critical") else "medium" if level == "medium" else "low",
-                "title": f"{r.title}: {count[i]} {'line' if count[i] == 1 else 'lines'}",
+                "title": f"{r.title}: {_count(count[i], 'line')}",
                 "acceptAs": f"fired={_digest(r.name, sorted(hits[i]))}"})  # fmt: skip
-        elif r.part is not None and read.events and (gone := sorted(r.part.needs & _OBJECTS - there)):
-            opened.append({"what": f"{r.title} goes by {', '.join(gone)}, and no line of the log has that: the audit "
-                           "policy does not keep it", "acceptAs": f"no-objects={_digest(r.name)}"})  # fmt: skip
+        elif r.dead and not _added(r, there):
+            opened.append({"what": f"{r.title} can never fire: {'; '.join(r.dead[:3])}",
+                           "acceptAs": f"never-fires={_digest(r.name, r.dead)}"})  # fmt: skip
+        if blind[i]:
+            some = next(iter(dark[i].values()))
+            opened.append({"what": f"{r.title}: not known for {_count(blind[i], 'line')}, such as {some['verb']} "
+                           f"{some['what']}, because the audit policy does not keep the object of that request",
+                           "acceptAs": f"no-object={_digest(r.name, sorted(dark[i]))}"})  # fmt: skip
+        if runtime._ADMIN_ONLY in read.notes and any(r.on(_Verb(v)) is not False for v in _READS):
+            opened.append({
+                "what": f"{r.title} can be about a read, and the log is AKS's kube-audit-admin, which leaves out every "
+                "get and list: export kube-audit", "acceptAs": f"no-reads={_digest(r.name)}"})  # fmt: skip
+    if "page" in read.notes:
+        opened.append({"what": "the log is one page of a longer answer (it carries a next token): the rest is not in "
+                       "it", "acceptAs": "one-page"})  # fmt: skip
     if not read.events:
         opened.append({"what": "the log holds no audit event"})
     if read.unread:
-        opened.append({"what": f"{read.unread} lines of the log cannot be read", "acceptAs": f"lines={read.unread}"})
-    if not held:
-        opened.append({"what": "no rule in the files is for the Kubernetes audit log (logsource: product kubernetes, "
-                       "service audit)"})  # fmt: skip
-    return _answer(findings, opened, accepted, {"events": read.events, "rulesRun": sum(not r.unread for r in held),
-                                                "rulesForOtherLogs": others, "limits": _LIMITS[1:]})  # fmt: skip
+        opened.append({"what": f"{_count(read.unread, 'line')} of the log cannot be read",
+                       "acceptAs": f"lines={read.unread}"})  # fmt: skip
+    return _answer(findings, opened, accepted, {
+        "events": read.events, "rulesRun": sum(not r.unread for r in held), "otherDocuments": others,
+        "mapsNotUsed": sorted(set(given) - names.used), "limits": _LIMITS[1:2]})  # fmt: skip
 
 
-_OBJECTS = frozenset({"requestObject", "responseObject"})
+def _added(r: Rule, there: set[str]) -> bool:
+    """Whether the fields that no audit event has are in the log all the same: whoever ships a log can add some."""
+    strange = {f.partition(".")[0] for f in (r.part.fields if r.part else ()) if _place(f)}
+    return bool(strange) and not strange & set(FIELDS) and strange <= there
+
+
+def _count(n: int, what: str) -> str:
+    return f"{n} {what}{'' if n == 1 else 's'}"
 
 
 def _shown(item: Obj) -> Obj:
@@ -612,12 +843,14 @@ def _shown(item: Obj) -> Obj:
         here: Any = item
         for k in path:
             here = here.get(k) if isinstance(here, dict) else None
-        return "" if here is None else str(here)
+        return "" if here is None else _plain(here)
 
-    what = "/".join(x for x in (at("objectRef", "resource"), at("objectRef", "subresource")) if x) or at("requestURI")
+    of = "/".join(x for x in (at("objectRef", "resource"), at("objectRef", "subresource")) if x) or at("requestURI")
     name = "/".join(x for x in (at("objectRef", "namespace"), at("objectRef", "name")) if x)
-    return {"time": at("requestReceivedTimestamp"), "user": at("user", "username"), "verb": at("verb"),
-            "what": f"{what} {name}".strip()[:200], "auditID": at("auditID")}  # fmt: skip
+    acts = " in ".join(x for x in (at("impersonatedUser", "username"), at("impersonatedUser", "groups")) if x)
+    return {"user": at("user", "username"), "actingAs": acts, "verb": at("verb"), "of": of,
+            "what": f"{of} {name}".strip(), "time": at("requestReceivedTimestamp"),
+            "auditID": at("auditID")}  # fmt: skip
 
 
 _ORDER = ("high", "medium", "low")
@@ -673,19 +906,22 @@ def text(r: Obj) -> str:
     if "attacks" in r:
         seen = sum(bool(a["seenBy"]) for a in r["attacks"])
         on = r["recordedOn"]
-        lines.append(f"  {len(r['rules'])} rules see {seen} of {len(r['attacks'])} attacks, recorded on Kubernetes "
-                     f"{on['kubernetes']}")  # fmt: skip
+        lines.append(f"  {_count(len(r['rules']), 'rule')}, and {seen} of {len(r['attacks'])} attacks are seen, "
+                     f"recorded on Kubernetes {on['kubernetes']}")  # fmt: skip
     else:
-        lines.append(f"  {r['rulesRun']} rules over {r['events']} audit events")
-    if r["rulesForOtherLogs"]:
-        lines.append(
-            f"  {r['rulesForOtherLogs']} documents are no rules for the Kubernetes audit log and were left out"
-        )
+        lines.append(f"  {_count(r['rulesRun'], 'rule')} over {_count(r['events'], 'audit event')}")
+    if n := r["otherDocuments"]:
+        lines.append(f"  left out: {_count(n, 'document')} that {'is' if n == 1 else 'are'} no rule for the Kubernetes "
+                     "audit log")  # fmt: skip
+    if r["mapsNotUsed"]:
+        lines.append(f"  no rule has the field that --map names: {', '.join(r['mapsNotUsed'])}")
     for f in r["findings"]:
         lines.append(f"{'accepted' if f['accepted'] else f['severity'].upper()} {f['title']}")
         lines += [f"    {c}" for c in f.get("how", [])[:_SHOWN]]
+        lines += [f"  almost: {x}" for x in f.get("almost", [])[:_SHOWN]]
         fired = f.get("lines", [])
-        lines += [f"    {x['time']} {x['user']} {x['verb']} {x['what']}" for x in fired[:_SHOWN]]
+        lines += [f"    {x['time']} {x['user']}{' acting as ' + x['actingAs'] if x['actingAs'] else ''} {x['verb']} "
+                  f"{x['what'][:200]}" for x in fired[:_SHOWN]]  # fmt: skip
         lines += [f"    and {len(fired) - _SHOWN} more, in --format json"] if len(fired) > _SHOWN else []
         if not f["accepted"]:
             lines.append(f"  meant to be so? --accept {shlex.quote(f['acceptAs'])}")
@@ -700,10 +936,10 @@ def text(r: Obj) -> str:
         )
         if loud:
             lines.append(f"how often they fire on {r['recordedOn']['ordinaryRequests']} requests of ordinary work:")
-            lines += [f"  {x['ordinaryRequests']} times: {x['title']}" for x in loud[:10]]
+            lines += [f"  {_count(x['ordinaryRequests'], 'time')}: {x['title']}" for x in loud[:10]]
         silent = [x["title"] for x in r["rules"] if x["state"] == "silent"]
         if silent:
-            lines.append("rules that no recorded attack is for: " + ", ".join(silent[:10])
+            lines.append("rules that fire on none of the recorded attacks: " + ", ".join(silent[:10])
                          + (f" and {len(silent) - 10} more" if len(silent) > 10 else ""))  # fmt: skip
     if r["notDetermined"]:
         lines.append("not determined:")

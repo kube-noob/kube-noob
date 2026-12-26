@@ -4705,7 +4705,8 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         action="append",
         default=[],
         metavar="FIELD=PATH",
-        help="a field that your product renames, and where it is in the event; repeat",
+        help="a field that your product renames, and where it is in the event, or a prefix as kubernetes.audit.= ; "
+        "repeat",
     )
     pdt.add_argument(
         "--export", default="", metavar="DIR", help="write the recordings and kube-noob's own rules into this directory"
@@ -10428,10 +10429,10 @@ def _posture_detections(a: argparse.Namespace, fmt: str) -> int:
     names = {}
     for x in a.map:
         old, eq, new = x.partition("=")
-        if not eq or not old or not new:
-            raise ConfigError(
-                f"--map takes FIELD=PATH, such as capabilities=requestObject.spec.containers, and not {x}"
-            )
+        whole = old.endswith(".")  # a prefix that a product puts before every field
+        if not eq or not old or (not new and not whole) or (new and new.endswith(".") is not whole):
+            raise ConfigError("--map takes FIELD=PATH, such as capabilities=requestObject.spec.containers, or a prefix "
+                              f"and what stands for it, such as kubernetes.audit.= , and not {x}")  # fmt: skip
         names[old] = new
     files = [(name, load_documents(text)) for name, text in _yaml_files(a.rules)]
     if a.log:

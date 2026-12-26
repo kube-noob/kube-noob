@@ -122,6 +122,7 @@ logsource: {product: kubernetes, service: audit}
 detection:
   change:
     verb: [create, update, patch]
+    objectRef.resource: [pods, deployments, daemonsets, statefulsets, replicasets, replicationcontrollers, jobs]
   pod:
     requestObject.spec.containers.securityContext.privileged: true
   first:
@@ -139,6 +140,7 @@ logsource: {product: kubernetes, service: audit}
 detection:
   change:
     verb: [create, update, patch]
+    objectRef.resource: [pods, deployments, daemonsets, statefulsets, replicasets, replicationcontrollers, jobs]
   pod:
     requestObject.spec.volumes.hostPath.path: [/, /etc, /etc/*, /root*, /var/lib/kubelet*, /var/run*, /run*]
   template:
