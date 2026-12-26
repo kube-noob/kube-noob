@@ -513,7 +513,9 @@ def learn(lines: Iterable[str], until: datetime | None = None, past: Past | None
 
     out = past or Past()
     rest = iter(limits.timed_lines(lines, "reading the log of the past"))
-    first = next((x for x in rest if x.strip()), "").removeprefix("\ufeff")
+    first = next((x for x in rest if x.strip()), "")
+    if 0 <= (at := first.find('{"' + _HEAD)) <= 1:
+        first = first[at:]  # without the mark that some editors put before a file
     if first.startswith('{"' + _HEAD):
         _load(first, rest, out)
         if until is not None and out.last is not None and out.last >= until:
@@ -973,7 +975,7 @@ def report(past: Past, lines: Iterable[str], accepted: Iterable[str] = (), after
     for who, held_ in j.other.items():
         for what_, keys in held_.items():
             for k in keys if what_ in printed else ():
-                if k[-1] == REFUSED:
+                if k[-1] == REFUSED and j.may_judge(k):
                     j.now.of(who).told.add(k)
                 else:
                     j.now.of(who).keep(k)

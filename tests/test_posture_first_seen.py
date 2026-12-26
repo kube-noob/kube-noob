@@ -126,6 +126,8 @@ def test_the_same_work_again_is_nothing_new() -> None:
     (("delete", "deployments.apps", "shop", "a"), "medium", "delete deployments.apps in shop"),
     (("delete", "daemonsets.apps", "falco", "a"), "high", "delete daemonsets.apps in falco"),
     (("delete", "daemonsets.apps", "monitoring", "falco"), "high", "delete daemonsets.apps in monitoring/falco"),
+    (("patch", "configmaps", "monitoring", "falco-rules"), "high", "patch configmaps in monitoring/falco-rules"),
+    (("delete", "services", "tools", "kyverno-svc"), "medium", "delete services in tools/kyverno-svc"),
     (("patch", "deployments.apps/scale", "tools", "kyverno-admission-controller"), "high",
      "patch deployments.apps/scale in tools/kyverno-admission-controller"),
     (("patch", "deployments.apps/scale", "kyverno", "a"), "high", "patch deployments.apps/scale in kyverno"),
@@ -429,7 +431,11 @@ def test_somebody_who_tries_what_it_can() -> None:
     assert said(USUAL, [*look, *later])["otherNew"] == {"eve": ["reads all namespaces", "reads all nodes"]}
     # Nobody can say that they are new when the past holds no reads, or nothing.
     assert said([ev("create", "configmaps", "build", "a")], look)["findings"] == []
-    assert said([], look)["findings"] == []
+    assert said([], look)["findings"] == [] == said([], log)["findings"]
+    past = firstseen.learn([json.dumps(ev("create", "configmaps", "build", "a"))])
+    one, past = firstseen.report(past, map(json.dumps, look))
+    one, past = firstseen.report(past, [json.dumps(ev("create", "pods", "shop", day=21, code=403, who="eve"))])
+    assert one["findings"] == [] and len(one["near"]) == 1
     key = (r["findings"][0]["acceptAs"],)
     # Over days as well, in a mix with what the table knows, and not when each is there already.
     past = firstseen.learn(map(json.dumps, USUAL))
