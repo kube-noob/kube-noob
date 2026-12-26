@@ -26,7 +26,7 @@ import json
 import re
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -247,6 +247,7 @@ class _Known:
     ended: datetime | None
     finished: bool
     on_host: bool
+    taken: datetime | None = None  # when the file that holds it was, or a time before that
 
 
 def _pod(d: Obj) -> _Known:
@@ -285,13 +286,15 @@ def _beat(node: Obj) -> datetime | None:
     return max((t for t in held if t), default=None)
 
 
-def _newest(docs: Sequence[Obj]) -> datetime | None:
-    """The newest time in the Pods and nodes: the export was taken after it."""
+def _taken(docs: Sequence[Obj]) -> datetime | None:
+    """The time that a file was taken after. Nodes say it, and one whose clock is far ahead of all the others is not
+    believed. Without nodes it is the newest time of the Pods, which can be long before."""
+    beats = sorted((t for d in docs if d.get("kind") == "Node" and (t := _beat(d))), reverse=True)
+    if beats:
+        return next((a for a, b in itertools.pairwise(beats) if a - b <= _ROOM), beats[-1])
     out = []
     for d in docs:
-        if d.get("kind") == "Node":
-            out += [_beat(d), _when(d, "metadata", "creationTimestamp")]
-        elif d.get("kind") == "Pod":
+        if d.get("kind") == "Pod":
             p = _pod(d)
             out += [p.since, p.ended, _when(d, "metadata", "creationTimestamp")]
             out += [_when(c, "lastTransitionTime") for c in ap._list(ap._get(d, "status", "conditions"))
@@ -299,18 +302,31 @@ def _newest(docs: Sequence[Obj]) -> datetime | None:
     return max((t for t in out if t), default=None)
 
 
+def _after(at: _Place, taken: datetime | None) -> bool:
+    """Whether all of it was asked after the export was taken."""
+    return taken is not None and at.first is not None and at.first > taken + _ROOM
+
+
 class _Addresses:
     """Whose an address is, by the files."""
 
-    def __init__(self, docs: Sequence[Obj]) -> None:
-        pods = [_pod(d) for d in docs if d.get("kind") == "Pod"]
-        self.newest = _newest(docs)
+    def __init__(self, files: Sequence[tuple[str, Sequence[Obj]]]) -> None:
+        #: The files that hold Pods or nodes, and the time that each was taken after
+        self.taken = {name: _taken(held) for name, held in files if any(d.get("kind") in ("Pod", "Node") for d in held)}
+        pods = [
+            replace(_pod(d), taken=self.taken[name]) for name, held in files for d in held if d.get("kind") == "Pod"
+        ]
+        docs = [d for _, held in files for d in held]
+        #: The same for the nodes: the oldest of them
+        self.machines = min((t for name, held in files if any(d.get("kind") == "Node" for d in held)
+                             and (t := self.taken[name])), default=None)  # fmt: skip
         self.pods = {(p.who, p.uid): p for p in pods}
         self.nodes: dict[str, set[str]] = {}
         self.uids: dict[str, str] = {}
         self.since: dict[str, datetime | None] = {}
         self.masters: set[str] = set()
-        self.of: dict[str, list[tuple[str, str, datetime | None, datetime | None]]] = defaultdict(list)
+        #: address -> who had it, since when, until when, and when that was written down
+        self.of: dict[str, list[tuple[str, str, datetime | None, datetime | None, datetime | None]]] = defaultdict(list)
         ranges: dict[str, list[Any]] = {}
         for d in docs:
             if d.get("kind") != "Node":
@@ -327,14 +343,14 @@ class _Addresses:
             if isinstance(labels, dict) and any(f"node-role.kubernetes.io/{x}" in labels for x in _MASTERS):
                 self.masters.add(name)
             for ip in self.nodes[name]:
-                self.of[ip].append(("node", name, self.since[name], None))
+                self.of[ip].append(("node", name, self.since[name], None, None))
             ranges[name] = [n for c in (ap._list(ap._get(d, "spec", "podCIDRs")) or [ap._get(d, "spec", "podCIDR")])
                             if (n := _network(c)) is not None]  # fmt: skip
         inner = [p for p in pods if not p.on_host and p.own]
         for p in inner:
             if not p.finished or p.ended is not None:
                 for ip in p.own:
-                    self.of[ip].append(("Pod", p.who, p.since, p.ended))
+                    self.of[ip].append(("Pod", p.who, p.since, p.ended, p.taken))
         # Calico and others give out addresses of their own and leave a node's range unused, so the ranges count only
         # where every Pod of the files is in that of its node.
         true = all(_within(ip, ranges.get(p.node, [])) for p in inner for ip in p.own)
@@ -357,8 +373,8 @@ class _Addresses:
         """The Pods and nodes that had the address when it was last used. One that came later only has it now. The
         clocks may differ in favour of the Pod that asks, and not against it."""
         out = []
-        for kind, name, since, ended in self.of.get(ip, []):
-            if kind == "Pod" and self.too_late(at):
+        for kind, name, since, ended, taken in self.of.get(ip, []):
+            if _after(at, taken):
                 continue  # it may have been anybody's by then
             slack = _SLACK if name == me else timedelta(0)
             if at.last is None or (
@@ -366,10 +382,6 @@ class _Addresses:
             ):
                 out.append((kind, name))
         return out
-
-    def too_late(self, at: _Place) -> bool:
-        """Whether all of it was asked after the export was taken."""
-        return self.newest is not None and at.first is not None and at.first > self.newest + _ROOM
 
     def inside(self, ip: str) -> bool:
         """Whether an address can be one of the cluster or of the machines around it."""
@@ -380,7 +392,7 @@ class _Addresses:
         """The Pod or node that had the address then, or the node whose Pods have such addresses, or two empty words."""
         if held := self.holders(ip, at):
             return held[0]
-        number = _number(ip)
+        number = _number(ip) if not _after(at, self.machines) else None
         for (version, length), networks in self.ranges.items() if number else ():
             if number and number[0] == version:
                 shift = (32 if version == 4 else 128) - length
@@ -638,7 +650,7 @@ def _pods(st: _Answer, doubtful: set[tuple[str, str]]) -> None:
                 unsure = "its node's own credential comes from there, and whether that is the node is not known"
             elif since is not None and at.last is not None and at.last < since:
                 unsure = "the Pod got the address it has now later than that"
-            elif kind != "node" and known.too_late(at):
+            elif kind != "node" and h.at is not None and _after(at, h.at.taken):
                 unsure = "the export is older than that, and the Pod may have got another address"
             elif homes[id(h)] or near(h) or (h.node in straight and len(never[ip]) == 1):
                 away[ip] = f"{kind} {name}".strip() or "nobody in the files"
@@ -725,7 +737,7 @@ def _nodes(st: _Answer) -> set[tuple[str, str]]:
                 unsure["the control plane passed it on and says that it came from the node", ip].add(node)
             elif ip in ways and node in crowd[ip]:
                 unsure["", ip].add(node)
-            elif kind != "a Pod of node" and known.too_late(at) and instead(node, at):
+            elif _after(at, known.machines) and instead(node, at):
                 unsure["the export is older than that, and the node may have got another address", ip].add(node)
             elif kind in ("Pod", "a Pod of node") or (homes[node] and not (begins and at.last and at.last < begins)):
                 away[ip] = f"{kind} {name}".strip() or "nobody in the files"
@@ -862,12 +874,16 @@ def _gaps(st: _Answer, every: bool, ours: set[Account]) -> None:
     for (_, end), (start, _) in itertools.pairwise(times):
         st.open(f"hole={end:%Y%m%dT%H%M%S}-{start:%Y%m%dT%H%M%S}",
                 f"the log holds nothing between {_at(end)} and {_at(start)}")  # fmt: skip
-    if known.newest is None:
-        st.open("", "the files do not say when they were taken: export nodes and pods with kubectl get -o yaml")
-    elif times and times[-1][1] > known.newest + _ROOM:
-        st.open(f"older={known.newest:%Y%m%dT%H%M%S}-{times[-1][1]:%Y%m%dT%H%M%S}", f"the log goes on until "
-                f"{_at(times[-1][1])} and the newest thing in the export is of {_at(known.newest)}: whose an address "
-                "was after that is not known. Export again")  # fmt: skip
+    old = {name: t for name, t in known.taken.items() if t is not None and times and times[-1][1] > t + _ROOM}
+    if silent := sorted(name for name, t in known.taken.items() if t is None):
+        st.open("", f"{_cut(silent, 3)} does not say when it was taken: export nodes and pods into one file, with "
+                "kubectl get -o yaml", names=silent)  # fmt: skip
+    if old:
+        first, end = min(old.values()), times[-1][1]
+        key = f"older={first:%Y%m%dT%H%M%S}-{end:%Y%m%dT%H%M%S}@{_digest(sorted(old))}"
+        st.open(key, f"the log goes on until {_at(end)}, "
+                f"and the newest time in {_cut(sorted(old), 3)} is {_at(first)}: whose an address was "
+                "after that is not known. Export nodes and pods again, into one file", names=old)  # fmt: skip
     if not every:
         st.open("every-api-server", "each API server writes a log of its own: are these the logs of every one "
                 "(--every-api-server)?")  # fmt: skip
@@ -929,7 +945,8 @@ def report(
     read = onenode._Reading(files)
     cluster = read.cluster()
     docs = [d.data for _, held in files for d in held if isinstance(d.data, dict)]
-    st = _Answer(_Addresses(docs), trail)
+    held_ = [(name, [d.data for d in held if isinstance(d.data, dict)]) for name, held in files]
+    st = _Answer(_Addresses(held_), trail)
 
     @functools.cache
     def good_for(a: Account) -> tuple[str, str]:

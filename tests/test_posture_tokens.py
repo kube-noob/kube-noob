@@ -685,13 +685,20 @@ def test_two_exports_of_one_cluster() -> None:
 
     old = cluster()
     assert two(old, cluster())["verdict"] == "ok"
+    # Nodes say when a file was taken, and Pods alone do not.
     for split in (2, -1):  # by kind, and the Pods of one namespace in two files
-        assert two(old[:split], old[split:])["verdict"] == "ok"
+        r = two(old[:split], old[split:])
+        said = "the newest time in b.json is 2026-12-01 00:00:00Z: whose an address was after that is not known"
+        assert said in open_(r) and len(r["notDetermined"]) == 1
+    web = {k: v for k, v in old[-2].items() if k != "status"}
+    web["metadata"] = {**web["metadata"]}
+    del web["metadata"]["creationTimestamp"]
+    assert "b.json does not say when it was taken" in open_(two(old[:-2], [web]))
     assert two(old, [*old[:2], pod("more", "n1", "10.244.1.9")])["verdict"] == "ok"  # by application, nodes in both
-    assert two(old, old[-2:-1])["verdict"] == "ok"  # all of them, and one alone
+    assert ids(two(old, old[-2:-1])) == []  # all of them, and one alone
     manifest = {k: v for k, v in old[-2].items() if k != "status"}
     manifest["metadata"] = {"name": "web", "namespace": "shop"}
-    assert two(old, [manifest])["verdict"] == "ok"
+    assert ids(two(old, [manifest])) == []
     moved, ended, later = cluster(), cluster(), cluster()
     moved[-2]["status"].update(podIP="10.244.2.9", podIPs=[{"ip": "10.244.2.9"}])
     ended[-2]["status"]["phase"] = "Succeeded"
@@ -709,7 +716,9 @@ def test_a_log_that_goes_on_after_the_export() -> None:
     late = [event("system:node:n1", NODES["n1"], 60 * m) for m in range(3, 60, 5)]
     assert ask([*HOME, *late[:8]])["verdict"] == "ok"  # until 10:38, and the export is of 10:30
     r = ask([*HOME, *late])
-    assert "the log goes on until 2026-12-01 10:58:00Z and the newest thing in the export is of" in open_(r)
+    assert "the log goes on until 2026-12-01 10:58:00Z, and the newest time in e.json is 2026-12-01 10:30:00Z" in open_(
+        r
+    )
     assert ask([*HOME, *late], accepted=[r["notDetermined"][0]["acceptAs"]])["verdict"] == "ok"
     # Whoever has the address of a Pod of the export by then is not that Pod, and the Pod may have another one.
     said = open_(ask([*HOME, *late, used("7", "10.244.2.2", "gone", "n1", at=3500)]))
@@ -726,7 +735,19 @@ def test_a_log_that_goes_on_after_the_export() -> None:
     for o in world:
         o["metadata"].pop("creationTimestamp", None)
         o.get("status", {}).pop("conditions", None)
-    assert "do not say when they were taken" in open_(ask(HOME, world))
+    assert "does not say when it was taken" in open_(ask(HOME, world))
+
+
+def test_a_clock_that_is_far_ahead_is_not_believed() -> None:
+    world = cluster()
+    world[0]["status"]["conditions"][0] = {"type": "Ready", "lastHeartbeatTime": "2027-05-01T10:00:00Z"}
+    later = change(used("7", "10.244.2.2", "gone", "n1"), requestReceivedTimestamp="2026-12-01T10:55:00.000000Z")
+    assert "the newest time in e.json is 2026-12-01 10:30:00Z" in open_(ask([*HOME, later], world))
+
+
+def test_the_range_of_a_node_ends_with_the_export() -> None:
+    later = change(used("7", "10.244.2.7", "gone", "n1"), requestReceivedTimestamp="2026-12-01T10:55:00.000000Z")
+    assert "10.244.2.7: the Pod is not in the files" in open_(ask([*HOME, later], ranged(cluster())))
 
 
 def test_what_cannot_be_told() -> None:
@@ -756,7 +777,8 @@ def test_a_log_that_leaves_reads_out() -> None:
 def test_a_hole_in_the_log() -> None:
     late = change(used("1", "10.244.2.2", at=5), requestReceivedTimestamp="2026-12-05T10:00:00.000000Z")
     world = cluster()
-    world[0]["status"]["conditions"] = [{"type": "Ready", "lastHeartbeatTime": "2026-12-05T10:01:00Z"}]
+    for i in (0, 1):
+        world[i]["status"]["conditions"] = [{"type": "Ready", "lastHeartbeatTime": "2026-12-05T10:01:00Z"}]
     r = ask([*HOME, late], world)
     assert "the log holds nothing between 2026-12-01 10:00:02Z and 2026-12-05 10:00:00Z" in open_(r)
     assert ask([*HOME, late], world, accepted=[r["notDetermined"][0]["acceptAs"]])["verdict"] == "ok"
