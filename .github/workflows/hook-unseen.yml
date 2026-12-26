@@ -14,6 +14,7 @@ on:
       - "scripts/unseen_kind_test.py"
       - "scripts/accounts_kind_test.py"
       - "scripts/ready_kind_test.py"
+      - "scripts/token_kind_test.py"
       - ".github/workflows/hook-unseen.yml"
   schedule:
     - cron: "17 6 * * 3"
@@ -29,7 +30,7 @@ concurrency:
 jobs:
   audit-log:
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -62,5 +63,10 @@ jobs:
       - name: Which policies may refuse, and what stops when they do (G673)
         if: always()
         run: python scripts/ready_kind_test.py --image "$NODE_IMAGE"
+        env:
+          NODE_IMAGE: ${{ matrix.node }}
+      - name: Who made a token, and who used it (G677)
+        if: always()
+        run: python scripts/token_kind_test.py --image "$NODE_IMAGE"
         env:
           NODE_IMAGE: ${{ matrix.node }}
