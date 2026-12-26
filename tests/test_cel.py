@@ -359,3 +359,44 @@ def test_small_things_go_does_its_own_way() -> None:
     assert _says('"%.2f".format([object.spec.f]) == "2.50"', f=2.5) is True
     assert str(_says('object.spec.a.reverse() == "cba"', a="abc")).startswith("error")
     assert _says('object.spec.a.findAll("a*") == ["", "aa", ""]', a="baac") is True
+
+
+def test_a_constant_that_cannot_be_worked_out_is_found_wherever_it_stands() -> None:
+    # An API server works out the conversions of constants when it stores a policy, and stores none that has an error
+    # there. Kubernetes 1.35 said "integer overflow" of a policy whose `int(1e+21)` no object would ever have reached.
+    for source, why in [
+        ("false ? int(1e21) : 0", "integer overflow"),
+        ('object.a ? duration(string(int(dyn(1e+21))) + "s") : duration("1s")', "integer overflow"),
+        ('[1].exists(x, x == 2 && duration("a") == duration("1s"))', "invalid duration"),
+        ('{"a": [uint(-1)]}', "unsigned integer overflow"),
+        ('object.a.matches("(") || true', "regular expression"),
+    ]:
+        assert why in cel.constant_fault(source), source
+    for source in ['int(object.a)', 'duration("1h") > duration("1m")', "string(1.5)", 'object.a.matches("^a$")',
+                   "[1, 2].map(x, int(x))", "object.b[?int(object.a)]", "-9223372036854775808"]:  # fmt: skip
+        assert cel.constant_fault(source) == "", source
+
+
+def test_an_expression_too_large_to_read_is_not_known_and_no_error_of_the_policy() -> None:
+    long = " + ".join(["1"] * 40_000)
+    deep = "(" * 250 + "true" + ")" * 250
+    for source in (long, deep):
+        for what in (cel.Unsupported, cel.CelSyntaxError):
+            with pytest.raises(what):
+                cel.evaluate(source, {})
+        assert vap.decide(_policy(source), [_binding()], vap.Request(POD)).outcome == "undetermined"
+    with pytest.raises(cel.CelSyntaxError) as wrong:
+        cel.evaluate("1 +", {})
+    assert not isinstance(wrong.value, cel.Unsupported)
+
+
+def test_a_message_is_said_as_the_server_says_it() -> None:
+    def said(expression: str) -> str:
+        p = _policy("false")
+        p["spec"]["validations"][0].update(message=" the policy's own ", messageExpression=expression)
+        return str(vap.decide(p, [_binding()], vap.Request(POD)).violations[0].message)
+
+    assert said("' no: ' + ''") == "no:"
+    # A blank, one with a line break in it, or one longer than 5 KiB is not said, and the policy's own words are.
+    for not_said in ("'  '", "'a\\nb'", "['" + "a" * 100 + "'].map(x, " + " + ".join(["x"] * 60) + ")[0]"):
+        assert said(not_said) == "the policy's own", not_said[:20]

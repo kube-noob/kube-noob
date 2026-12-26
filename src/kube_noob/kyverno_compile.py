@@ -2243,6 +2243,19 @@ def compile_policy(
 MAX_EXPRESSION = 100_000
 
 
+def storable(text: str) -> None:
+    """Refuse an expression an API server would not take, for its length or for a constant it cannot work out, or
+    that kube-noob's own reader could not decide."""
+    if len(text) > MAX_EXPRESSION:
+        raise Refused(f"an expression of {len(text)} characters, where an API server takes {MAX_EXPRESSION}")
+    try:
+        fault = cel.constant_fault(text)
+    except cel.CelSyntaxError as exc:
+        raise Refused(f"an expression kube-noob's own reader does not take: {exc}") from exc
+    if fault:
+        raise Refused(f"a constant that an API server works out when it stores the policy, and cannot: {fault}")
+
+
 def _readable(c: Compiled) -> None:
     """Refuse what the API server would not store for its size, or what kube-noob's own reader could not decide."""
     total = 0
@@ -2251,14 +2264,9 @@ def _readable(c: Compiled) -> None:
         parts = [*(spec.get("matchConditions") or []), *(spec.get("variables") or []), *(spec.get("validations") or [])]
         for text in [str(p["expression"]) for p in parts]:
             total += len(text)
-            if len(text) > MAX_EXPRESSION:
-                raise Refused(f"an expression of {len(text)} characters, where an API server takes {MAX_EXPRESSION}")
-            try:
-                cel.parse(text)
-            except cel.CelSyntaxError as exc:
-                if c.how == "cel":
-                    continue  # the policy's own words: `policy admit` says what is wrong with them
-                raise Refused(f"an expression kube-noob's own reader does not take: {exc}") from exc
+            # Of a rule already written in CEL the words are the policy's own: `policy admit` says what is wrong there.
+            if c.how != "cel" or len(text) > MAX_EXPRESSION:
+                storable(text)
     if total > 60_000:
         c.notes.append(f"{total} characters of CEL: an API server needs some seconds to check them when it is stored")
 

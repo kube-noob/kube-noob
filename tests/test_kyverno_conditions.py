@@ -642,6 +642,20 @@ def test_two_literals_have_one_answer_and_no_expression_is_stored_for_it() -> No
     assert kc.status(c, vap.Request(_probe()))[0] == "fail"
 
 
+@pytest.mark.parametrize("operator", ["DurationGreaterThanOrEquals", "DurationLessThan", "GreaterThan", "LessThan"])
+@pytest.mark.parametrize("value", [1e21, "1e21", 9.1e9, "1e400", 90, "90.5", -30])
+def test_a_number_past_what_a_duration_holds_is_no_constant_the_server_fails_on(operator: str, value: Any) -> None:
+    # Kubernetes 1.35 stored no policy for DurationGreaterThanOrEquals and 1e+21: "integer overflow".
+    for a, b in [("{{ request.object.a }}", value), (value, "{{ request.object.a }}")]:
+        c = kc.compile_policy(_policy(_rule(_one(a, operator, b))))[0]
+        assert c.objects, c.refused
+        for v in c.objects[0]["spec"]["variables"]:
+            assert cel.constant_fault(v["expression"]) == ""
+    c = kc.compile_policy(_policy(_rule(_one("{{ request.object.a }}", "DurationGreaterThanOrEquals", 90.7))))[0]
+    assert [kc.status(c, vap.Request(_probe(a=a)))[0] for a in ("90s", "89s", 90, 89.9, "x")] == [
+        "fail", "pass", "fail", "pass", "pass"]  # fmt: skip
+
+
 def test_a_list_of_lists_is_flattened_without_a_function_only_newer_api_servers_have() -> None:
     """`flatten`, `lists.range` and their like are taken in a new policy from Kubernetes 1.35 on (an API server takes
     what the one before it had), and a cluster of 1.33 turned eight policies of the library down for them."""

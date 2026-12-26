@@ -588,6 +588,24 @@ def test_the_message_is_the_rules_own_or_else_kyvernos() -> None:
     assert '"baseline:": (' in refusal(_policy({"level": "baseline"}))
 
 
+def test_a_refusal_for_a_variable_names_the_variable_and_no_control_of_the_standard() -> None:
+    # Kyverno ends a rule in an error where a variable of its preconditions is not there. The object breaks no control,
+    # and to say that it violates the standard, with no control named, sends the reader looking for one.
+    pre = {"all": [{"key": "{{ request.object.metadata.labels.team }}", "operator": "NotEquals", "value": "x"}]}
+    c = kc.compile_policy(_policy(_base(), preconditions=pre))[0]
+
+    def said(pod: Obj) -> str:
+        d = vap.decide(c.objects[0], c.objects[1:], vap.Request(pod))
+        assert d.outcome == "denied"
+        return str(d.violations[0].message)
+
+    assert said(FINE) == "Kyverno has an error here: a variable of the rule, or of an exception, that it cannot work out"
+    broken = {**BROKEN, "metadata": {**BROKEN["metadata"], "labels": {"team": "y"}}}
+    assert "violates PodSecurity" in said(broken) and "Forbidden reason" in said(broken)
+    fine = {**FINE, "metadata": {**FINE["metadata"], "labels": {"team": "y"}}}
+    assert vap.decide(c.objects[0], c.objects[1:], vap.Request(fine)).outcome == "allowed"
+
+
 def test_an_audited_rule_only_reports_also_an_object_it_cannot_read_beside_an_enforced_rule() -> None:
     audit = kc.compile_policy(_policy(_base(), action="Audit"))[0]
     assert [o["spec"].get("validationActions") for o in audit.objects] == [None, ["Audit"]]

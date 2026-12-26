@@ -521,6 +521,10 @@ def _one(
     return verdict if failed else "undetermined" if untold else "allowed"
 
 
+#: The longest message an API server takes from a messageExpression, in bytes: past it the policy's own words are said.
+MAX_MESSAGE = 5 * 1024
+
+
 def _message(v: Obj, names: Mapping[str, Any], expression: str, error: str) -> str:
     if error:
         return f"the expression failed ({error}), which refuses under failurePolicy: Fail"
@@ -528,7 +532,8 @@ def _message(v: Obj, names: Mapping[str, Any], expression: str, error: str) -> s
     if isinstance(made, str):
         try:
             text = cel.evaluate(made, names)
-            if isinstance(text, str) and text.strip() and "\n" not in text:
+            text = text.strip(cel.GO_SPACE) if isinstance(text, str) else ""
+            if text and "\n" not in text and len(text.encode("utf-8", "surrogatepass")) <= MAX_MESSAGE:
                 return text
         except (cel.CelError, cel.Unsupported):
             pass

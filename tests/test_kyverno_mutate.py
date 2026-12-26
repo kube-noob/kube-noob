@@ -677,6 +677,21 @@ def test_a_rule_with_targets_is_read_for_the_object_admitted_against_the_others(
     assert km.existing(rules, _secret("s9"), others) == []
 
 
+def test_a_rule_with_targets_too_long_to_read_is_undetermined_and_stops_nothing_after_it() -> None:
+    labels = {f"l{i}": "{{ target.data.k" + str(i) + " || 'x' }}-{{ request.object.metadata.name }}" for i in range(400)}
+    policy = _policy({"targets": [{"apiVersion": "v1", "kind": "Secret"}],
+                      "patchStrategicMerge": {"metadata": {"labels": labels}}},
+                     {"targets": [{"apiVersion": "v1", "kind": "Pod"}],
+                      "patchStrategicMerge": {"metadata": {"labels": {"a": "b"}}}}, kinds=("ConfigMap",))  # fmt: skip
+    rules = km.compile_existing(policy)
+    assert [e.refused for e in rules] == ["", ""] and len(rules[0].patches[0]) > 100_000
+    trigger = {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "trig", "namespace": "ns1"}}
+    pod = {"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "p", "namespace": "ns1"}}
+    rows = km.existing(rules, trigger, [_secret("s1"), pod])
+    assert [(r["name"], r["outcome"], r.get("why")) for r in rows] == [
+        ("s1", "undetermined", "the expression is too long"), ("p", "mutated", None)]  # fmt: skip
+
+
 def test_two_targets_on_one_object_are_not_put_in_an_order() -> None:
     policy = _targets_policy(name="s1")
     policy["spec"]["rules"][0]["mutate"]["targets"].append({"apiVersion": "v1", "kind": "Secret", "name": "s*"})
