@@ -135,7 +135,10 @@ def made_by(name: str, doc: Any) -> list[Made]:
         title = str(about.get("title") or "")
         commands = ("posture contain",) if title.startswith("kube-noob posture contain") else ("audit", "gate")
         return [Made(name, str(about.get("version")), commands)] if title.startswith("kube-noob ") else []
-    objects = doc["items"] if isinstance(doc.get("items"), list) else [doc]
+    if schema.startswith("kube-noob/observed-policy ") and isinstance(doc.get("workloads"), list):
+        objects = [_map(_map(w).get("proposal")).get("policy") for w in doc["workloads"]]
+    else:
+        objects = doc["items"] if isinstance(doc.get("items"), list) else [doc]
     notes = [_map(_map(_map(o).get("metadata")).get("annotations")) for o in objects]
     found = [_BY.fullmatch(str(n.get("kube-noob.io/generated-by") or "")) for n in notes]
     return list(dict.fromkeys(Made(name, m[1], (m[2],)) for m in found if m))

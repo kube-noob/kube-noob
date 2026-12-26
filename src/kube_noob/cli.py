@@ -10642,10 +10642,12 @@ def _withdrawn(a: argparse.Namespace, fmt: str) -> int:
     """`kube-noob withdrawn` (G685)."""
     from kube_noob import withdrawn
 
+    if "" in a.report:
+        raise ConfigError("a report without a name: is a variable empty?")
     if folder := next((f for f in [*a.report, a.newer] if f and f != "-" and Path(f).is_dir()), None):
         raise ConfigError(f"{folder} is a folder: give the reports in it by name")
     kept = withdrawn.load(_read(a.newer) if a.newer else None)
-    if a.made_with and a.made_with not in kept.commands:
+    if a.made_with and a.made_with not in kept.commands and not (a.report or a.made_by):
         raise ConfigError(f"the list has nothing about {a.made_with!r}, right or wrong. It has answers of: "
                           f"{', '.join(kept.commands)}")  # fmt: skip
     if bad := [v for v in a.made_by if not re.fullmatch(r"\d{1,4}\.\d{1,4}\.\d{1,4}", v)]:
@@ -10654,6 +10656,8 @@ def _withdrawn(a: argparse.Namespace, fmt: str) -> int:
     asked = [] if a.report else [withdrawn.Made(v, v, only) for v in a.made_by]
     unread = []
     for name, made, silent in withdrawn.from_files((f, _read(f)) for f in a.report):
+        if other := next((m for m in made if only and m.commands and a.made_with not in m.commands), None):
+            raise ConfigError(f"{name} says that it is of {' or '.join(other.commands)}, and not of {a.made_with}")
         asked += [withdrawn.Made(name, m.version, only or m.commands) for m in made]
         unread += [name] if silent else []
     if a.report and a.made_by:  # what the reports do not say

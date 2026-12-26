@@ -19,6 +19,7 @@ import sys
 import tempfile
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -71,6 +72,12 @@ def lay_out(entry: Obj, work: Path) -> None:
     for name, text in (entry.get("files") or {}).items():
         (work / name).parent.mkdir(parents=True, exist_ok=True)
         (work / name).write_text(text, encoding="utf-8")
+    for name, many in (entry.get("lines") or {}).items():
+        start = datetime.fromisoformat(many["from"])
+        at = [(start + timedelta(seconds=i * many["every"])).strftime("%Y-%m-%dT%H:%M:%S.000000Z")
+              for i in range(many["count"])]  # fmt: skip
+        lines = [*((t, many["line"].replace("{at}", t)) for t in at), (many["then"], many["last"])]
+        (work / name).write_text("".join(f"{line}\n" for _, line in sorted(lines)), encoding="utf-8")
     for name, target in (entry.get("links") or {}).items():
         (work / name).symlink_to(target)
 

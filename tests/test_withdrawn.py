@@ -66,7 +66,7 @@ def test_a_crash_is_no_right_answer() -> None:
 
 
 def test_each_entry_was_wrong_in_a_release_and_says_what_to_do() -> None:
-    assert len(KEPT.entries) >= 27 and len({e["id"] for e in KEPT.entries}) == len(KEPT.entries)
+    assert len(KEPT.entries) >= 33 and len({e["id"] for e in KEPT.entries}) == len(KEPT.entries)
     assert KEPT.releases == sorted(KEPT.releases, key=withdrawn.order)
     for e in KEPT.entries:
         assert set(e["wrongIn"]) == {withdrawn.command_of(r) for r in e["runs"]}
@@ -167,6 +167,7 @@ def test_what_a_report_says_of_who_made_it(tmp_path: Path, monkeypatch: pytest.M
     assert said(*contain, "--format", "sarif") == ([(here, ("posture contain",))], False)
     assert wrote("c.json", *contain, "--receipt") == ([(here, ("posture contain",))], False)
     assert said(*contain, "--oscal") == ([(here, ("posture contain",))], False)
+    assert said(*netpol, "--format", "json") == ([(here, ("posture netpol",))], False)
     assert said(*netpol, "--format", "sarif") == ([(here, ("posture netpol",))], False)
     assert wrote("n.yaml", *netpol, "--write-policy") == ([(here, ("posture netpol",))], False)
     assert said("audit", "-f", "m.yaml", "--format", "json") == ([], True)  # it does not say its version
@@ -219,11 +220,15 @@ def test_a_report_that_says_nothing_is_never_left_out(tmp_path: Path, capsys: py
     for order in ((good, junk), (junk, good), (junk,)):
         code, out, _ = run(capsys, *map(str, order))
         assert code == 5 and f"{junk} does not say which version" in out
-    code, out, _ = run(capsys, str(good), str(junk), "--version", "0.14.0", "--command", "verify")
+    code, out, _ = run(capsys, str(junk), "--version", "0.14.0", "--command", "verify")
     assert code == 1 and f"{junk}: made by 0.14.0, verify" in out
+    assert run(capsys, str(good), str(junk), "--version", "0.14.0")[0] == 1
     assert run(capsys, str(good), "--version", "0.14.0")[0] == 2  # it says its version itself
     assert run(capsys, str(junk), "--version", "0.14.0", "--version", "0.13.0")[0] == 2
     assert run(capsys, str(tmp_path))[0] == 2  # a folder
+    assert run(capsys, "")[0] == 2  # an empty variable
+    assert run(capsys, str(good), "--command", "verify")[0] == 2  # it says its command itself
+    assert run(capsys, str(good), "--command", "gate")[0] == 0
 
 
 def test_a_newer_list_is_a_file(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -231,6 +236,11 @@ def test_a_newer_list_is_a_file(tmp_path: Path, capsys: pytest.CaptureFixture[st
     newer.write_text(LIST)
     code, out, _ = run(capsys, "--list", str(newer), "--version", "0.10.0")
     assert code == 1 and "Two is wrong" in out and "right from: the next release" in out
+
+
+def test_a_command_that_the_list_has_nothing_about(capsys: pytest.CaptureFixture[str]) -> None:
+    code, out, _ = run(capsys, "--version", "0.17.0", "--command", "explain")
+    assert code == 5 and "nothing about explain, right or wrong" in out
 
 
 @pytest.mark.parametrize("words", [("--version", "soon"), ("--command", "nothing"), ("--version", "0.14")])
