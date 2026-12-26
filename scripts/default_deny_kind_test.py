@@ -21,6 +21,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -135,6 +136,32 @@ def flows(home: Path) -> list[str]:
         path.write_text(held, encoding="utf-8")
         out += ["--flows", str(path)]
         print(f"{name}: {len(held.splitlines())} flows", flush=True)
+        for row, n in sorted(shapes(held).items()):
+            print(f"  {n:5} {row}")
+    return out
+
+
+def shapes(held: str) -> Counter[str]:
+    """What kinds of records there are of the servers' connections: from which end, which way, and about whom."""
+    out: Counter[str] = Counter()
+    for line in held.splitlines():
+        body = json.loads(line)
+        f = body.get("flow") or {}
+        ends = []
+        for side, ip in (("source", "source"), ("destination", "destination")):
+            e = f.get(side) or {}
+            who = f"{e.get('namespace')}/{e.get('pod_name')}" if e.get("pod_name") else ""
+            if not who:
+                who = ",".join(x for x in e.get("labels") or [] if x.startswith("reserved:")) or "?"
+            ends.append(f"{who} {(f.get('IP') or {}).get(ip)}")
+        if not any(x.startswith(("web/", "shop/")) for x in ends):
+            continue
+        proto, l4 = next(iter((f.get("l4") or {"none": {}}).items()))
+        ports = [p if (p := l4.get(k)) and p < 30000 else "high" for k in ("source_port", "destination_port")]
+        flags = "+".join(sorted(k for k, v in (l4.get("flags") or {}).items() if v))
+        out[f"{body.get('node_name')} {f.get('verdict')} {f.get('traffic_direction')} reply={f.get('is_reply')} "
+            f"{f.get('trace_observation_point')} {f.get('trace_reason')} {proto} {ends[0]}:{ports[0]} -> "
+            f"{ends[1]}:{ports[1]} {flags} {f.get('drop_reason_desc') or ''}"] += 1  # fmt: skip
     return out
 
 
