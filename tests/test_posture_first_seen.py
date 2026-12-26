@@ -157,7 +157,7 @@ def test_what_an_attacker_has_a_use_for(event: tuple[str, ...], level: str, what
         (new,) = [*(n for f in r["findings"] for n in f["new"]), *r["near"]]
         if event[1].endswith("/proxy") and code not in (401, 403):  # what is behind it answered
             assert new["severity"] == level and "succeed" not in new["why"]
-        elif code >= 500:
+        elif code >= 500 and not what.startswith("reads"):
             assert new["severity"] == level and "may be done all the same" in new["why"]
         else:
             assert new["why"].endswith(": did not succeed") and bool(r["findings"]) is (level == "high")
@@ -424,6 +424,12 @@ def test_somebody_who_tries_what_it_can() -> None:
     r = said(USUAL, look)
     assert news(USUAL, look) == [("medium", "tried what it may not do")]
     assert r["findings"][0]["new"][0]["names"][0] == "reads all events of every namespace" and r["otherNew"] == {}
+    # One that is let in later in the same log is named beside it.
+    later = [{**x, "responseStatus": {"code": 200}} for x in look[:2]]
+    assert said(USUAL, [*look, *later])["otherNew"] == {"eve": ["reads all namespaces", "reads all nodes"]}
+    # Nobody can say that they are new when the past holds no reads, or nothing.
+    assert said([ev("create", "configmaps", "build", "a")], look)["findings"] == []
+    assert said([], look)["findings"] == []
     key = (r["findings"][0]["acceptAs"],)
     # Over days as well, in a mix with what the table knows, and not when each is there already.
     past = firstseen.learn(map(json.dumps, USUAL))
@@ -551,7 +557,11 @@ def test_what_may_have_been_done_is_not_covered_by_what_was_not() -> None:
     past = firstseen.learn(firstseen.save(past).splitlines())
     r, past = firstseen.report(past, map(json.dumps, [ev(*pod, day=20, code=x) for x in (500, 504, 403, 409)]))
     assert r["verdict"] == "ok" and r["near"] == []
-    assert news([*USUAL, ev(*pod, code=500)], [ev(*pod, day=20)])[0][0] == "medium"
+    r = said([*USUAL, ev(*pod, code=500)], [ev(*pod, day=20)])
+    assert r["findings"][0]["new"][0]["why"].endswith("the answer was an error of the server until now")
+    # An error gives nothing out.
+    r = said(USUAL, [ev("list", "secrets", day=20, code=503)])
+    assert r["findings"][0]["severity"] == "medium" and r["findings"][0]["new"][0]["why"].endswith("did not succeed")
 
 
 def test_an_answer_that_came_through_an_open_proxy() -> None:
@@ -564,7 +574,8 @@ def test_an_answer_that_came_through_an_open_proxy() -> None:
     assert news(USUAL, [ev("create", "pods", "shop", day=20, code=403, **let)])[0][0] == "near"
 
 
-def test_only_what_was_printed_is_taken_for_told() -> None:
+def test_only_what_was_printed_is_taken_for_told(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(firstseen, "_PRINTED", 40)
     kinds = [f"k{chr(97 + i // 26)}{chr(97 + i % 26)}.example.com" for i in range(60)]
     log = [ev("list", k, day=20, who=w) for k in kinds for w in ("a", "b")] + [ev("create", "zz.example.com", day=20)]
     few = [ev("list", "a.example.com", day=20, who=w) for w in ("a", "b")] + [ev("list", "b.example.com", day=20),
@@ -576,17 +587,43 @@ def test_only_what_was_printed_is_taken_for_told() -> None:
     out = firstseen.text(r)
     # What changes something comes first, and what few did.
     assert "not in the table of what is judged here: create zz.example.com, " in out
-    assert "and 21 more, in --format json and with the next log" in out and len(r["otherKinds"]) == 61
+    assert "and 21 more, in --format json, and told again if they happen again" in out and len(r["otherKinds"]) == 61
     r, past = firstseen.report(past, map(json.dumps, log))
-    assert len(r["otherKinds"]) == 21
+    assert len(r["otherKinds"]) == 21 and " more, in --format json" not in firstseen.text(r)
     assert firstseen.report(past, map(json.dumps, log))[0]["otherKinds"] == []
     past = firstseen.learn(map(json.dumps, [*USUAL, *(ev("get", "secrets", f"n{k[1:3]}", "a") for k in kinds)]))
     log = [ev("get", "secrets", f"n{k[1:3]}", "b", day=20) for k in kinds] + [
         ev("create", "secrets", "build", "a", day=20, code=403)]  # fmt: skip
     r, past = firstseen.report(past, map(json.dumps, log))
     assert len(r["near"]) == 61 and r["near"][0]["what"] == "create secrets in build"
-    assert "and 21 more, in --format json and with the next log" in firstseen.text(r)
+    assert "and 21 more, in --format json, and told again if they happen again" in firstseen.text(r)
     assert len(firstseen.report(past, map(json.dumps, log))[0]["near"]) == 21
+
+
+def test_only_names_that_were_printed_are_taken_for_told() -> None:
+    names = [f"s{chr(97 + i // 26)}{chr(97 + i % 26)}" for i in range(45)]
+    past = firstseen.learn(map(json.dumps, [*USUAL, ev("get", "secrets", "build", "one")]))
+    log = [ev("get", "secrets", "build", n, day=20) for n in names]
+    r, past = firstseen.report(past, map(json.dumps, log))
+    assert "build/sbn and 5 more)" in firstseen.text(r)
+    r, past = firstseen.report(past, map(json.dumps, log))
+    assert r["near"][0]["names"] == [f"build/{n}" for n in names[40:]]
+
+
+def test_a_guard_that_is_rolled_out_is_no_news() -> None:
+    node, part = "system:node:n1", "system:serviceaccount:kube-system:{}"
+
+    def rollout(day: int, mark: str) -> list[Obj]:
+        return [ev("patch", "pods/status", "falco", f"falco-{mark}", who=node, day=day),
+                ev("create", "pods/binding", "falco", f"falco-{mark}", who="system:kube-scheduler", day=day),
+                ev("create", "pods", "falco", who=part.format("daemon-set-controller"), day=day),
+                ev("delete", "pods", "falco", f"falco-{mark}", who=part.format("daemon-set-controller"), day=day),
+                ev("create", "replicasets.apps", "kyverno", f"kyverno-{mark}", who=part.format("deployment-controller"),
+                   day=day), ev("update", "deployments.apps/status", "kyverno", "kyverno", who=part.format(
+                       "deployment-controller"), day=day)]  # fmt: skip
+
+    r = said([*USUAL, *rollout(1, "abcde")], rollout(20, "vwxyz"))
+    assert r["verdict"] == "ok" and r["near"] == [] and r["otherNew"] == {}
 
 
 def test_what_was_refused_is_said_once() -> None:

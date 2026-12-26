@@ -62,8 +62,8 @@ _CONNECTS = frozenset({"exec", "attach", "portforward", "proxy", "console", "vnc
 #: Programs that a person types into. The token of an application in one of them has left its application.
 _BY_HAND = re.compile(r"(?i)(kubectl|oc)[-_.]?v?[\d.]*(exe)?|curl|wget|python-requests|k9s|helm|httpie|lens|busybox")
 _SHOWN = 20
-#: So many things that make no finding are printed, and only what was printed is taken for told.
-_PRINTED = 40
+#: So many things that make no finding are printed, and so many names of each. Only what was printed is taken for told.
+_PRINTED, _NAMED = 1000, 40
 #: In so many lines of any cluster somebody reads something.
 _ENOUGH = 100
 _WEEK = timedelta(days=6, hours=12)
@@ -152,7 +152,6 @@ _PARTS: dict[str, list[Duty]] = {
 
 
 def _is_system(ns: str) -> bool:
-    ns = ns.partition("/")[0]
     return ns in ("kube-system", EVERYWHERE) or ns.startswith("openshift-")
 
 
@@ -287,7 +286,8 @@ def _acts(item: Obj) -> str:
             + (f" with {', '.join(scopes)}" if scopes else ""))  # fmt: skip
 
 
-_GUARD_OF = _WORKLOADS | {"configmaps", "services", "pods"}
+#: What of a guard keeps its name. Pods, Jobs and ReplicaSets get another one each time.
+_GUARD_OF = {"daemonsets.apps", "deployments.apps", "statefulsets.apps", "cronjobs.batch", "configmaps", "services"}
 #: What the API server answers itself. Any other path is one that somebody tried.
 _PATHS = {"api", "apis", "healthz", "livez", "readyz", "metrics", "version", "openapi", "openid", ".well-known", "logs",
           "debug", "configz", "statusz", "flagz"}  # fmt: skip
@@ -317,7 +317,7 @@ def _deed(e: runtime.Event) -> tuple[Deed, Place]:
         act = _TRIED if tried else e.verb
         if e.verb == "deletecollection" and not ns:
             ns = EVERYWHERE
-        if ns and kind in _GUARD_OF and _GUARD.search(e.name):
+        if ns and kind in _GUARD_OF and e.sub in ("", "scale") and _GUARD.search(e.name):
             ns = f"{ns}/{_shape(e.name)}"
     return (act, kind, e.sub), (ns, "" if ns else _shape(e.name))
 
@@ -329,7 +329,8 @@ def _end(deed: Deed, e: runtime.Event) -> str:
         return REFUSED
     if e.code is None or e.code < 400 or proxy:
         return DONE
-    return UNSURE if e.code >= 500 else FAILED
+    # An error of the server gives nothing out, and may have changed something.
+    return UNSURE if e.code >= 500 and deed[0] not in (_READ, _READ_ALL) else FAILED
 
 
 def _begun(item: Obj) -> bool:
@@ -420,7 +421,8 @@ class _New:
     what: str
     why: str
     first: str = ""
-    names: dict[str, None] = field(default_factory=dict)
+    #: Which objects, each with what counts as told with it where it makes no finding
+    names: dict[str, Key] = field(default_factory=dict)
     keys: set[Key] = field(default_factory=set)
     #: The requests, each of which can have several lines
     audits: set[str] = field(default_factory=set)
@@ -511,7 +513,7 @@ def learn(lines: Iterable[str], until: datetime | None = None, past: Past | None
 
     out = past or Past()
     rest = iter(limits.timed_lines(lines, "reading the log of the past"))
-    first = next((x for x in rest if x.strip("\ufeff \t\r\n")), "").lstrip("\ufeff")
+    first = next((x for x in rest if x.strip()), "").removeprefix("\ufeff")
     if first.startswith('{"' + _HEAD):
         _load(first, rest, out)
         if until is not None and out.last is not None and out.last >= until:
@@ -593,7 +595,7 @@ def _load(first: str, rest: Iterable[str], out: Past) -> None:
                 if o["level"] not in _ORDER:
                     raise ValueError("a finding that is none")
                 one = _New(o["level"], str(o["what"]), str(o["why"]), str(o["first"]),
-                           dict.fromkeys(map(str, o["names"])),
+                           dict.fromkeys(map(str, o["names"]), ()),
                            _keys(o["keys"]), {str(x) for x in o["audits"]})  # fmt: skip
                 _found(out.open, str(o["open"]), str(o["thing"]), one)
                 continue
@@ -753,7 +755,13 @@ class _Judged:
               when: datetime | None, name: str = "") -> None:  # fmt: skip
         into = self.new if level in ("high", "medium") else self.near
         one = _New(
-            level, what, why, when.isoformat() if when else "", {name: None} if name else {}, {key}, {e.request[0]}
+            level,
+            what,
+            why,
+            when.isoformat() if when else "",
+            {name: key if into is self.near else ()} if name else {},
+            {key},
+            {e.request[0]},
         )
         _found(into, who, thing, one)
 
@@ -785,6 +793,10 @@ class _Judged:
                 self._tell(who, f"in {group}", ("in", group), "high" if high else "low",
                            f"logs in as a member of {group}", "has the rights of that group", e, when)  # fmt: skip
 
+    def may_judge(self, key: Key) -> bool:
+        """Reads are not judged by a past that wrote none down."""
+        return self.past.reads or key[1] not in (_READ, _READ_ALL)
+
     def _weight(self, who: str, deed: Deed, place: Place, end: str) -> tuple[str, str]:
         """How much something is worth, "" where nothing, "usual" for what it did before and "other" for what the table
         does not know."""
@@ -812,6 +824,8 @@ class _Judged:
             why += ": the answer was an error of the server, and it may be done all the same"
         elif end != DONE:
             steps, why = steps + 1, f"{why}: did not succeed"
+        elif known.has(deed, place, UNSURE):
+            why += ": the answer was an error of the server until now"
         elif known.has(deed, place, REFUSED):
             why += ": it never succeeded until now"
         return _down(level, steps), why
@@ -828,7 +842,7 @@ class _Judged:
             own.add(deed, place, end)
         elif level == "other":
             self.other.setdefault(who, {}).setdefault(_said(deed, place), set()).add(key)
-        elif deed[0] in (_READ, _READ_ALL) and not self.past.reads:
+        elif not self.may_judge(key):
             self.unjudged[who, key] = f"{who}: {_said(deed, place)}"
         else:
             name = "/".join(x for x in (e.ns, e.name) if x)
@@ -847,21 +861,28 @@ def _strong(name: str) -> bool:
 
 def _trying(j: _Judged) -> None:
     """Somebody who tries many things that are refused is a finding, however little each is, and also over days."""
-    for who in sorted({*j.near, *j.other}):
+    for who in sorted({*j.near, *j.other}) if j.past.lines else ():
         near, other = j.near.get(who, {}), j.other.get(who, {})
         tries = {n.what: n.keys for t, n in near.items() if t.endswith(f" {REFUSED}")}
-        tries |= {said: his for said, keys in other.items() if (his := {k for k in keys if k[-1] == REFUSED})}
+        tries |= {
+            said: his
+            for said, keys in other.items()
+            if (his := {k for k in keys if j.may_judge(k) and k[-1] == REFUSED})
+        }
         before = {k for k in (j.past.accounts.get(who) or _Known()).told if k[-1] == REFUSED}
         if not tries or len(tries) + len({k[:5] for k in before}) < TRYING:
             continue
         keys = {k for his in tries.values() for k in his} | before
         why = "looks for a way, with things that it never asked for before"
-        one = _New("medium", "tried what it may not do", why, names=dict.fromkeys(sorted(tries)), keys=keys)
+        one = _New("medium", "tried what it may not do", why, names=dict.fromkeys(sorted(tries), ()), keys=keys)
         _found(j.new, who, "tried", one)
         for thing in [t for t in near if t.endswith(f" {REFUSED}")]:
             del near[thing]
-        for said in tries:
-            other.pop(said, None)
+        for said, his in tries.items():
+            if said in other and not (left := other[said] - his):
+                del other[said]
+            elif said in other:
+                other[said] = left
 
 
 def _rank(what: str) -> tuple[bool, str]:
@@ -947,7 +968,7 @@ def report(past: Past, lines: Iterable[str], accepted: Iterable[str] = (), after
                   key=lambda x: (_rank(x[1].what)[0], x[0], x[1].what))  # fmt: skip
     # Only what was printed counts as told: the rest comes again.
     for who, n in near[:_PRINTED]:
-        j.now.of(who).told |= n.keys
+        j.now.of(who).told |= {n.names[x] for x in list(n.names)[:_NAMED]} or n.keys
     printed = set(others[:_PRINTED])
     for who, held_ in j.other.items():
         for what_, keys in held_.items():
@@ -961,7 +982,7 @@ def report(past: Past, lines: Iterable[str], accepted: Iterable[str] = (), after
                  "events": past.lines, "accounts": len(past.accounts), "unread": past.unread,
                  "short": bool(past.first and past.last and past.last - past.first < _WEEK)},
         "log": {"events": j.now.lines, "accounts": len(j.now.accounts)},
-        "near": [{"account": who, "what": n.what, "why": n.why, "names": list(n.names)[:MANY], "times": len(n.audits)}
+        "near": [{"account": who, "what": n.what, "why": n.why, "names": list(n.names), "times": len(n.audits)}
                  for who, n in near],
         "otherNew": {who: sorted(x) for who, x in sorted(j.other.items()) if x},
         "otherKinds": [{"what": w, "accounts": kinds[w]} for w in others],
@@ -1006,18 +1027,18 @@ def text(r: Obj) -> str:
     if near := r["near"]:
         lines.append(f"new, and of too little weight for a finding (told once): {_count(len(near), 'thing')}")
         lines += [
-            f"    {n['account']}: {n['what'][:200]}{few(n['names'], 2) if n['names'] else ''}" for n in near[:_PRINTED]
+            f"    {n['account']}: {n['what'][:200]}{few(n['names'], _NAMED) if n['names'] else ''}"
+            for n in near[:_PRINTED]
         ]
         lines += (
-            [f"    and {len(near) - _PRINTED} more, in --format json and with the next log"]
+            [f"    and {len(near) - _PRINTED} more, in --format json, and told again if they happen again"]
             if len(near) > _PRINTED
             else []
         )
     if kinds := r["otherKinds"]:
         told = [k["what"][:100] + (f" ({k['accounts']} accounts)" if k["accounts"] > 1 else "") for k in kinds]
-        rest = (
-            f" and {len(told) - _PRINTED} more, in --format json and with the next log" if len(told) > _PRINTED else ""
-        )
+        rest = f" and {len(told) - _PRINTED} more, in --format json, and told again if they happen again"
+        rest = rest if len(told) > _PRINTED else ""
         lines.append(f"new as well, and not in the table of what is judged here: {', '.join(told[:_PRINTED])}{rest}")
     if r["notDetermined"]:
         lines.append("not determined:")
