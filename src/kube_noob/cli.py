@@ -2306,6 +2306,18 @@ class _OneFile(argparse._StoreAction):
         super().__call__(parser, namespace, values, option_string)
 
 
+def _exception_option(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--exception",
+        dest="exceptions",
+        action="append",
+        default=[],
+        metavar="FILE",
+        help="a file of Kyverno PolicyExceptions to follow in the legacy policies; repeat. One that lies among the "
+        "policies is named and not used, since it takes a guard away",
+    )
+
+
 def _one_file_each(parser: argparse.ArgumentParser) -> None:
     """Make every single-value `-f` in the tree a `_OneFile`, subcommands of subcommands included."""
     for action in parser._actions:
@@ -3750,14 +3762,16 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
 
     pco = psub.add_parser(
         "compile",
-        help="Kyverno's legacy validate rules as ValidatingAdmissionPolicies of Kubernetes itself, rule by rule",
+        help="Kyverno's legacy validate and mutate rules as admission policies of Kubernetes itself, rule by rule",
         description="Kyverno 1.20 no longer runs ClusterPolicy and Policy. This compiles each of their validate rules "
         "(validate.cel, pattern, anyPattern, deny and foreach, with match and exclude, preconditions, context, anchors "
         "and the rules Kyverno writes for pod controllers) into a ValidatingAdmissionPolicy and its binding that "
-        "decide as Kyverno 1.19 does, with nothing to install. A rule is compiled exactly or not at all: what is not "
-        "compiled is listed with the reason. Nothing "
-        "is applied. Exit codes: 0 every validate rule is compiled, 1 at least one is not (the others are still "
-        "written), 2 a usage error. Example: kube-noob policy compile -f policies/ -o admission.yaml",
+        "decide as Kyverno 1.19 does, and the mutate rules of each policy (patchStrategicMerge with its anchors, "
+        "patchesJson6902, foreach) into one MutatingAdmissionPolicy and its binding that leave the object Kyverno "
+        "1.19 leaves, with nothing to install. A rule is compiled exactly or not at all: what is not compiled is "
+        "listed with the reason. Nothing is applied. Exit codes: 0 every validate and mutate rule is compiled, 1 at "
+        "least one is not (the others are still written), 2 a usage error. Example: kube-noob policy compile "
+        "-f policies/ -o admission.yaml",
     )
     pco.add_argument("-f", "--file", action="append", required=True, help="policy YAML, a directory or -; repeat")
     pco.add_argument("-o", "--output", help="write the policies and bindings here as YAML (default: stdout)")
@@ -3794,6 +3808,36 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         help="a file of ConfigMaps whose data is written into the policies that read them by a context; repeat. "
         "Without it such a policy reads the ConfigMap in the cluster, as its parameter",
     )
+    _exception_option(pco)
+    pco.add_argument(
+        "--mutating-api",
+        choices=["v1", "v1beta1"],
+        default="v1",
+        help="the API version the MutatingAdmissionPolicies of mutate rules are written in: v1 is served by Kubernetes "
+        "1.36 or newer, v1beta1 by 1.35 with that API turned on (default v1)",
+    )
+    pmu = psub.add_parser(
+        "mutate",
+        help="What would the mutating admission policies make of these manifests? The changed manifests, from files",
+        description="Applies, without a cluster, MutatingAdmissionPolicies and their bindings to each object as a "
+        "request to create it, and prints the objects as they leave. Legacy Kyverno policies among the policy files "
+        "are compiled first, so this shows what their mutate rules would change. An object that a rule which is not "
+        "compiled is for is not determined, and the rule is named: Kyverno might have changed it. Neither is an "
+        "object that two policies leave differently depending on which comes first, since nothing promises an order "
+        "between policies. With --diff only what changed is printed. A Kyverno rule with targets, which "
+        "changes objects that are already there, is read for each object given against the others: the objects it "
+        "would change are printed after the rest, each with the rule and the object that sets it off. The object is "
+        "taken as written: the API server fills in defaults before it asks a policy. Exit codes: 0 every object is "
+        "determined, 1 a policy refuses an object, 5 none is refused and one is not determined, 2 a usage error. "
+        "Example: kube-noob policy mutate -p policies/ -f k8s/ --diff",
+    )
+    pmu.add_argument(
+        "-p", "--policy", action="append", required=True, help="policies and bindings: YAML or a directory"
+    )
+    pmu.add_argument("-f", "--file", action="append", required=True, help="the manifests: YAML, a directory or -")
+    _exception_option(pmu)
+    pmu.add_argument("--diff", action="store_true", help="print a unified diff of each object that changes")
+    pmu.add_argument("-o", "--output", help="write the objects as they leave here as YAML (default: stdout)")
     pte = psub.add_parser(
         "test",
         help="Run kyverno-test.yaml files for legacy policies without Kyverno: each expected result, held to the rule",
@@ -3827,7 +3871,90 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         "-p", "--policy", action="append", required=True, help="policies and bindings: YAML or a directory"
     )
     pad.add_argument("-f", "--file", action="append", required=True, help="the manifests: YAML, a directory or -")
+    _exception_option(pad)
     pad.add_argument("--no-pods", action="store_true", help="do not ask about the pod of each controller")
+    pma = psub.add_parser(
+        "materialize",
+        help="Kyverno's generate rules as files for Git, and a check for what is missing or has drifted",
+        description="Kyverno 1.20 no longer runs the generate rules of a ClusterPolicy, and kube-noob has no "
+        "controller. This works out, for each trigger among the manifests (or read from the cluster with "
+        "--cluster-enabled), the resource Kyverno 1.19 would have generated: data, clone, cloneList and foreach, "
+        "with variables, preconditions, match and exclude. A rule is followed exactly or refused for that trigger "
+        "with the reason, and that is not determined, never nothing to do. With -o each resource is written as a "
+        "file; with --check each is looked for among the same manifests or in the cluster: present, missing, "
+        "drifted, or present with additions (something is there that the rule does not say). Nothing is called "
+        "present that was not compared: a Secret, and in a cluster whatever the read masks (a ConfigMap's data), is "
+        "not determined. A Secret is never read or written: there is a note in its place. Kyverno's own labels are "
+        "left out unless --kyverno-labels, which needs the trigger's uid. Nothing is applied. Exit codes: 0 "
+        "everything is generated (and, with --check, there as the rule says), 1 Kyverno itself has an error on a "
+        "trigger or a resource is missing, drifted or has additions, 5 neither and something is not determined, 2 a "
+        "usage error. Example: kube-noob policy materialize -p policies/ -f k8s/ -o generated/",
+    )
+    pma.add_argument("-p", "--policy", action="append", required=True, help="the Kyverno policies: YAML or a directory")
+    pma.add_argument("-f", "--file", action="append", default=[], help="the manifests: YAML, a directory or -")
+    pma.add_argument("-o", "--output-dir", default=None, help="write each generated resource under this directory")
+    pma.add_argument(
+        "--check",
+        action="store_true",
+        help="say which generated resources are missing, drifted, or there with something added",
+    )
+    pma.add_argument(
+        "--kyverno-labels",
+        action="store_true",
+        help="put Kyverno's labels on what is generated (app.kubernetes.io/managed-by: kyverno and "
+        "generate.kyverno.io/*); a Kyverno that still runs then takes the resource for its own",
+    )
+    pma.add_argument("--at", default=None, metavar="TIME", help="the time of the run for time_now_utc(), as RFC 3339")
+    pma.add_argument(
+        "-n", "--namespace", default="", help="with -f: the namespace of objects that name none, as kubectl apply -n"
+    )
+    pma.add_argument(
+        "--exclude-namespace",
+        dest="exclude_namespaces",
+        action="append",
+        default=[],
+        metavar="NS",
+        help="a namespace Kyverno is configured to leave alone (repeat); kyverno-defaults for kyverno, kube-system, "
+        "kube-public and kube-node-lease",
+    )
+    pma.add_argument("--context", default=None, help="the kubeconfig context to read (default: the current one)")
+    pcl = psub.add_parser(
+        "cleanup",
+        help="What Kyverno's cleanup policies and its TTL label would delete: a dry run, nothing is deleted",
+        description="A CleanupPolicy or ClusterCleanupPolicy has Kyverno delete what it matches on a schedule, and "
+        "the label cleanup.kyverno.io/ttl has it delete one object when its time is up. This says what a run at "
+        "--at would delete among the manifests (or in the cluster with --cluster-enabled): delete, keep, or not "
+        "determined, with match, exclude and the conditions worked out as Kyverno 1.19 does. From files the label is "
+        "read on every object; in a cluster only on the objects the policies name, and the rest is said to be not "
+        "read (exit 5) unless --no-ttl. kube-noob deletes nothing. Exit codes: 0 every object is answered, 1 "
+        "Kyverno has an error on a condition (it keeps the "
+        "object and says so only in its log), 5 neither and one is not determined, 2 a usage error. Example: "
+        "kube-noob policy cleanup -p policies/ -f k8s/ --at 2026-01-01T00:00:00Z",
+    )
+    pcl.add_argument("-p", "--policy", action="append", required=True, help="the cleanup policies: YAML or a directory")
+    pcl.add_argument("-f", "--file", action="append", default=[], help="the manifests: YAML, a directory or -")
+    pcl.add_argument("--at", default=None, metavar="TIME", help="the time of the run, as RFC 3339 (default: now)")
+    pcl.add_argument(
+        "--exclude-namespace",
+        dest="exclude_namespaces",
+        action="append",
+        default=[],
+        metavar="NS",
+        help="a namespace Kyverno is configured to leave alone (repeat); kyverno-defaults for its four",
+    )
+    pcl.add_argument(
+        "-n",
+        "--namespace",
+        default="",
+        help="the namespace of objects, and of a CleanupPolicy, whose file names none, as kubectl apply -n",
+    )
+    pcl.add_argument(
+        "--no-ttl",
+        action="store_true",
+        help="leave the cleanup.kyverno.io/ttl label out of the answer. In a cluster it is read only on the "
+        "objects the policies name, and the answer is not determined (exit 5) unless this is given",
+    )
+    pcl.add_argument("--context", default=None, help="the kubeconfig context to read (default: the current one)")
 
     pos = sub.add_parser(
         "posture",
@@ -6824,10 +6951,16 @@ def _policy(a: argparse.Namespace, s: Settings, kit: Any, fmt: str) -> int:
         return _policy_migrate(a, fmt)
     if a.policy_cmd == "compile":
         return _policy_compile(a, fmt)
+    if a.policy_cmd == "mutate":
+        return _policy_mutate(a, fmt)
     if a.policy_cmd == "test":
         return _policy_test(a, fmt)
     if a.policy_cmd == "admit":
         return _policy_admit(a, fmt)
+    if a.policy_cmd == "materialize":
+        return _policy_materialize(a, s, fmt)
+    if a.policy_cmd == "cleanup":
+        return _policy_cleanup(a, s, fmt)
     if a.policy_cmd == "explain":
         if a.text and a.file is not None:
             raise ConfigError("pass the text or -f, not both")
@@ -7066,9 +7199,20 @@ def _yaml_files(paths: list[str]) -> list[tuple[str, str]]:
 
 
 def _objects_of(files: list[tuple[str, str]]) -> list[Any]:
-    from kube_noob.yamlio import load_documents
+    """The documents of some files, read as kubectl and Kyverno read them. One of Kyverno's own with a key twice is
+    refused: Kyverno does not take it, and the last of the two would be a policy or an exception nobody has."""
+    from kube_noob.yamlio import fmt_path, load_documents
 
-    return [d.data for _, text in files for d in load_documents(text, as_kubectl=True)]
+    out = []
+    for name, text in files:
+        for d in load_documents(text, as_kubectl=True):
+            group = str(d.data.get("apiVersion")).partition("/")[0] if isinstance(d.data, dict) else ""
+            if d.duplicate_keys and (group == "kyverno.io" or group.endswith(".kyverno.io")):
+                path, line = d.duplicate_keys[0]
+                raise ConfigError(f"{name} line {line}: the key {fmt_path(path)} is there twice, and Kyverno does not "
+                                  "take the file")  # fmt: skip
+            out.append(d.data)
+    return out
 
 
 def _policy_compile(a: argparse.Namespace, fmt: str) -> int:
@@ -7086,42 +7230,78 @@ def _policy_compile(a: argparse.Namespace, fmt: str) -> int:
             n for said in a.exclude_namespaces for n in (kc.KYVERNO_SKIPS if said == "kyverno-defaults" else [said])
         ]
         action = None if a.action == "as-written" else a.action
-        held = {
-            (
-                str((o.get("metadata") or {}).get("namespace") or "default"),
-                str((o.get("metadata") or {}).get("name")),
-            ): o
-            for o in (_objects_of(_yaml_files(a.config_maps)) if a.config_maps else [])
-            if isinstance(o, dict) and o.get("kind") == "ConfigMap"
-        }
+        held = _config_maps(_objects_of(_yaml_files(a.config_maps)) if a.config_maps else [])
         if a.config_maps and not held:
             raise ConfigError("no ConfigMap among the files of --config-map")
         defaults = "kyverno-defaults" in a.exclude_namespaces
+        written = _objects_of(_yaml_files(a.file))
+        excepting, about = _policy_exceptions(a.exceptions, written)
         rep = kc.report(
-            _objects_of(_yaml_files(a.file)), plurals, action, exclude_namespaces=skipped, kyverno_kinds=defaults,
+            written,
+            plurals,
+            action,
+            exclude_namespaces=skipped,
+            kyverno_kinds=defaults,
             config_maps=held,
+            exceptions=excepting,
+        )
+        from kube_noob import kyverno_mutate as km
+
+        changing = km.report(
+            written, plurals, version=a.mutating_api, exclude_namespaces=skipped,
+            kyverno_kinds=defaults, config_maps=held, exceptions=excepting,
         )  # fmt: skip
     except kc.Refused as exc:
         raise ConfigError(str(exc)) from exc
     summary = rep["summary"]
-    if not summary["rules"]:
-        raise ConfigError("no validate rule of a kyverno.io ClusterPolicy or Policy among the files")
+    mutating_rules = changing["summary"]
+    others = kc.other_rules(written)
+    if not summary["rules"] and not mutating_rules["rules"] and not others:
+        raise ConfigError("no rule of a kyverno.io ClusterPolicy or Policy among the files")
+    # One answer for both kinds of rule: the counts are of all of them, and the mutate rules are counted apart too.
+    rep["rules"] += changing["rules"]
+    rep["objects"] += changing["objects"]
+    for word in ("rules", "compiled", "notCompiled", "objects"):
+        summary[word] += mutating_rules[word]
+    for reason, count in mutating_rules["reasons"].items():
+        summary["reasons"][reason] = summary["reasons"].get(reason, 0) + count
+    summary["mutate"] = {k: mutating_rules[k] for k in ("rules", "compiled", "notCompiled")}
+    # A rule that is neither is listed with why it is not compiled: the output is not all of its policy.
+    rep["rules"] += others
+    for word in ("rules", "notCompiled"):
+        summary[word] += len(others)
+    for row in others:
+        summary["reasons"][row["notCompiled"]] = summary["reasons"].get(row["notCompiled"], 0) + 1
+    if mutating_rules["compiled"]:
+        summary["mutate"]["needs"] = f"MutatingAdmissionPolicy {a.mutating_api}: {km.VERSIONS[a.mutating_api]}"
     text = "".join("---\n" + dump_yaml(o) for o in rep["objects"])
     if a.output:
         Path(a.output).write_bytes(text.encode("utf-8"))
     if a.format != "text":
-        body = {"summary": summary, "rules": rep["rules"]}
+        body = {"summary": summary, "rules": rep["rules"], **({"notes": about} if about else {})}
         _emit({**body, "output": a.output} if a.output else {**body, "objects": rep["objects"]}, fmt)
     else:
         if not a.output:
             _tprint(text.rstrip("\n"))
         say = print if a.output else (lambda line: print(line, file=sys.stderr))
-        say(f"{summary['compiled']} of {summary['rules']} validate rules compiled to {summary['objects']} objects")
+        validating = summary["rules"] - mutating_rules["rules"] - len(others)
+        if validating or not (mutating_rules["rules"] or others):
+            say(f"{summary['compiled'] - mutating_rules['compiled']} of {validating} validate rules compiled to "
+                f"{summary['objects'] - mutating_rules['objects']} objects")  # fmt: skip
+        if mutating_rules["rules"]:
+            say(f"{mutating_rules['compiled']} of {mutating_rules['rules']} mutate rules compiled to "
+                f"{mutating_rules['objects']} objects")  # fmt: skip
+        if mutating_rules["compiled"]:
+            say(f"  the mutating policies are {a.mutating_api}: they need {km.VERSIONS[a.mutating_api]}")
         for reason, count in summary["reasons"].items():
             say("  " + sanitize.one_line(f"not compiled ({count}): {reason}"))
+        for row in others:
+            say("  " + sanitize.one_line(f"{row['policy']} / {row['rule']} is not in the output"))
         for row in rep["rules"]:
             for note in row.get("notes", []):
                 say("  " + sanitize.one_line(f"{row['policy']} / {row['rule']}: {note}"))
+        for note in about:
+            say("  " + sanitize.one_line(f"note: {note}"))
         if a.output:
             say(f"wrote {a.output}; nothing is applied")
     return 1 if summary["notCompiled"] else 0
@@ -7133,6 +7313,8 @@ class _OutsideRoot(Exception):
 
 def _policy_test(a: argparse.Namespace, fmt: str) -> int:
     from kube_noob import kyverno_compile as kc
+    from kube_noob import kyverno_exceptions as kexc
+    from kube_noob import kyverno_mutate as km
     from kube_noob.yamlio import load_documents
 
     tests: list[tuple[Path, Path]] = []
@@ -7163,11 +7345,21 @@ def _policy_test(a: argparse.Namespace, fmt: str) -> int:
                         raise _OutsideRoot(f"it names a file outside {root} (--root says where a test may read)")
                 return _objects_of(_yaml_files([str(path) for path in named]))
 
-            values = beside([spec["variables"]])[:1] if spec.get("variables") else []
-            rows = kc.run_test(spec, beside(spec.get("policies")), beside(spec.get("resources")), *values)
+            values = beside([spec["variables"]])[0] if spec.get("variables") else None
+            excepting = [e for e in beside(spec.get("exceptions")) if kexc.is_exception(e)]
+            policies, objects = beside(spec.get("policies")), beside(spec.get("resources"))
+            _policy_shapes([*policies, *excepting])
+            # Kyverno asks the mutate rules first, and holds what they leave to the validate rules.
+            turn = km.InTurn(policies, values, excepting)
+            others = [r for r in spec.get("results") or [] if not turn.has(r)]
+            rows = kc.run_test(
+                {**spec, "results": others}, policies, objects, values, excepting, turn.left if turn.made else None
+            )
+            # A result about a mutate rule is held to the compiled mutation, and to the patched object the test names.
+            rows += km.run_test(spec, policies, objects, lambda name: beside([name]), values, excepting, turn)
             if not rows:
                 rows = [{"outcome": "not determined", "why": "no expected result in it, so nothing was held to a rule"}]
-        except _OutsideRoot as exc:
+        except (_OutsideRoot, ConfigError) as exc:
             rows = [{"outcome": "not determined", "why": str(exc)}]
         except (OSError, ManifestError) as exc:
             rows = [{"outcome": "not determined", "why": f"the test could not be read: {exc}"}]
@@ -7190,28 +7382,235 @@ def _policy_test(a: argparse.Namespace, fmt: str) -> int:
     return 1 if counts["differs"] else 5 if counts["not determined"] else 0
 
 
+def _policy_shapes(documents: list[Any]) -> None:
+    """Refuse a policy or an exception whose shape Kyverno's own schema does not take: a list of letters is no list of
+    names, whatever a program makes of it."""
+    from kube_noob import kyverno_compile as kc
+    from kube_noob import kyverno_exceptions as kexc
+    from kube_noob import kyverno_shape as shape
+
+    for d in documents:
+        if kc.is_legacy(d) or kexc.is_exception(d):
+            said = shape.wrong(d, strict=kexc.is_exception(d))
+            if said:
+                name = kexc.called(d)
+                raise ConfigError(f"{d['kind']} {name} is none that Kyverno takes: {said}")
+
+
+def _policy_exceptions(paths: list[str], policies: list[Any]) -> tuple[list[Any], list[str]]:
+    """The PolicyExceptions of ``--exception``, and what a reader of the answer has to know of them. One that lies
+    among the policies is not used: it takes a rule away, and Kyverno heeds only those its configuration lets it."""
+    from kube_noob import kyverno_exceptions as kexc
+
+    given = _objects_of(_yaml_files(paths)) if paths else []
+    _policy_shapes([*policies, *given])
+    used = [d for d in given if kexc.is_exception(d)]
+    for d in given:
+        if isinstance(d, dict) and d.get("kind") == "PolicyException" and d not in used:
+            raise ConfigError(
+                f"a PolicyException of {d.get('apiVersion')}: one for a ClusterPolicy or a Policy is "
+                f"{' or '.join(kexc.VERSIONS)}"
+            )
+    if paths and not used:
+        raise ConfigError("no PolicyException among the files of --exception")
+    names = {kexc.called(e) for e in used}
+    beside = [kexc.called(d) for d in policies if kexc.is_exception(d) and kexc.called(d) not in names]
+    notes = kexc.reach(used, policies)
+    if beside:
+        notes.append(
+            f"PolicyException {', '.join(beside)} is among the policies and is not used: whether Kyverno heeds an "
+            "exception is its configuration. Give its file with --exception to have it followed"
+        )
+    return used, notes
+
+
+def _config_maps(objects: list[Any]) -> dict[tuple[str, str], Any]:
+    """The ConfigMaps among some objects, by namespace and name."""
+    return {
+        (str((o.get("metadata") or {}).get("namespace") or "default"), str((o.get("metadata") or {}).get("name"))): o
+        for o in objects
+        if isinstance(o, dict) and o.get("kind") == "ConfigMap"
+    }
+
+
+def _policy_mutate(a: argparse.Namespace, fmt: str) -> int:
+    import difflib
+
+    from kube_noob import kyverno_compile as kc
+    from kube_noob import kyverno_mutate as km
+    from kube_noob import mutating, vap
+    from kube_noob.yamlio import dump_yaml
+
+    given = _objects_of(_yaml_files(a.policy))
+    # A ConfigMap that a rule reads is taken from the files, where it is among them.
+    among = [d for d in [*given, *_objects_of(_yaml_files(a.file))] if isinstance(d, dict)]
+    held = _config_maps(among)
+    native = [d for d in given if isinstance(d, dict) and str(d.get("apiVersion", "")).startswith(km.GROUP + "/")]
+    excepting, notes = _policy_exceptions(a.exceptions, given)
+    afterwards: list[Any] = []
+    left_out: list[Any] = []
+    for d in given:
+        if kc.is_legacy(d):
+            made = km.compile_policy(d, config_maps=held, exceptions=excepting)
+            native += made.objects
+            left_out += [c for c in made.rules if c.refused and c.how != "targets"]
+            notes += [f"{c.policy} / {c.rule} is not compiled, so it changes nothing here: {c.refused}"
+                      for c in made.rules if c.refused and c.how != "targets"]  # fmt: skip
+            # A rule with targets changes objects that are already there. No admission policy does that, and from
+            # files it can still be said which of the objects given it would change.
+            for e in km.compile_existing(d, exceptions=excepting):
+                afterwards.append(e)
+                if e.refused:
+                    notes.append(f"{e.policy} / {e.rule} is not followed, so it changes nothing here: {e.refused}")
+    policies = [d for d in native if d.get("kind") == "MutatingAdmissionPolicy"]
+    bindings = [d for d in native if d.get("kind") == "MutatingAdmissionPolicyBinding"]
+    if not policies and not afterwards:
+        raise ConfigError("no MutatingAdmissionPolicy and no compiled Kyverno mutate rule among the policy files")
+    manifests = [d for d in _objects_of(_yaml_files(a.file))
+                 if isinstance(d, dict) and d.get("kind") and isinstance(d.get("metadata"), dict)]  # fmt: skip
+    if not manifests:
+        raise ConfigError("no object among the manifests")
+    spaces = {str(vap.meta(d).get("name")): d for d in [*manifests, *given]
+              if isinstance(d, dict) and d.get("kind") == "Namespace" and d.get("apiVersion") == "v1"}  # fmt: skip
+    rows: list[dict[str, Any]] = []
+    existing_rows: list[dict[str, Any]] = []
+    left: list[Any] = []
+    diffs: list[str] = []
+    for o in manifests:
+        space = spaces.get(str(vap.meta(o).get("namespace") or ("default" if vap.resource_of(o)[3] else "")))
+        got = mutating.mutate_all(policies, bindings, vap.Request(o, namespace=space), among)
+        name = str(vap.meta(o).get("name") or vap.meta(o).get("generateName"))
+        row: dict[str, Any] = {"kind": str(o.get("kind")), "name": name, "outcome": got.outcome,
+                               "namespace": str(vap.meta(o).get("namespace") or "")}  # fmt: skip
+        if got.by:
+            row["by"] = list(got.by)
+        if got.why:
+            row["why"] = list(got.why)
+        # A rule that is not compiled changes nothing here, and Kyverno might have changed this very object with
+        # it: what the object leaves as is then not known, and saying "as it was" would be a guess.
+        missing = [c for c in left_out if km._may_share(c.kinds, [str(o.get("kind"))])]
+        if missing and got.outcome != "refused":
+            row["outcome"] = "undetermined"
+            row["why"] = [*row.get("why", []),
+                          *(f"{c.policy} / {c.rule} is for this kind and is not compiled: {c.refused}"
+                            for c in missing)]  # fmt: skip
+        left.append(got.object)
+        if got.outcome == "mutated":
+            before, after = dump_yaml(o).splitlines(), dump_yaml(got.object).splitlines()
+            label = f"{row['kind']}/{name}"
+            changed = list(difflib.unified_diff(before, after, f"{label} (as written)", f"{label} (as it leaves)",
+                                                lineterm=""))  # fmt: skip
+            row["diff"] = changed
+            diffs += changed
+        rows.append(row)
+        if got.outcome in {"refused", "undetermined"}:
+            continue  # an object that is not admitted sets nothing off
+        for e in afterwards:
+            if e.refused and km._may_share(e.kinds, [str(o.get("kind"))]):
+                existing_rows.append({"policy": e.policy, "rule": e.rule, "outcome": "undetermined",
+                                      "when": f"{row['kind']}/{name}",
+                                      "why": f"the rule is not followed: {e.refused}"})  # fmt: skip
+        for hit in km.existing(afterwards, got.object, manifests, space):
+            hit["when"] = f"{row['kind']}/{name}"
+            if hit["outcome"] == "mutated":
+                was = next(m for m in manifests if m.get("kind") == hit["kind"]
+                           and str(vap.meta(m).get("name")) == hit["name"]
+                           and str(vap.meta(m).get("namespace") or "") == hit["namespace"])  # fmt: skip
+                label = f"{hit['kind']}/{hit['name']}"
+                hit["diff"] = list(difflib.unified_diff(
+                    dump_yaml(was).splitlines(), dump_yaml(hit["left"]).splitlines(), f"{label} (as written)",
+                    f"{label} (as {hit['policy']} / {hit['rule']} leaves it once {hit['when']} is admitted)",
+                    lineterm=""))  # fmt: skip
+                diffs += hit["diff"]
+            if hit["outcome"] != "unchanged":
+                existing_rows.append(hit)
+    counts: dict[str, int] = {}
+    for r in rows:
+        counts[r["outcome"]] = counts.get(r["outcome"], 0) + 1
+    later = {
+        word: sum(1 for h in existing_rows if h["outcome"] == word) for word in ("mutated", "refused", "undetermined")
+    }
+    limits = ["each object is taken as written, as a request to create it: the API server fills in defaults before "
+              "it asks a policy, and reads the object back into its kind between two mutations"]  # fmt: skip
+    if afterwards:
+        limits.append("a rule with targets is read for each object given, against the other objects given: a cluster "
+                      "has more objects than these files, and there such a rule needs a controller")  # fmt: skip
+    text = "".join("---\n" + dump_yaml(o) for o in left)
+    for h in existing_rows:
+        if h["outcome"] == "mutated":
+            said = f"# {h['kind']}/{h['name']} as {h['policy']} / {h['rule']} leaves it once {h['when']} is admitted"
+            text += "---\n" + sanitize.one_line(said) + "\n" + dump_yaml(h["left"])
+    if a.output:
+        Path(a.output).write_bytes(text.encode("utf-8"))
+    if a.format != "text":
+        body: dict[str, Any] = {"summary": {"objects": len(rows), "policies": len(policies), **counts},
+                                "objects": rows, "notes": notes, "limits": limits}  # fmt: skip
+        if afterwards:
+            body["summary"]["existing"] = later
+            body["existing"] = existing_rows
+        _emit({**body, "output": a.output} if a.output else {**body, "left": left}, fmt)
+    else:
+        if a.diff:
+            _tprint("\n".join(diffs))
+        elif not a.output:
+            _tprint(text.rstrip("\n"))
+        say = print if a.output or a.diff else (lambda line: print(line, file=sys.stderr))
+        for r in rows:
+            if r["outcome"] in {"refused", "undetermined"}:
+                where = f"{r['kind']}/{r['name']}"
+                say(sanitize.one_line(f"{r['outcome']}: {where}: {'; '.join(r.get('why', []))}"))
+        say(f"{len(rows)} objects: " + ", ".join(f"{n} {word}" for word, n in sorted(counts.items())))
+        for h in existing_rows:
+            if h["outcome"] != "mutated":
+                where = f"{h.get('kind', 'the rule')}/{h.get('name', '')} once {h['when']} is admitted"
+                say(sanitize.one_line(f"{h['outcome']}: {h['policy']} / {h['rule']}: {where}: {h.get('why', '')}"))
+        if afterwards:
+            say(f"rules with targets: {later['mutated']} objects changed once another is admitted, "
+                f"{later['refused']} refused, {later['undetermined']} not determined")  # fmt: skip
+        for line in [*notes, *limits]:
+            say(sanitize.one_line(f"note: {line}"))
+    refused = counts.get("refused") or later["refused"]
+    return 1 if refused else 5 if counts.get("undetermined") or later["undetermined"] else 0
+
+
 def _policy_admit(a: argparse.Namespace, fmt: str) -> int:
     from kube_noob import kyverno_compile as kc
+    from kube_noob import kyverno_mutate as km
     from kube_noob import vap
 
     given = _objects_of(_yaml_files(a.policy))
     native = [d for d in given if isinstance(d, dict) and str(d.get("apiVersion", "")).startswith(kc.ADMISSION[:28])]
-    notes = []
+    excepting, notes = _policy_exceptions(a.exceptions, given)
+    left_out: list[Any] = []
     for d in given:
         if kc.is_legacy(d):
-            for c in kc.compile_policy(d):
+            for c in kc.compile_policy(d, exceptions=excepting):
                 native += c.objects
                 if not c.objects:
+                    left_out.append(c)
                     notes.append(f"{c.policy} / {c.rule} is not compiled, so it decides nothing here: {c.refused}")
+            changing = [r for r, _ in km.autogen_rules(d) if not r["mutate"].get("targets")]
+            if changing:
+                name = (d.get("metadata") or {}).get("name")
+                notes.append(f"{name} has {len(changing)} mutate rules, which Kyverno asks first and are not asked "
+                             "here: `policy mutate` says what they leave of an object")  # fmt: skip
     policies = [d for d in native if d.get("kind") == "ValidatingAdmissionPolicy"]
     bindings = [d for d in native if d.get("kind") == "ValidatingAdmissionPolicyBinding"]
-    if not policies:
+    if not policies and not left_out:
         raise ConfigError("no ValidatingAdmissionPolicy and no compiled Kyverno rule among the policy files")
     manifests = _objects_of(_yaml_files(a.file))
     beside = [d for d in given if not kc.is_legacy(d) and d not in native]
     rows = vap.admit(manifests, policies, bindings, not a.no_pods, beside)
     if not rows:
         raise ConfigError("no object among the manifests")
+    for r in rows:
+        # A rule that is not compiled might have refused this very object: that it is allowed is then not known.
+        missing = [c for c in left_out if c.action == "Enforce" and km._may_share(c.kinds, [str(r["kind"])])]
+        if missing and r["outcome"] != "denied":
+            r["outcome"] = "undetermined"
+            r["notDetermined"] = [*r.get("notDetermined", []),
+                                  *(f"{c.policy} / {c.rule} is for this kind and is not compiled: {c.refused}"
+                                    for c in missing)]  # fmt: skip
     counts: dict[str, int] = {}
     for r in rows:
         counts[r["outcome"]] = counts.get(r["outcome"], 0) + 1
@@ -7233,6 +7632,175 @@ def _policy_admit(a: argparse.Namespace, fmt: str) -> int:
         for line in [*notes, *body["limits"]]:
             _tprint(sanitize.one_line(f"note: {line}"))
     return 1 if counts.get("denied") else 5 if counts.get("undetermined") else 0
+
+
+def _kyverno_inputs(a: argparse.Namespace, s: Settings) -> tuple[list[Any], Any, tuple[str, ...], str]:
+    """The policies, where the objects come from, the namespaces left alone, and the time of the run
+    (`policy materialize`, `policy cleanup`, G658). Policies and manifests are read as kubectl and Kyverno read
+    YAML, so that an unquoted ``n`` or ``0o17`` is here what it is to them."""
+    from kube_noob import kyverno_compile as kc
+    from kube_noob import kyverno_generate as kg
+    from kube_noob import kyverno_vars as kv
+    from kube_noob.yamlio import fmt_path, load_documents
+
+    def read(paths: list[str]) -> list[Any]:
+        found: list[Any] = []
+        for name, text in _yaml_files(paths):
+            for d in load_documents(text, as_kubectl=True):
+                if d.duplicate_keys:
+                    # kubectl takes the last of the two and Kyverno's command line skips the policy: the file
+                    # does not say one thing, and no answer follows from it.
+                    path, line = d.duplicate_keys[0]
+                    raise ConfigError(f"{name} line {line}: the key {fmt_path(path)} is there twice")
+                found.append(d.data)
+        return found
+
+    policies = read(a.policy)
+    if a.at is not None:
+        try:
+            kv._time(a.at)
+        except (kv.KyvernoError, kv.NotFollowed) as exc:
+            raise ConfigError(f"--at takes a time as RFC 3339, such as 2026-01-01T00:00:00Z, not {a.at!r}") from exc
+    skipped = tuple(
+        n for said in a.exclude_namespaces for n in (kc.KYVERNO_SKIPS if said == "kyverno-defaults" else [said])
+    )
+    if a.file and (a.cluster_enabled or a.context):
+        raise ConfigError("pass -f files, or --cluster-enabled with or without --context, not both")
+    if a.file:
+        source: Any = kg.FileSource(read(a.file), getattr(a, "namespace", ""))
+        if not source.objects:
+            raise ConfigError("no object among the manifests")
+    else:
+        if not s.cluster.enabled:
+            raise ConfigError("pass -f with manifests, or --cluster-enabled to read the cluster (read-only)")
+        from kube_noob import impact
+        from kube_noob.debug.cluster import get_backend
+
+        if a.context:
+            s = s.model_copy(update={"cluster": s.cluster.model_copy(update={"context": a.context})})
+        source = kg.LiveSource(impact.LiveWorld(get_backend(s)))
+    return policies, source, skipped, a.at
+
+
+def _policy_materialize(a: argparse.Namespace, s: Settings, fmt: str) -> int:
+    """`kube-noob policy materialize` (G658)."""
+    import dataclasses
+
+    from kube_noob import kyverno_generate as kg
+    from kube_noob.yamlio import dump_yaml
+
+    policies, source, skipped, now = _kyverno_inputs(a, s)
+    options = kg.Options(kyverno_labels=a.kyverno_labels, now=now, skip_namespaces=skipped)
+    report = kg.materialize(policies, source, options)
+    if not report["summary"]["rules"]:
+        raise ConfigError("no generate rule of a kyverno.io ClusterPolicy or Policy among the policy files")
+    checked = kg.check(report, source) if a.check else None
+    written: list[str] | None = None
+    if a.output_dir:
+        try:
+            written = kg.write(report, a.output_dir, dump_yaml)
+        except FileExistsError as exc:
+            raise ConfigError(f"{exc} is there already: nothing is overwritten, give an empty directory") from exc
+        except ValueError as exc:
+            raise ConfigError(f"nothing is written: {exc}") from exc
+    rows = [dataclasses.asdict(r) for r in report["rows"]]
+    summary = (checked or report)["summary"]
+    if a.format != "text":
+        body: dict[str, Any] = {"summary": summary, "rules": report["rules"], "triggers": rows}
+        if report["unread"]:
+            body["notRead"] = report["unread"]
+        if checked is not None:
+            body["resources"] = checked["resources"]
+        if written is not None:
+            body["output"] = {"directory": a.output_dir, "files": written}
+            for row in rows:
+                row.pop("objects")
+        _emit(body, fmt)
+        return kg.exit_code(report, checked)
+    quiet = bool(a.output_dir or a.check)
+    if not quiet:
+        _tprint("".join("---\n" + dump_yaml(o) for r in report["rows"] for o in r.objects).rstrip("\n"))
+    say = print if quiet else (lambda line: print(line, file=sys.stderr))
+    for r in report["rows"]:
+        if r.outcome != "generated" or r.unwritten:
+            what = {"refused": "not determined", "error": "Kyverno has an error", "nothing": "nothing"}.get(
+                r.outcome, r.outcome
+            )
+            kinds = "/".join(sorted({str(x["kind"]) for x in r.unwritten}))
+            noted = f", {len(r.unwritten)} {kinds} not written" if r.unwritten else ""
+            say(sanitize.one_line(f"{what}: {r.policy} / {r.rule} on {r.trigger}{noted}: {r.reason}".rstrip(": ")))
+    for line in report["unread"]:
+        say(sanitize.one_line(f"not read: {line}"))
+    for entry in (checked or {}).get("resources", []):
+        if entry["state"] != "present":
+            where = f"{entry['kind']}/{entry['namespace'] + '/' if entry['namespace'] else ''}{entry['name']}"
+            word = {"notDetermined": "not determined", "driftedUnsynchronized": "differs",
+                    "additions": "present, with additions"}.get(entry["state"], entry["state"])  # fmt: skip
+            said = f"{word}: {where} ({entry['policy']} / {entry['rule']} on {entry['trigger']})"
+            say(sanitize.one_line(said + (f": {entry['reason']}" if entry.get("reason") else "")))
+    for rule in report["rules"]:
+        if rule["refused"]:
+            say(sanitize.one_line(f"rule not followed: {rule['policy']} / {rule['rule']}: {rule['refused']}"))
+        for note in rule["notes"]:
+            say(sanitize.one_line(f"note: {rule['policy']} / {rule['rule']}: {note}"))
+    say(
+        f"{summary['rules']} generate rules on {summary['triggers']} triggers from {summary['source']}: "
+        f"{summary['objects']} resources generated, {summary['nothing']} triggers with nothing to generate, "
+        f"{summary['errors']} where Kyverno has an error, {summary['notDetermined']} not determined"
+        + (
+            f", {summary['notWritten']} not written (a Secret, or a copy of what the cluster read masks)"
+            if summary["notWritten"]
+            else ""
+        )
+    )
+    if checked is not None:
+        say(
+            f"checked: {summary['present']} present, {summary['missing']} missing, {summary['drifted']} drifted, "
+            f"{summary['additions']} present with additions, "
+            f"{summary['driftedUnsynchronized']} differing where the rule does not synchronize"
+        )
+    if written is not None:
+        say(f"wrote {len(written)} files under {a.output_dir}; nothing is applied")
+    return kg.exit_code(report, checked)
+
+
+def _policy_cleanup(a: argparse.Namespace, s: Settings, fmt: str) -> int:
+    """`kube-noob policy cleanup` (G658)."""
+    import dataclasses
+    import datetime as dt
+
+    from kube_noob import kyverno_cleanup as kcl
+
+    if a.at is None:
+        a.at = dt.datetime.now(dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    policies, source, skipped, now = _kyverno_inputs(a, s)
+    report = kcl.dry_run(policies, source, now, skipped, not a.no_ttl, a.namespace)
+    summary = report["summary"]
+    has_ttl = any(r.policy.startswith("the label") for r in report["rows"])
+    if not summary["policies"] and not has_ttl:
+        raise ConfigError("no CleanupPolicy or ClusterCleanupPolicy among the policy files, and no TTL label")
+    if a.format != "text":
+        body = {"summary": summary, "policies": report["policies"],
+                "objects": [dataclasses.asdict(r) for r in report["rows"]]}  # fmt: skip
+        if report["unread"]:
+            body["notRead"] = report["unread"]
+        _emit(body, fmt)
+        return kcl.exit_code(report)
+    words = {"delete": "would delete", "keep": "keeps", "error": "Kyverno has an error", "refused": "not determined"}
+    for r in report["rows"]:
+        line = f"{words[r.outcome]}: {r.object} ({r.policy})" + (f": {r.reason}" if r.reason else "")
+        _tprint(sanitize.one_line(line))
+    for line in report["unread"]:
+        _tprint(sanitize.one_line(f"not read: {line}"))
+    for p in report["policies"]:
+        if p["refused"]:
+            _tprint(sanitize.one_line(f"policy not followed: {p['policy']}: {p['refused']}"))
+    _tprint(
+        f"a run at {summary['at']} would delete {summary['wouldDelete']} objects and keep {summary['kept']}; "
+        f"{summary['errors']} where Kyverno has an error, {summary['notDetermined']} not determined. "
+        "Nothing is deleted."
+    )
+    return kcl.exit_code(report)
 
 
 def _policy_migrate(a: argparse.Namespace, fmt: str) -> int:

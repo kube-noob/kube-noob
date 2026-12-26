@@ -43,8 +43,10 @@ class Loaded:
     around: list[tuple[str, str]] = field(default_factory=list)
 
     def wrap(self, body: str) -> str:
+        """The expression with the entries it reads worked out in front of it. Kyverno loads no other."""
         for name, value in reversed(self.around):
-            body = f"[{value}].map({name}, {body})[0]"
+            if re.search(rf"\b{name}\b", body):
+                body = f"[{value}].map({name}, {body})[0]"
         return body
 
 

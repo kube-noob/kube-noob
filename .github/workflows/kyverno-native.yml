@@ -2,7 +2,8 @@ name: kyverno-native
 
 # Kyverno's legacy validate rules, compiled to ValidatingAdmissionPolicies (G649), and the CEL they are written in
 # (G648), held to the three things they must agree with: an API server, Kyverno's own command line, and Kyverno's
-# webhook in a cluster. Its own workflow, because each job needs something the unit tests do not have.
+# webhook in a cluster. Its own workflow, because each job needs something the unit tests do not have. The mutate
+# rules, compiled to MutatingAdmissionPolicies (G665), are held to the command line and to an API server.
 on:
   push:
     paths:
@@ -11,12 +12,24 @@ on:
       - "src/kube_noob/kyverno_compile.py"
       - "src/kube_noob/kyverno_conditions.py"
       - "src/kube_noob/kyverno_context.py"
+      - "src/kube_noob/kyverno_exceptions.py"
       - "src/kube_noob/kyverno_foreach.py"
       - "src/kube_noob/kyverno_image_parts.py"
       - "src/kube_noob/kyverno_jmespath.py"
       - "src/kube_noob/kyverno_patterns.py"
+      - "src/kube_noob/kyverno_podsecurity.py"
+      - "src/kube_noob/kyverno_shape.py"
+      - "src/kube_noob/data/kyverno_shapes.json"
+      - "scripts/kyverno_shapes.py"
       - "src/kube_noob/re2.py"
       - "src/kube_noob/goyaml.py"
+      - "src/kube_noob/kyverno_foreach.py"
+      - "src/kube_noob/kyverno_mutate.py"
+      - "src/kube_noob/kyverno_merge_keys.py"
+      - "src/kube_noob/data/kyverno_merge_keys.json"
+      - "src/kube_noob/mutating.py"
+      - "scripts/kyverno_mutate_parity.py"
+      - "scripts/kyverno_mutate_kind_test.py"
       - "scripts/regexp_parity.py"
       - "scripts/yaml_parity.py"
       - "scripts/cel_kind_test.py"
@@ -96,7 +109,7 @@ jobs:
   command-line:
     name: against Kyverno's command line
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -119,13 +132,59 @@ jobs:
       - name: Every policy of the library with its test objects, and made-up rules, on objects made, updated and deleted
         run: |
           python scripts/kyverno_parity.py --kyverno /tmp/kyverno-cli/kyverno --library /tmp/policies \
-            --fuzz 60 --conditions 25 --operations 15 --seed "${GITHUB_RUN_NUMBER}000" --anchors "=,X,<,(),(),^,plain" \
-            --json parity.json
+            --fuzz 60 --conditions 25 --operations 15 --exceptions 10 --standards 20 --seed "${GITHUB_RUN_NUMBER}000" \
+            --anchors "=,X,<,(),(),^,plain" --json parity.json
+      - name: The shape of a policy and of an exception, by Kyverno's own schemas and by its command line
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/crds
+          for kind in clusterpolicies policies policyexceptions cleanuppolicies clustercleanuppolicies; do
+            curl -fsSL --retry 3 -o "/tmp/crds/kyverno.io_${kind}.yaml" \
+              "https://raw.githubusercontent.com/kyverno/kyverno/${KYVERNO_VERSION}/config/crds/kyverno/kyverno.io_${kind}.yaml"
+          done
+          python scripts/kyverno_shapes.py /tmp/crds --check --kyverno /tmp/kyverno-cli/kyverno \
+            --rounds 200 --seed "${GITHUB_RUN_NUMBER}000"
+      - name: The mutate rules of the library and made-up ones, and what each leaves of an object
+        run: |
+          python scripts/kyverno_mutate_parity.py --kyverno /tmp/kyverno-cli/kyverno --library /tmp/policies \
+            --fuzz 12 --existing 4 --exceptions 4 --seed "${GITHUB_RUN_NUMBER}000" --json mutate-parity.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: kyverno-parity
-          path: parity.json
+          path: |
+            parity.json
+            mutate-parity.json
+          if-no-files-found: ignore
+
+  mutate:
+    name: mutating policies on an API server
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      # MutatingAdmissionPolicy is v1 from Kubernetes 1.36 on: the newest node the other jobs use.
+      - uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
+        with:
+          cluster_name: kn
+          version: v0.33.0
+          node_image: "kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5"
+          kubectl_version: v1.37.1
+      - run: pip install -e .
+      - name: Made-up mutate rules, compiled, on the API server and from files
+        run: |
+          python scripts/kyverno_mutate_kind_test.py --rounds 4 --seed "${GITHUB_RUN_NUMBER}000" \
+            --json mutate-cluster.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: kyverno-mutate-cluster
+          path: mutate-cluster.json
           if-no-files-found: ignore
 
   cluster:
@@ -165,7 +224,8 @@ jobs:
       - name: The compiled policies, the API server, and Kyverno's own webhook
         run: |
           python scripts/kyverno_kind_test.py --library /tmp/policies --only /pod-security/ --only /best-practices/ \
-            --kyverno --made-up 30 --made-up-conditions 20 --seed "${GITHUB_RUN_NUMBER}000" --json cluster.json
+            --kyverno --made-up 30 --made-up-conditions 20 --made-up-standards 3 --seed "${GITHUB_RUN_NUMBER}000" \
+            --json cluster.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:

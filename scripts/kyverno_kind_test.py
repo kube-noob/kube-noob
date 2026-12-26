@@ -361,7 +361,7 @@ def one_made_up(parity: Any, seed: int, t: Counter[str], listed: list[Any]) -> N
         if code and "denied the request" not in err:
             t["made-up objects the API server does not take at all"] += 1
             continue
-        refused = set(re.findall(r"^\s+(r\d+):", err, re.MULTILINE)) if code else set()
+        refused = dict(re.findall(r"^\s+(r\d+):\s*(.*)", err, re.MULTILINE)) if code else {}
         for rule, c in compiled.items():
             if not c.objects:
                 continue
@@ -371,7 +371,7 @@ def one_made_up(parity: Any, seed: int, t: Counter[str], listed: list[Any]) -> N
             t["made-up pairs Kyverno in the cluster " + ("refused" if rule in refused else "let through")] += 1
             row = [name, json.dumps(next(r for r in rules if r["name"] == rule)["validate"]["pattern"]),
                    json.dumps({k: v for k, v in o.items() if k not in {"apiVersion", "kind", "metadata"}}),
-                   "refused" if rule in refused else "let through", word, why[:160]]  # fmt: skip
+                   f"refused: {refused[rule][:99]}" if rule in refused else "let through", word, why[:160]]  # fmt: skip
             if word == "undetermined":
                 # kube-noob's own reader does not follow the value; it says so and decides nothing.
                 t["made-up pairs kube-noob's reader does not follow"] += 1
@@ -467,7 +467,7 @@ def one_made_up_conditions(parity: Any, seed: int, t: Counter[str], listed: list
             continue
         t[f"made-up requests with conditions: {operation}"] += 1
         t[f"made-up requests with conditions Kyverno refused: {operation}"] += bool(code)
-        refused = set(re.findall(r"^\s+(r\d+):", err, re.MULTILINE)) if code else set()
+        refused = dict(re.findall(r"^\s+(r\d+):\s*(.*)", err, re.MULTILINE)) if code else {}
         for rule, (c, written) in taken.items():
             if not c.objects:
                 continue
@@ -479,7 +479,7 @@ def one_made_up_conditions(parity: Any, seed: int, t: Counter[str], listed: list
             shown = {k: written[k] for k in ("preconditions", "validate") if k in written}
             about = [{k: v for k, v in (x or {}).items() if k in parity.KEYS} for x in (new, was)]
             row = [f"seed {seed}", rule, json.dumps(shown), operation, json.dumps(about),
-                   "refused" if rule in refused else "let through", word, why[:160]]  # fmt: skip
+                   f"refused: {refused[rule][:99]}" if rule in refused else "let through", word, why[:160]]  # fmt: skip
             if word == "undetermined":
                 t["made-up condition pairs kube-noob's reader does not follow"] += 1
                 listed.append(["NOT FOLLOWED", *row])
@@ -524,6 +524,173 @@ def made_up_conditions(rounds: int, seed: int, t: Counter[str], listed: list[Any
         undisturbed(partial(one_made_up_conditions, parity, seed + n), t, listed)
 
 
+SPACE = "kn-pss"
+
+
+def storable(o: Obj) -> Obj:
+    """A made-up object with what an API server asks of one beside the fields the standards are about."""
+    o = copy.deepcopy(o)
+    o["metadata"]["namespace"] = SPACE
+    kind, spec = o["kind"], o["spec"]
+    if kind == "Service":
+        return o
+    labels = {"app": "a"}
+    holder = spec["jobTemplate"]["spec"] if kind == "CronJob" else spec
+    pod = spec if kind == "Pod" else holder["template"]["spec"]
+    if kind != "Pod":
+        holder["template"].setdefault("metadata", {})["labels"] = labels
+    if kind in {"Job", "CronJob"}:
+        pod["restartPolicy"] = "Never"
+    elif kind != "Pod":
+        spec["selector"] = labels if kind == "ReplicationController" else {"matchLabels": labels}
+    if kind == "Deployment":
+        spec["replicas"] = 0
+    pod.pop("ephemeralContainers", None)  # an API server takes them only for a pod that is there
+    containers = [c for where in ("initContainers", "containers") for c in pod.get(where) or []]
+    contexts = [x["securityContext"] for x in [pod, *containers] if isinstance(x.get("securityContext"), dict)]
+    if (pod.get("os") or {}).get("name") == "windows":
+        for x in contexts:
+            for key in set(x) - {"runAsNonRoot", "windowsOptions"}:
+                del x[key]
+        for key in ("hostPID", "hostIPC", "hostUsers"):
+            pod.pop(key, None)
+    for x in contexts:
+        if x.get("privileged"):
+            x["allowPrivilegeEscalation"] = True
+        for key in ("seccompProfile", "appArmorProfile"):
+            if key in x and x[key]["type"] not in {"Localhost", "RuntimeDefault"}:
+                x[key]["type"] = "Unconfined"
+            if key in x and x[key]["type"] == "Localhost":
+                x[key]["localhostProfile"] = "a"
+        if x.get("procMount") == "":
+            del x["procMount"]
+        if x.get("procMount") == "Unmasked":
+            pod["hostUsers"] = False
+        if (x.get("windowsOptions") or {}).get("hostProcess"):
+            pod["hostNetwork"] = True
+    used: set[int] = set()
+    for c in containers:
+        c["ports"] = [p for p in c.get("ports") or [] if p["hostPort"] not in used]
+        for port in c["ports"]:
+            port["containerPort"] = port["hostPort"] or port["containerPort"]
+            used.add(port["hostPort"])
+    for c in pod.get("initContainers") or []:
+        c.pop("lifecycle", None)
+    for about in (o, holder.get("template") or {}, spec.get("jobTemplate") or {}):
+        notes = (about.get("metadata") or {}).get("annotations") or {}
+        for key in list(notes):
+            if key.rpartition("/")[2] not in {c["name"] for c in containers} or "seccomp" in key:
+                del notes[key]
+    return o
+
+
+def made_up_standards(rounds: int, seed: int, t: Counter[str], listed: list[Any]) -> None:
+    """Made-up podSecurity rules, compiled and stored on the API server, which also checks the types in them. Pods and
+    what makes pods are then created, Deployments updated and ephemeral containers added, all as a server dry run, and
+    kube-noob has to give the same answer for the object as the server has it, in the same words."""
+    import importlib.util
+    import re
+
+    spec = importlib.util.spec_from_file_location("kyverno_parity", Path(__file__).with_name("kyverno_parity.py"))
+    if spec is None or spec.loader is None:
+        raise RuntimeError("scripts/kyverno_parity.py is not beside this script")
+    parity = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(parity)
+    kubectl("create", "namespace", SPACE)
+    for _ in range(60):  # no pod is taken before the namespace has its account
+        if not kubectl("get", "serviceaccount", "default", "-n", SPACE)[0]:
+            break
+        time.sleep(0.5)
+    _, out, _ = kubectl("get", "namespace", SPACE, "-o", "json")
+    space = json.loads(out)
+    for n in range(rounds):
+        make = parity.Pods(seed + n)
+        compiled: dict[str, kc.Compiled] = {}
+        applied: list[Obj] = []
+        for i, policy in enumerate(make.policies(8)):
+            policy["metadata"]["name"] = f"{SPACE}-{seed + n}-{i}"
+            policy["spec"]["validationFailureAction"] = "Enforce"
+            policy["spec"]["rules"][0]["validate"].pop("failureAction", None)
+            for c in kc.compile_policy(policy):
+                t["podSecurity rules compiled" if c.objects else "podSecurity rules not compiled"] += 1
+                for made in copy.deepcopy(c.objects):
+                    if made["kind"].endswith("Binding"):
+                        made["spec"]["validationActions"] = ["Warn"]
+                        only = {"matchLabels": {"kubernetes.io/metadata.name": SPACE}}
+                        made["spec"]["matchResources"] = {"namespaceSelector": only}
+                    applied.append(made)
+                if c.objects:
+                    compiled[c.name] = c
+        requests: list[tuple[str, Obj, Obj | None]] = []
+        there: list[Obj] = []
+        objects = [storable(o) for o in make.objects(45, odd=0)]
+        for o in objects:
+            if o["kind"] in {"Deployment", "Pod"} and sum(x["kind"] == o["kind"] for x in there) < 4:
+                old = copy.deepcopy(o)
+                old["metadata"]["name"] = f"there-{o['metadata']['name']}"
+                if old["kind"] == "Pod":  # some of these ask for the whole node: none is ever to run on one
+                    old["spec"]["nodeSelector"] = {"kube-noob.io/nowhere": "true"}
+                code, out, _ = kubectl("create", "-o", "json", "-f", "-", stdin=json.dumps(old))
+                if not code:
+                    there.append(json.loads(out))
+                    del there[-1]["metadata"]["resourceVersion"]  # its status goes on changing
+        requests += [("CREATE", o, None) for o in objects]
+        specs = [o["spec"] for o in objects if o["kind"] == "Deployment"]
+        for old in there:
+            if old["kind"] == "Deployment":
+                requests += [("UPDATE", {**old, "spec": other}, old) for other in [old["spec"], *specs[:3]]]
+                continue
+            some, _ = make.pod()
+            added = [{**c, "name": f"added{i}"} for i, c in enumerate(make._containers(some)) if not c.get("ports")]
+            for c in added:
+                c.pop("bare", None)
+            requests.append(("UPDATE", {**old, "spec": {**old["spec"], "ephemeralContainers": added[:2]}}, old))
+        applied += marker(seed + n)
+        whole = json.dumps({"apiVersion": "v1", "kind": "List", "items": applied})
+        code, _, err = kubectl("apply", "-f", "-", stdin=whole)
+        if code:
+            t["DIFFERENT from the API server"] += 1
+            listed.append(["NOT TAKEN", f"seed {seed + n}", err.strip()[-600:]])
+        elif not in_effect(seed + n):
+            raise RuntimeError("the podSecurity policies never took effect")
+        for operation, o, was in requests if not code else ():
+            if was is not None and o["kind"] == "Pod":
+                at = f"/api/v1/namespaces/{SPACE}/pods/{o['metadata']['name']}/ephemeralcontainers?dryRun=All"
+                asked = ["replace", "--raw", at, "-f", "-"]
+            else:
+                verb = "create" if operation == "CREATE" else "replace"
+                asked = [verb, "--dry-run=server", "-o", "json", "-f", "-"]
+            failed, out, err = kubectl(*asked, stdin=json.dumps(o))
+            if failed:
+                t["made-up pods the API server does not take at all"] += 1
+                continue
+            part = "ephemeralcontainers" if "--raw" in asked else ""
+            user = {"username": "admin", "groups": ["system:masters", "system:authenticated"]}
+            req = vap.Request(json.loads(out), old=was, operation=operation, subresource=part, namespace=space,
+                              user=user, dry_run=True)  # fmt: skip
+            told = r"^Warning: Validation failed for ValidatingAdmissionPolicy '(\S+)' with binding '\S+': (.*)$"
+            said = dict(re.findall(told, err, re.MULTILINE))
+            for name, c in compiled.items():
+                d = vap.decide(c.objects[0], c.objects[1:2], req)
+                server = "refused" if name in said else "let through"
+                here = {"denied": "refused", "allowed": "let through", "not-matched": "let through"}.get(
+                    d.outcome, d.outcome
+                )
+                what = f"{operation} of ephemeral containers" if part else operation
+                t["podSecurity pairs on the API server"] += 1
+                t[f"podSecurity pairs on the API server: {what}, {server}"] += 1
+                words = "; ".join(v.message for v in d.violations)
+                if here != server or (name in said and said[name].strip() != words):
+                    t["DIFFERENT from the API server"] += 1
+                    listed.append(["DIFFERENT", name, operation, json.dumps(o["spec"]), server, said.get(name), here,
+                                   words, d.unknown])  # fmt: skip
+        kubectl("delete", "-f", "-", "--ignore-not-found", "--wait=false", stdin=whole)
+        for old in there:
+            kubectl("delete", old["kind"].lower(), old["metadata"]["name"], "-n", SPACE, "--wait=false", "--force",
+                    "--grace-period=0")  # fmt: skip
+    kubectl("delete", "namespace", SPACE, "--wait=false")
+
+
 def answered(c: Any, req: vap.Request) -> tuple[str, str, bool]:
     """Kyverno's word for what a compiled rule makes of a request, why, and whether its objects refuse it."""
     word, why = kc.status(c, req)
@@ -541,6 +708,8 @@ def main() -> int:
     ap.add_argument("--made-up", type=int, default=0, help="with --kyverno: rounds of 16 made-up rules on 40 objects")
     ap.add_argument("--made-up-conditions", type=int, default=0,
                     help="with --kyverno: rounds of 16 made-up rules with conditions on 40 objects")  # fmt: skip
+    ap.add_argument("--made-up-standards", type=int, default=0,
+                    help="rounds of 8 made-up podSecurity rules, on the API server alone")  # fmt: skip
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--json", type=Path)
     args = ap.parse_args()
@@ -561,6 +730,8 @@ def main() -> int:
         made_up(args.made_up, args.seed, t, listed)
     if args.kyverno and args.made_up_conditions:
         made_up_conditions(args.made_up_conditions, args.seed, t, listed)
+    if args.made_up_standards:
+        made_up_standards(args.made_up_standards, args.seed, t, listed)
     for k in sorted(t):
         print(f"{t[k]:7d}  {k}")
     for row in listed[:60]:
@@ -579,6 +750,10 @@ def main() -> int:
         needed += ["made-up condition pairs Kyverno in the cluster refused",
                    "made-up condition pairs Kyverno in the cluster let through",
                    *(f"made-up requests with conditions Kyverno refused: {op}" for op in OPERATIONS)]  # fmt: skip
+    if args.made_up_standards:
+        needed += [f"podSecurity pairs on the API server: {what}"
+                   for what in ("CREATE, refused", "CREATE, let through", "UPDATE, refused", "UPDATE, let through",
+                                "UPDATE of ephemeral containers, let through")]  # fmt: skip
     empty = [k for k in needed if t[k] == 0]
     for k in empty:
         print(f"NOTHING COMPARED: 0 {k}")

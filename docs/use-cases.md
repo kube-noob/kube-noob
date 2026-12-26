@@ -2600,10 +2600,11 @@ Each validate rule becomes one ValidatingAdmissionPolicy and its binding, named 
 is installed and nothing has to stay up: the API server decides them itself. `validate.cel`, `pattern` and `anyPattern`
 are compiled, with their anchors, the match and exclude blocks, and the rules Kyverno writes for Deployments, Jobs and
 CronJobs out of a rule for pods. So are preconditions, `deny` conditions, `foreach`, and the variables, functions and
-operators in them. A rule that calls the API server or an image registry while the request waits, or reads the roles of
-whoever asks, cannot be an admission policy: it is listed with the reason, and the exit code is 1 while one is left. Of
-the 443 validate rules in the files of Kyverno's own policy library, 381 compile today; many are there more than once, and
-of the 296 different ones it is 236. An API server of Kubernetes 1.33 and one of 1.35 take all 1,428 objects they make.
+operators in them, and `podSecurity` rules with what they exclude. A rule that calls the API server or an image registry
+while the request waits, or reads the roles of whoever asks, cannot be an admission policy: it is listed with the
+reason, and the exit code is 1 while one is left. Of the 443 validate rules in the files of Kyverno's own policy
+library, 385 compile today; many are there more than once, and of the 296 different ones it is 240. An API server of
+Kubernetes 1.33 and one of 1.35 take the objects they make.
 
 A rule that reads a ConfigMap can do it two ways:
 
@@ -2618,17 +2619,36 @@ does not begin to read them again before it is started anew
 ([kubernetes/kubernetes#130887](https://github.com/kubernetes/kubernetes/issues/130887)), so `policy compile` adds a
 policy and a binding named `kube-noob-keeps-configmap-parameters` that decide nothing. Leave them in place.
 
+A `podSecurity` rule holds pods to the Pod Security Standards. Kubernetes does that itself with a label on the namespace
+(`pod-security.kubernetes.io/enforce`), and where your rule excludes nothing the label is less to keep. The label cannot
+leave out one control or one image, and the compiled rule can. It follows Kyverno, which is not the published standards
+in every point:
+
+- Every control counts in every version. At `version: v1.19` a pod still has to drop all capabilities, which the
+  standards ask from 1.22 on.
+- `level: privileged`, or no level, holds a pod to everything `restricted` asks.
+- An exclude of `Seccomp` or `Running as Non-root` without images also lets one container through that does not set the
+  field, whatever its image. `policy compile` prints a note where your rule does this.
+- Two excludes that both name one host port, sysctl or hostPath take out that one and another beside it. Put the values
+  in one exclude.
+- For AppArmor the `restrictedField` `metadata.annotations`, as Kyverno's own list has it, leaves nothing out. An
+  exclude that leaves nothing out is named in a note.
+
 The claim is that a compiled rule decides as Kyverno 1.19 did, so that is what was measured.
 
-- The library's rules on their own test objects, against Kyverno's command line: 11,450 pairs, 11,447 the
+- The library's rules on their own test objects, against Kyverno's command line: 11,474 pairs, 11,471 the
   same, and 3 that files cannot answer.
 - Made-up patterns on made-up objects, against the same: 32,580 pairs, and none that Kyverno fails is let through.
   In 272 the compiled rule refuses where Kyverno does not.
 - Made-up conditions, loops, contexts and functions, on objects made, updated and deleted: 37,550 pairs, none let
   through. In 1,710 the compiled rule refuses where Kyverno does not. These rules are made to be awkward; of the
   library's own pairs it is none.
+- Made-up `podSecurity` rules, with every level and version Kyverno takes, on pods and what makes pods, made, updated
+  and deleted: 49,227 pairs, none let through. In 19 the compiled rule refuses where Kyverno does not, each time for a
+  list with a null in it, which no API server stores.
 - The compiled policies on a Kubernetes 1.35 API server against `policy admit` from files: 9,143 pairs of the library
-  and 1,000 of made-up rules, the same on each once the object is the one the server stored.
+  and 1,000 of made-up rules, the same on each once the object is the one the server stored. Of `podSecurity` rules it
+  is 1,858 pairs there and 2,324 on a server that behaves as 1.33, the same on each.
 
 Where the compiled rule refuses and Kyverno does not, the value is one Kyverno reads in a way CEL cannot follow, or one
 it answers by chance: a number with a fraction, or one past what a float holds exactly, held to a pattern that is a text
@@ -2660,6 +2680,23 @@ Things a policy does not say, and Kyverno did anyway:
 - `--action enforce` or `--action audit` sets every rule one way. Under audit the API server records a failure in its
   audit log and lets the request through. It writes no PolicyReport.
 
+Exceptions come along when you hand them over:
+
+```bash
+kube-noob policy compile -f policies/ -o admission.yaml --exception exceptions.yaml
+kube-noob policy admit -p policies/ -f k8s/ --exception exceptions.yaml
+```
+
+Each PolicyException is written into the policies of the rules it names, with its match block and its conditions. One
+that lies among the policy files is named and not used, because it takes a guard away. If one cannot be followed, its
+rule is not compiled and the reason is given. A file whose shape Kyverno's own schema does not take, such as
+`names: "a*"` where a list is wanted, is a usage error. kube-noob also says what an exception does not reach: a rule
+name that matches nothing, and the `autogen-` rules Kyverno writes for Deployments and CronJobs, which an exception has
+to name too. `operations` in an exception have no effect, as in Kyverno. A wildcard in a `selector` is held to the
+label as it is; Kyverno matches nothing where that label has a value Kubernetes does not take (`a: "a:b"`), and no API
+server stores such an object. On 44,700 pairs of a made-up rule with an
+exception and an object, none that Kyverno fails is let through. `policy mutate` takes `--exception` as well.
+
 Your tests still run. Kyverno's command line from 1.20 on refuses a legacy policy, and with it every
 `kyverno-test.yaml` written for one:
 
@@ -2670,7 +2707,224 @@ kube-noob policy test -f policies/
 Each expected result is `ok`, `differs`, or `not determined` with the reason, and the exit code is 0, 1 or 5. A test
 names its policies and resources by path. They are read only inside the directory you gave with `-f` (for one test
 file, the directory above the one it is in), and `--root` names another. A test that names a file outside it, or
-that has no expected result in it, is `not determined`.
+that has no expected result in it, is `not determined`. As in Kyverno, the mutate rules of the test come first and the
+validate rules see what they leave. In one thing the answer is another on purpose: where no rule looks at the object a
+result names, `kyverno test` passes whatever is expected, and kube-noob takes that for `skip`.
+
+### Keep what Kyverno generated, without Kyverno
+
+A generate rule has Kyverno create a resource whenever a trigger appears: a default-deny NetworkPolicy and a quota for
+every new namespace, a copy of a ConfigMap. Kyverno 1.20 does not run the `ClusterPolicy` that says so. kube-noob has
+no controller and writes nothing to a cluster, so it gives you the resources themselves, as files for Git:
+
+```bash
+kube-noob policy materialize -p policies/ -f k8s/ -o generated/
+```
+
+For each object in `k8s/` that a generate rule matches, `generated/<namespace>/<kind>-<name>.yaml` is the resource
+Kyverno 1.19 would have created for it: `data`, `clone`, `cloneList` and `foreach`, with `{{ }}` variables,
+preconditions, match and exclude worked out. Nothing is applied, and a file that is there already is not overwritten.
+Kyverno's own labels (`app.kubernetes.io/managed-by: kyverno`, `generate.kyverno.io/*`) are left out, because a
+Kyverno that still runs would take such a resource for its own and delete it with the policy; `--kyverno-labels`
+writes them.
+
+`synchronize: true` meant that Kyverno put a generated resource back when somebody changed or deleted it, and when
+that stopped working nobody was told. The check is what replaces it:
+
+```bash
+kube-noob policy materialize -p policies/ -f k8s/ --check
+kube-noob --cluster-enabled policy materialize -p policies/ --check
+```
+
+Each generated resource is looked for among the same manifests or in the cluster (read-only), and is one of:
+
+- `present`: it was compared, every field the rule sets is there with that value, and nothing is there beside. What
+  the API server adds to a resource of that kind is not counted, and two writings of one quantity or duration
+  (`1000m` and `1`, `1h` and `60m`) are the same, as they are to Kyverno's synchronize;
+- `missing`;
+- `drifted`: a field the rule sets is not there with that value;
+- present `with additions`: something is there that the rule does not say, such as an `ingress` rule on a
+  default-deny, or labels in a selector the rule leaves empty. Kyverno would have put the rule's resource back;
+- not determined: it is there and was not compared. That is a Secret always, and in a cluster a ConfigMap, because
+  kube-noob's read of a cluster does not show what a ConfigMap holds.
+
+Exit 1 when one is missing, drifted or has additions, or when Kyverno itself would have an error on a trigger; 5 when
+none is and something could not be determined; 0 otherwise. A drift under a rule without `synchronize` is said and
+does not fail, because Kyverno would have left it too. The list of what the API server adds covers the workload
+kinds, Service, Namespace, NetworkPolicy and RoleBinding. A default that a mutating webhook or the schema of a custom
+resource adds is not known here and shows as an addition.
+
+The files `-o` writes are read by kubectl as Kyverno created them: a text such as `08`, `y` or `1e3` is written in
+quotes. Policies and manifests are read the same way, so an unquoted `n` in a file is `false` here as it is there. A
+file with the same key twice is a usage error: kubectl takes the last of the two and Kyverno's command line does not
+take the policy at all, so the file does not say one thing.
+
+A rule is followed exactly or it is refused for that trigger, with the reason, and a refusal is never taken for
+nothing to do. Refused is:
+
+- a context entry that asks the API server or reads a ConfigMap, and for now a plain `variable` entry too;
+- `request.userInfo` and the rest of what a request holds beside the object: a file of what exists does not say who
+  made it;
+- a rule that runs on DELETE or UPDATE only, which is something that happened;
+- what the API server sets and the file does not hold: `metadata.uid`, `creationTimestamp`, a Pod's
+  `serviceAccountName` or `dnsPolicy`, a Deployment's `strategy`, and any `status` (the one in a file is not the
+  cluster's). A map or a list with such a field inside is not used whole either. The name label of a Namespace
+  (`kubernetes.io/metadata.name`) is the exception: the API server always sets it, so it is taken as set;
+- in a cluster, a value kube-noob's read masks (`--password=***`, a variable named like a credential), and a map or
+  a list with one inside;
+- an expression that tells a whole number held as an integer from one held as a float, such as
+  `request.object.spec.replicas > `2``: Kyverno's controller and its command line differ there;
+- `random()`, `time_now()`, `parse_yaml()`, `semver_compare()`, `x509_decode()`, `sha1()` and `md5()` (kube-noob has
+  no hash that a system in FIPS mode refuses), the set operators (`In`, `AnyIn`,
+  `AllIn` and their negations), a `$( )` reference, and a rule of a namespaced `Policy`;
+- a document among the manifests that is no object: a list, one without a kind or without a name. It is named, and
+  the answer is exit 5;
+- an object of a custom kind that names no namespace, where the namespace makes a difference: give its
+  CustomResourceDefinition with the files, and the namespace with `-n`;
+- two triggers that generate the same resource differently, where what Kyverno leaves is a matter of timing, and a
+  `foreach` that makes one resource twice differently under `synchronize`;
+- a `PolicyException` among the policy files that names the rule: whether Kyverno heeds exceptions is its
+  configuration;
+- under `generateExisting`, `request.operation` and a trigger that is itself generated here: Kyverno then goes
+  through every trigger there is, whoever made it, and asks with no operation;
+- `--kyverno-labels` for a trigger whose file holds no `metadata.uid`, which Kyverno's label carries.
+
+Kyverno's own error on a trigger is exit 1 and not a refusal. That includes a resource the API server would not take,
+since Kyverno's create then fails and nothing is generated: a name or a namespace that is none, a rule or policy name
+that is no label value (Kyverno puts both on everything it generates), a `kind` in `data` other than the rule's, and
+in a cluster a namespace that is gone or being deleted. `kyverno apply` shows none of these, because it creates in a
+client that takes everything.
+
+A Secret is never read and never written. Where a rule copies or makes one, `generated/` holds a short note in its
+place, and the check says `missing` when no Secret of that name is there and not determined when one is. A copy of a
+ConfigMap read from a cluster is not written either, because the read masks its data: give the source as a file to
+have the copy written. In a cluster such a copy is held against its source in what is read (labels, annotations), so
+it can be `drifted`; it is never `present`.
+
+`generateExisting` and `orphanDownstreamOnPolicyDelete` say when Kyverno generates and what it deletes. Files do
+neither, so both are reported as notes on the rule: every trigger there is gets its resource, and a file stays until
+you take it out.
+
+Cleanup policies are the other thing Kyverno did on its own. This is the dry run:
+
+```bash
+kube-noob policy cleanup -p policies/ -f k8s/ --at 2026-01-01T00:00:00Z
+```
+
+For each `CleanupPolicy` and `ClusterCleanupPolicy` it says which objects a run at that time would delete, with match,
+exclude and the conditions worked out (`target`, `time_now_utc()`), and which objects with the label
+`cleanup.kyverno.io/ttl` are past their time. It deletes nothing. From files, an age needs the object's
+`creationTimestamp` in the file; without `--at` the time is now. A `CleanupPolicy` whose file names no namespace
+needs `-n`, since it deletes only in the namespace it is applied to. With `--cluster-enabled` the label is read on
+the objects the policies name; no list of every kind is made, so the answer says the rest was not read and is exit
+5. `--no-ttl` leaves the label out.
+
+What was measured, against Kyverno 1.19.2 itself:
+
+- Kyverno's JMESPath, its functions, its `{{ }}` substitution and its condition operators are worked out by
+  `kube_noob.kyverno_vars`. On 130,000 made-up expressions, documents, conditions and elements of a `foreach` (four
+  seeds), against a Go build of Kyverno's own packages, 122,517 are answered the same and 7,483 are not followed and
+  said so. None differs. 16,252 of them are one element of a `foreach`, put into the context by Kyverno's own code as
+  its controller does it: a map or a list keeps the whole numbers of the trigger as integers, a number alone does not.
+- 1,500 expressions against the released `kyverno jp query`: 1,473 the same, 26 not followed, one with an answer
+  that binary could not print.
+- Of the 20 generate rules in Kyverno's policy library, 10 give the same objects as `kyverno apply` on 51 pairs of a
+  policy and a trigger, with Kyverno's labels on. One copies a Secret. Nine are refused: four read the cluster
+  through a context entry, two have a context entry that is a plain variable (not followed yet), one runs on DELETE
+  only, one matches on cluster roles, one uses `random()`.
+- 1,200 made-up rules over seven seeds, each on six made-up triggers, both sides reading the same YAML files: 379
+  pairs give the same objects, 3,966 give nothing in both, 1,261 are not determined, none differs. 136 pairs are not
+  compared because Kyverno's command line runs a `foreach` whatever the rule's preconditions say, and 37 because it
+  creates what an API server would refuse.
+- A clone: `kyverno test` passes the file kube-noob writes and fails it with one value changed.
+- Both cleanup policies of the library: their conditions give the answer of Kyverno's evaluator on 400 made-up
+  objects.
+- Against a Kubernetes 1.35 API server (`scripts/kyverno_generate_e2e.py`, 23 steps): every file `-o` writes is
+  created as it is; read back, all are `present` from files and from the cluster; an added rule, a changed quota, a
+  changed label on a copy and a deleted resource are with additions, drifted, drifted and missing; three resources
+  the API server refuses are Kyverno's error; a masked argument is not determined and no mask is written.
+
+What was not held to Kyverno, and is followed by reading its source: a `cloneList`, which its command line does not
+carry out; the steps of a cleanup run around its conditions; the TTL label, where a value in days or weeks is not
+followed at all; and whatever the controller does that its command line does not. Kyverno's `resourceFilters` are
+configuration and not policy: `--exclude-namespace kyverno-defaults` leaves out the four namespaces its default
+installation does. A policy Kyverno's own admission check would refuse is not always refused here.
+
+### Keep your Kyverno mutate rules, and see what they change before a cluster does
+
+A mutate rule is the harder half of leaving Kyverno: nobody reads a wrong default, the pods just run with it. The
+mutate rules of each policy are compiled into one MutatingAdmissionPolicy and its binding, and `policy mutate` applies
+them to your manifests from files:
+
+```bash
+kube-noob policy compile -f policies/ -o admission.yaml --mutating-api v1beta1
+kube-noob policy mutate -p policies/ -f k8s/ --diff
+```
+
+`--diff` prints what would change in each object and nothing else; without it the objects are printed as they would
+leave. Exit code 1 means a policy refuses an object, 5 that an object could not be determined. A MutatingAdmissionPolicy
+is `v1` from Kubernetes 1.36 (the default) and `v1beta1` on 1.35, where the API has to be turned on. 1.34 serves
+`v1beta1` too, but does not yet take the list functions these policies need.
+
+Compiled today: `patchStrategicMerge` with `+()`, `()` and `<()`, also on the elements of a list; lists merged by a
+key; the rules Kyverno writes for Deployments, Jobs and CronJobs; preconditions; `patchesJson6902` with `add`, `remove`
+and `replace`; a variable `{{ }}` in a patch, as a whole value, inside a text or inside another variable; a `context` of
+variables, a ConfigMap or the labels of the request's namespace; `images`; and a `foreach` of three shapes. Of the 83
+mutate rules in Kyverno's own policy library, 59 compile today, those that put another registry in front of every
+image among them.
+
+A `foreach` is compiled where the patches of two elements cannot meet. Kyverno makes each element's patch on the
+object the one before it left; a patch worked out from the object as it came gives the same object only when every
+element changes a place of its own. Three shapes are sure of that: a `patchesJson6902` whose path goes through
+`{{elementIndex}}`; a `patchStrategicMerge` that is one element of one list with
+`name: "{{ element.name }}"` or `(name): "{{ element.name }}"`, and beside it whatever is the same for every element; and
+one text under a key with the element's name in it, as an annotation for each container. With the plain `name:` the
+list and the elements that are not there are made; with `(name):` nothing is. A `remove` at the index itself
+needs `order: Descending`. Any other `foreach` is refused when compiling, with the reason. Where a rule asks about what
+its own patches change, its entries become one patch if none reads what one before it changes, and else it is refused.
+
+Not compiled, and listed with the reason: `targets` (12 rules of the library), a lookup in an image registry or of the
+API server while the request waits (7), and five rules with one construct each. `generate` and `verifyImages` rules are
+listed too, since the output is then not all of the policy. A `Policy` has to name its namespace in the file: it holds
+in that one and in no other. And a `patchStrategicMerge` for every kind (`kinds: ["*"]`) is refused, because the merge
+is another one for each schema: name the kinds.
+
+A rule with `targets` changes objects that are already there. No admission policy of Kubernetes does that, and in a
+cluster it takes a controller: `policy compile` says so by name and writes nothing for it. From files, `policy mutate`
+reads such a rule for each object given against the other objects given, and prints after the rest which of them it
+would change and into what, each with the rule and the object that sets it off. Six of the library's twelve such rules
+are followed; the others look something up, or ask who is asking. A target picked by a `selector` is not followed, and
+where two targets change one object nothing is said about the order.
+
+The rules of one policy stay one policy, in order, because that is the only order the API server keeps. Two policies
+that depend on each other were never in a sure order in Kyverno either.
+
+The claim is that a compiled rule leaves the object Kyverno 1.19 left, so that is what was measured.
+
+- The library's rules on their own test objects and on copies of them with parts changed, against Kyverno's command
+  line: 370 pairs, 354 the same object, 16 refused on purpose, none different.
+- Made-up policies on made-up objects, against the same, with contexts, variables, `foreach`, `images` and `targets`
+  among them: 19,808 pairs, 17,896 the same, 1,912 refused on purpose, none different.
+- The compiled policies on a Kubernetes 1.35 API server against `policy mutate` from files: 1,878 pairs, objects made
+  and objects changed. One was different, a patch that made an annotation of a map, which is refused since. The server
+  takes all 100 objects that the library compiles to.
+
+Refused on purpose means the expression fails and the request is refused, with a message that says why; it never
+means the object passes unchanged. It happens where Kyverno itself does something no patch says. Its merge walks every
+list that has a merge key, whether the patch names it or not, and keeps one of two elements with one key: after any
+`patchStrategicMerge`, two environment variables of one name in a container are one, and so are two host aliases of
+one address. A compiled policy does not do that to your pods. It refuses the object instead, and Kyverno would have
+changed it.
+
+What this does not do. The API server reads an object of its own kinds back into that kind between two mutations, so
+a second rule of a policy does not see an empty map the first one left, and a patch that adds a field the kind does
+not have is refused where Kyverno's was dropped in silence. `failurePolicy: Ignore` is compiled as `Fail`. The
+compiled policy runs once in a request (`reinvocationPolicy: Never`); Kyverno ran again where another webhook changed
+the object after it. `v1` could not be tried on a server: 1.35 serves `v1beta1`. And the files do not know the
+defaults the API server fills in before it asks a policy.
+
+`policy test` runs the mutate results of a `kyverno-test.yaml` too: the rule has to change the object, and the policy
+has to leave the object the test names under `patchedResources`.
 
 ### Would the API server take this? Admission policies in CI
 
@@ -2681,7 +2935,9 @@ kube-noob policy admit -p policies/ -f k8s/
 ```
 
 `-p` takes ValidatingAdmissionPolicies with their bindings, and legacy Kyverno policies, which are compiled first. Each
-object in `-f` is decided as a request to create it: allowed, denied, warned or audited. For a Deployment it also
+object in `-f` is decided as a request to create it: allowed, denied, warned or audited. An object is `undetermined`
+where a rule for its kind could not be compiled. The mutate rules of the policies are not asked, and a note says so
+where there are any, because Kyverno and the API server ask those first. For a Deployment it also
 asks about the pod the Deployment would make, since a policy for pods is shown that pod and never the Deployment. A
 Deployment that is taken and whose pods are then refused is the failure this finds.
 

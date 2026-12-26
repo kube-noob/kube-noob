@@ -288,15 +288,40 @@ predicate, so a gap can neither hide in a format nor read as a pass (G272, seven
   the package's.
 - `policy compile`, `policy test` and `policy admit` (CLI; `kube_noob.kyverno_compile`, `kube_noob.kyverno_patterns`,
   `kube_noob.kyverno_conditions`, `kube_noob.kyverno_jmespath`, `kube_noob.kyverno_foreach`,
-  `kube_noob.kyverno_context`, `kube_noob.kyverno_image_parts`, `kube_noob.goyaml`, `kube_noob.vap`,
-  `kube_noob.cel`, `kube_noob.re2`) read policies, ConfigMaps and manifests as bounded YAML and apply nothing. What a
+  `kube_noob.kyverno_context`, `kube_noob.kyverno_image_parts`, `kube_noob.kyverno_podsecurity`, `kube_noob.goyaml`,
+  `kube_noob.vap`, `kube_noob.cel`, `kube_noob.re2`) read policies, ConfigMaps and manifests as bounded YAML and apply nothing. What a
   rule would look up in a cluster is not looked up: a ConfigMap comes from the file named with `--config-map` or stays
-  the cluster's, and a call of the API server is refused with its address. `cel` is a reader for
+  the cluster's, and a call of the API server is refused with its address. A Kyverno PolicyException
+  (`kube_noob.kyverno_exceptions`) is followed only from a file named with `--exception`. A policy and an exception are
+  held to Kyverno's own schema first (`kube_noob.kyverno_shape`, over `data/kyverno_shapes.json`, which
+  `scripts/kyverno_shapes.py` writes from its CustomResourceDefinitions). `cel` is a reader for
   CEL with no dependency: it stops an expression after a fixed number of steps, and a text or a list past four million
   items is not followed. `re2` reads regular expressions as Go does and matches them without going back, so a pattern
   cannot hold a run for longer than its text is long; a pattern Go would refuse is refused here too. `policy test`
   reads the files a test names only inside one directory (`--root`). Every name printed is one line. Trust boundary:
   the files given; what a policy reads that only a cluster knows is never filled in.
+- `policy materialize` and `policy cleanup` (CLI; `kube_noob.kyverno_generate`, `kube_noob.kyverno_cleanup`,
+  `kube_noob.kyverno_vars`) work out what Kyverno's generate rules create and what its cleanup policies would delete.
+  They read policies and manifests as bounded YAML, or the cluster through the read-only allowlist: only the kinds the
+  policies name, never a Secret. What that read masks is marked as held back, in the value and in every map and list
+  around it: a rule that reads it is not followed, and the check does not compare it. From files the same mark is on
+  what the API server sets and the file does not hold (`SERVER_SET` in `kyverno_generate`, one table with its
+  source). `kyverno_vars` works out Kyverno's JMESPath over the tree `kyverno_jmespath` parses; it stops an
+  expression after two million values or characters of text made, and a document at Kyverno's own limits (5,000
+  substitutions, 10 MiB). One trigger makes at most
+  2,000 resources. With `-o` the CLI writes only new files under the given directory, from names cut down to letters,
+  digits, dot, dash and underscore, refuses to overwrite and does not write through a link. Nothing is applied and
+  nothing is deleted. Trust boundary: the files given; what a rule reads that only a cluster or a request knows is
+  not filled in.
+- `policy mutate`, and the mutate rules in `policy compile` and `policy test` (CLI; `kube_noob.kyverno_mutate`,
+  `kube_noob.mutating`, `kube_noob.kyverno_merge_keys`) read the same bounded YAML and apply nothing. A mutation is CEL
+  whose value is a JSON patch; `mutating` reads it with `cel`, under the same limits, and applies the patch to a copy,
+  so the object given is never changed. Which lists are merged by a key is a table read off kustomize's own schema
+  (`data/kyverno_merge_keys.json`, written by `scripts/kyverno_merge_keys.py`); it is data, and nothing in it is run.
+  `policy mutate -o` writes one file, the objects as they leave. A Kyverno rule with `targets` is never compiled for
+  a cluster, where it would take a controller with rights to change other objects; `policy mutate` only reads it
+  against the files given and prints what it would change. Trust boundary: the files given; the defaults an API
+  server fills in are not, and neither are the objects of a cluster that are not among the files.
 - `policy migrate-check` (CLI and the read-only `policy_migrate_check` tool; `kube_noob.kyverno_migrate`) reads legacy
   Kyverno policies as bounded YAML (the `yamlio` caps, Secret documents skipped unread) and rewrites, applies and
   fetches nothing. Its verdicts come from mapping tables pinned to kyverno/website and kyverno/kyverno commits; a draft
