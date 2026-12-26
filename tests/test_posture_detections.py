@@ -200,6 +200,7 @@ def test_one_file_that_gives_a_part_to_all_its_rules() -> None:
     assert [(r.title, r.part) for r in held] == [("less", None), ("many", None)]
     odd = {**rule({"verb": "get"}, "odd"), "action": "globl"}
     assert "it has the action 'globl'" in ask(odd)["notDetermined"][0]["what"]
+    assert "it has the action 'Reset'" in str(ask(loud, {"action": "Reset"}, *_ours())["notDetermined"])
     r = ask({"action": "deploy", "name": "site"}, *_ours())
     assert r["verdict"] == "ok" and r["otherDocuments"] == 1
     shared = "action: global\nlevel: low\nlevel: high\n---\n" + json.dumps(rule({"verb": "get"}))
@@ -448,6 +449,7 @@ def test_an_event_that_was_too_large_for_the_log() -> None:
         key = (r["notDetermined"][0]["acceptAs"],)
         assert on(asks, cut, cut, accepted=key)["verdict"] == "ok"
         assert on(asks, cut, {**cut, "user": {"username": "eve"}}, accepted=key)["verdict"] == "not-determined"
+        assert on(asks, {**cut, "auditID": "b"}, accepted=key)["verdict"] == "not-determined"  # it has no name to go by
         both = on(asks, cut, {**kept, "level": "Metadata"}, accepted=key)
         assert both["verdict"] == "not-determined" and "for 1 line" in both["notDetermined"][0]["what"]
         assert "the audit policy does not keep" in both["notDetermined"][0]["what"]

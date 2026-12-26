@@ -548,7 +548,11 @@ def _whole(docs: Sequence[Document]) -> Iterator[tuple[Any, str]]:
             if first:
                 everywhere, ill = last, wrong
             yield last, wrong
-        elif action is not None and not {"detection", "logsource", "correlation", "filter"} & set(o):
+        elif (
+            action is not None
+            and str(action).lower() not in ("global", "reset", "repeat")
+            and not ({"detection", "logsource", "correlation", "filter"} & set(o))
+        ):
             yield rest, ""  # some other file with a key of that name
         elif action is not None:
             yield {"detection": None, **rest}, f"it has the action {str(action)[:40]!r}, which Sigma does not know"
@@ -824,7 +828,10 @@ def on_a_log(files: Sequence[tuple[str, Sequence[Document]]], given: Mapping[str
                     hits[i].setdefault(who, one)
                 else:
                     blind[i, line.cut] += 1
-                    dark[i, line.cut].setdefault(who if line.cut else _digest(one["verb"], one["of"]), one)
+                    ref = item.get("objectRef")  # the API server gives some a name only after it wrote this
+                    single = "" if isinstance(ref, dict) and ref.get("name") else one["auditID"]
+                    about = (who, single) if line.cut else (one["verb"], one["of"])
+                    dark[i, line.cut].setdefault(_digest(*about), one)
 
     read = accounts.read_log(limits.timed_lines(log, "running the rules over the log"), each)
     findings: list[Obj] = []
