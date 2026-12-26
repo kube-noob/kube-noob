@@ -233,10 +233,13 @@ def run(base: str, index: str, files: list[tuple[str, Any]], events: list[Obj], 
 
 def elastic(image: str) -> None:
     base = "http://127.0.0.1:9200"
-    docker("run", "-d", "--name", "store", "-p", "9200:9200", "-e", "discovery.type=single-node",
-           "-e", "xpack.security.enabled=false", "-e", "DISABLE_SECURITY_PLUGIN=true",
-           "-e", "DISABLE_INSTALL_DEMO_CONFIG=true", "-e", "ES_JAVA_OPTS=-Xms1g -Xmx1g",
-           "-e", "OPENSEARCH_JAVA_OPTS=-Xms1g -Xmx1g", image)  # fmt: skip
+    if "opensearch" in image:
+        settings = {"DISABLE_SECURITY_PLUGIN": "true", "DISABLE_INSTALL_DEMO_CONFIG": "true",
+                    "OPENSEARCH_JAVA_OPTS": "-Xms1g -Xmx1g"}  # fmt: skip
+    else:
+        settings = {"xpack.security.enabled": "false", "ES_JAVA_OPTS": "-Xms1g -Xmx1g"}
+    given = [x for k, v in {"discovery.type": "single-node", **settings}.items() for x in ("-e", f"{k}={v}")]
+    docker("run", "-d", "--name", "store", "-p", "9200:9200", *given, image)
     wait(f"{base}/_cluster/health?wait_for_status=yellow", "cluster_name")
     version = call(base)["version"]
     print(version.get("distribution", "elasticsearch"), version["number"])
