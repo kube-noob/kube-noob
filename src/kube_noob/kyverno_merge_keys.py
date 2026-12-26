@@ -1,4 +1,4 @@
-"""Which lists Kyverno 1.19 merges by a key and which it replaces (G670).
+"""Which lists Kyverno 1.19 merges by a key and which it replaces (G665).
 
 Kyverno's ``patchStrategicMerge`` is kustomize's (kyaml 0.21), which merges a list by a key only where the schema it
 carries says so, and that schema is Kubernetes 1.21's. So ``containers`` are merged by ``name`` in a Pod, and

@@ -1,4 +1,4 @@
-"""Kyverno's legacy mutate rules, compiled to MutatingAdmissionPolicies that leave the same object (G670).
+"""Kyverno's legacy mutate rules, compiled to MutatingAdmissionPolicies that leave the same object (G665).
 
 The first test replays what the Kyverno 1.19.2 command line made of the objects of its own policy library and of
 made-up policies (`tests/data/kyverno_cli_mutations.json`, written by `scripts/kyverno_mutate_parity.py --record`).

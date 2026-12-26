@@ -1,4 +1,4 @@
-"""Kyverno's legacy mutate rules, compiled to MutatingAdmissionPolicies that give the same object (G670).
+"""Kyverno's legacy mutate rules, compiled to MutatingAdmissionPolicies that give the same object (G665).
 
 Kyverno 1.20 no longer runs ``ClusterPolicy`` and ``Policy``. Their validate rules are compiled by
 ``kube_noob.kyverno_compile``; this compiles their mutate rules into the mutating admission policies of Kubernetes

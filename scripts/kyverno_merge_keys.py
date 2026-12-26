@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Write `src/kube_noob/data/kyverno_merge_keys.json`: which lists kustomize merges by a key (G670).
+"""Write `src/kube_noob/data/kyverno_merge_keys.json`: which lists kustomize merges by a key (G665).
 
 Kyverno 1.19 merges a `patchStrategicMerge` with kustomize (kyaml 0.21), and kyaml merges a list by a key only where
 the schema it carries says so. That schema is not Kubernetes' of today: it is the one of Kubernetes 1.21 that is built

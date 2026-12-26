@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Hold the compiled mutate rules to Kyverno itself: the same policy, the same objects, the same object out (G670).
+"""Hold the compiled mutate rules to Kyverno itself: the same policy, the same objects, the same object out (G665).
 
 `kube-noob policy compile` turns the mutate rules of a legacy Kyverno policy into a MutatingAdmissionPolicy. This runs
 policies through both: the official Kyverno 1.19 command line (`kyverno apply`, which prints the object each policy

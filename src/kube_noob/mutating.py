@@ -1,4 +1,4 @@
-"""What a MutatingAdmissionPolicy does to an object, worked out from files (G670).
+"""What a MutatingAdmissionPolicy does to an object, worked out from files (G665).
 
 ``kube_noob.vap`` decides a ValidatingAdmissionPolicy from files; this applies a mutating one. A policy is shown a
 request by its ``matchConstraints``, its bindings and its ``matchConditions`` as a validating one is. Then each of its
