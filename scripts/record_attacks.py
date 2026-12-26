@@ -34,7 +34,7 @@ from typing import Any
 import unseen_kind_test as base
 from unseen_kind_test import CLUSTER, DOCKER, KIND, KUBECTL, LOG, run
 
-from kube_noob import detections
+from kube_noob import detections, firstseen
 from kube_noob.yamlio import load_documents
 
 Obj = dict[str, Any]
@@ -357,6 +357,7 @@ def main() -> int:
     base.POLICY = POLICY
     base.CONFIG += "- role: worker\n- role: worker\n"
     problems: list[str] = []
+    acted: list[str] = []
     try:
         base.cluster(home, a.image)
         run(KUBECTL, "wait", "--for=condition=Ready", "nodes", "--all", "--timeout=180s")
@@ -410,6 +411,7 @@ def main() -> int:
             "kubernetes": version, "recorded": now().date().isoformat(), "recordings": index},
             indent=1) + "\n")  # fmt: skip
         (a.out / "audit-policy.yaml").write_text(POLICY)
+        acted = acting(lab)
     finally:
         with contextlib.suppress(Exception):
             run(KIND, "delete", "cluster", "--name", CLUSTER, check=False)
@@ -429,7 +431,55 @@ def main() -> int:
     print(detections.text(r), flush=True)
     if r["verdict"] != "ok":
         print("::error title=recordings::kube-noob's own rules do not see every attack of this recording")
-    return 1 if r["verdict"] != "ok" or [x for x in problems if "no request of" in x] else 0
+    missed = unseen(a.out)
+    for x in missed:
+        print(f"::error title=recordings::posture first-seen finds nothing new in what the attacker did: {x}")
+    for x in acted:
+        print(f"::error title=recordings::posture first-seen misreads whom somebody acts as: {x}")
+    return 1 if r["verdict"] != "ok" or missed or acted or [x for x in problems if "no request of" in x] else 0
+
+
+def acting(lab: Lab) -> list[str]:
+    """`posture first-seen` takes `impersonatedUser` in an event for leave to act as that user, whatever the answer was.
+    Held to the API server: somebody who may not, somebody who may and asks for what the other one may not have, and for
+    what is not there."""
+    viewer = lab.login("viewer", run(KUBECTL, "-n", "build", "create", "token", "viewer").strip())
+    ci = lab.login("ci-again", run(KUBECTL, "-n", "build", "create", "token", "ci").strip())
+    asks = {"refused": (viewer, "--as=eve", "configmaps/a", 403, False), "barred": (ci, "--as=eve", "configmaps/b", 403,
+            True), "missing": (ci, "--as=admin --as-group=system:masters", "configmaps/c", 404, True)}  # fmt: skip
+    for login, who, what, _, _ in asks.values():
+        run(KUBECTL, "--kubeconfig", login, *who.split(), "get", "--raw",
+            f"/api/v1/namespaces/shop/{what}", check=False)  # fmt: skip
+    time.sleep(QUIET)
+    events = [json.loads(x) for x in log()]
+    out = []
+    for name, (_, _, what, code, named) in asks.items():
+        his = [o for o in events if o["requestURI"].endswith(f"/shop/{what}") and o["stage"] == "ResponseComplete"]
+        got = [((o.get("responseStatus") or {}).get("code"), "impersonatedUser" in o) for o in his]
+        print(f"acting as somebody, {name}: {got}", flush=True)
+        if not got or set(got) != {(code, named)}:
+            out.append(f"{name}: {got}, and not {(code, named)}")
+    return out
+
+
+def unseen(at: Path) -> list[str]:
+    """The attacks in which `posture first-seen` finds none of the attacker's requests, with the ordinary work as the
+    past."""
+    _, tapes = detections.recordings(at)
+    out = []
+    for t in tapes:
+        if t.attack:
+            past = firstseen.Past()
+            for o in tapes:
+                if not o.attack:
+                    firstseen.learn(map(json.dumps, o.lines), past=past)
+            r, _ = firstseen.report(past, map(json.dumps, t.lines))
+            told = {x for f in r["findings"] for n in f["new"] for x in n["auditIDs"]}
+            beside = [f["title"] for f in r["findings"]
+                      if not t.attack & {x for n in f["new"] for x in n["auditIDs"]}]  # fmt: skip
+            print(f"first-seen, {t.id}: {'found' if told & t.attack else 'MISSED'}; beside it: {beside}", flush=True)
+            out += [] if told & t.attack else [t.id]
+    return out
 
 
 if __name__ == "__main__":

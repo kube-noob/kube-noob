@@ -8,6 +8,7 @@ on:
       - "scripts/record_attacks.py"
       - "src/kube_noob/data/recordings/rules.yml"
       - "src/kube_noob/detections.py"
+      - "src/kube_noob/firstseen.py"
       - ".github/workflows/recordings.yml"
   workflow_dispatch:
 
