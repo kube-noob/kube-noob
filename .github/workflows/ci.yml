@@ -26,6 +26,7 @@ concurrency:
 #   test: see the job.
 #   predict-kind: 28 on 2026-12-24, as part of e2e-kind, which its limit of 30 ended four times      -> 50
 #   change-kind: the suites that took predict-kind past 45                                           -> 50
+#   policy-kind (kyverno): 16 on 2026-12-26, nine of them for which policies block (G619)            -> 30
 # Ten is nine times the slowest job without a cluster; twenty is three times the slowest job with one, because
 # those pull node images and install Tekton or Kyverno over a network nothing here controls.
 # tests/test_ci_timeouts.py fails on a job without one (G348).
@@ -1739,7 +1740,7 @@ jobs:
     # API server (server-side dry-run), for the built-in ValidatingAdmissionPolicy and for Kyverno ValidatingPolicy.
     name: policy-kind (${{ matrix.engine }})
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     needs: [test]
     strategy:
       fail-fast: false
@@ -1777,6 +1778,8 @@ jobs:
           kubectl get crd validatingpolicies.policies.kyverno.io
       - name: Generated policies on the API server
         run: python scripts/policy_kind_test.py --engine ${{ matrix.engine }}
+      - name: What an old workload may still do under policies that block (G672)
+        run: python scripts/existing_kind_test.py --engine ${{ matrix.engine }}
       - name: What an exemption covers, against Kyverno itself (G615)
         if: matrix.engine == 'kyverno'
         run: python scripts/exemption_kind_test.py

@@ -3724,6 +3724,12 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
     pgen.add_argument("--mode", choices=["audit", "enforce"], default="audit", help="audit (default) or enforce")
     pgen.add_argument("--rule", dest="rules", action="append", default=[], help="a rule id such as KN-S001; repeat")
     pgen.add_argument(
+        "--spare-existing",
+        action="store_true",
+        help="let what breaks a rule already be scaled and patched, and let its Pods be made again after a drain; "
+        "only what a change adds is refused",
+    )
+    pgen.add_argument(
         "--exclude-namespace",
         dest="exclude_namespaces",
         action="append",
@@ -7028,14 +7034,16 @@ def _policy_generate(a: argparse.Namespace, s: Settings, fmt: str) -> int:
             # From the configuration file, like the audit's: which registries are approved is an organisational
             # decision, not a flag a caller picks per invocation (G241, G242).
             allowed_registries=tuple(s.audit.allowed_registries),
+            spare_existing=a.spare_existing,
         )
     except ValueError as exc:
         raise ConfigError(str(exc)) from exc
     text = g.yaml(
         policies.header(
-            g, platform=platform, platform_version=a.pversion, mode=a.mode, engines=engines, exceptions=entries
+            g, platform=platform, platform_version=a.pversion, mode=a.mode, engines=engines, exceptions=entries,
+            spare_existing=a.spare_existing,
         )
-    )
+    )  # fmt: skip
     if a.output:
         # write_bytes, not write_text: write_text translates newlines on Windows, so the file would be larger
         # than the `bytes` count reported below and a caller's size check would fail on one platform only.
