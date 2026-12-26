@@ -15,7 +15,8 @@ from __future__ import annotations
 import ipaddress
 import json
 import re
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections import Counter
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -185,7 +186,7 @@ def _one_pattern(parts: Sequence[str], op: str) -> list[str]:
     for x in parts:
         found = _TEST.fullmatch(x) if op in x else None
         out.setdefault(found[1] if found else x, []).append(found[2] if found else "")
-    return [f"{k}{'|'.join(v)})$`" if k.endswith("^(?:") else k for k, v in out.items()]
+    return [f"{k}{'|'.join(dict.fromkeys(v))})$`" if k.endswith("^(?:") else k for k, v in out.items()]
 
 
 def _has_case(pieces: Iterable[int]) -> bool:
@@ -219,36 +220,57 @@ def _keys(parts: Sequence[str]) -> Iterator[tuple[int, int]]:
                 yield i, j
 
 
-def _template(paths: Sequence[str], under: Sequence[str] = ()) -> str:
+def _template(numbers: Mapping[str, int], under: Sequence[str] = ()) -> str:
     """Go's template that writes every value at each of the paths, behind the number of the path. Whether a step is a
     list is asked of the value itself, since a store does not say it, and a rule that takes a list for a map finds
     nothing and says nothing. The whole line is read, because Loki takes the escapes out of a list that it is asked for
     by name, and what is left of it can no longer be read."""
-    ways: dict[str, dict[str, str]] = {}
-    for i, x in enumerate(under):  # a name before the paths of the event, which has no name of its own
-        ways[f"<{i}"] = {_named(x): f"<{i + 1}" if i + 1 < len(under) else ""}
-    ways[""] = {}
-    for path in paths:
+    ways: dict[str, dict[str, str]] = {"": {}}
+    for path in numbers:
         parts = path.split(".")
         for i, j in _keys(parts):
             here, there = ".".join(parts[:i]), ".".join(parts[:j])
             ways.setdefault(here, {})[_named(".".join(parts[i:j]))] = there
             ways.setdefault(there, {})
-    number = {x: i for i, x in enumerate(ways)}
-    asked = {x: i for i, x in enumerate(paths)}
+    names: dict[str, int] = {}
+    made: dict[tuple[Any, ...], int] = {}
+    # Every way leads to a longer path, so what is below one is there before it, and two of the same are written once.
+    for x in sorted(ways, key=len, reverse=True):
+        steps = tuple((key, names[to]) for key, to in ways[x].items())
+        names[x] = made.setdefault((steps, numbers.get(x)), len(made))
+    top = names[""]
+    for key in reversed(under):  # a name before the paths of the event
+        top = made.setdefault((((_named(key), top),), None), len(made))
     out = _VALUE
-    for x, below in ways.items():
-        n = number[x]
-        steps = "".join(f'{{{{template "{number[to]}" (index . "{key}")}}}}' for key, to in below.items())
+    for (below, asked), n in made.items():
+        steps_ = "".join(f'{{{{template "{to}" (index . "{key}")}}}}' for key, to in below)
         listed = f'{{{{if eq $t "["}}}}{{{{range .}}}}{{{{template "{n}" .}}}}{{{{end}}}}'
-        if x in asked:
-            into = f'{{{{if eq $t "m"}}}}{steps}{{{{end}}}}' if steps else ""
-            value = f'{_FROM_}{asked[x]}:{{{{template "v" .}}}}{_TO_}'
+        if asked is not None:
+            into = f'{{{{if eq $t "m"}}}}{steps_}{{{{end}}}}' if steps_ else ""
+            value = f'{_FROM_}{asked}:{{{{template "v" .}}}}{_TO_}'
             into = f'{{{{else}}}}{into}{{{{if ne $t "<nil>"}}}}{value}{{{{end}}}}'
         else:
-            into = f'{{{{else if eq $t "m"}}}}{steps}'
+            into = f'{{{{else if eq $t "m"}}}}{steps_}'
         out += f'{{{{define "{n}"}}}}{{{{$t:=printf "%.1T" .}}}}{listed}{into}{{{{end}}}}{{{{end}}}}'
-    return f'{out}{{{{template "0" (fromJson __line__)}}}}'
+    return f'{out}{{{{template "{top}" (fromJson __line__)}}}}'
+
+
+def _together(tree: Tree) -> dict[str, str]:
+    """Paths of which a rule asks only whether one of them holds something: each with the first of them. They need no
+    number of their own, and the same objects below them are written once."""
+    times = Counter(x[1] for x in _leaves(tree) if x[0] != "cannot")
+    out: dict[str, str] = {}
+
+    def walk(t: Tree) -> None:
+        first: dict[str, str] = {}
+        for x in t[1:] if t[0] in ("all", "any", "not") else ():
+            if t[0] == "any" and x[0] == "is" and times[x[1]] == 1 and _in_an_object(x[1]):
+                out[x[1]] = first.setdefault(_key(("is", "", *x[2:])), x[1])
+            else:
+                walk(x)
+
+    walk(tree)
+    return out
 
 
 _FROM_, _TO_ = f'{{{{"{_FROM}"}}}}', f'{{{{"{_TO}"}}}}'
@@ -262,7 +284,8 @@ class _Loki:
     under: list[str]
     #: The labels for fields of the event, and the fields that may be lists, which are written into one label
     early: dict[str, str] = field(default_factory=dict)
-    deep: list[str] = field(default_factory=list)
+    deep: dict[str, int] = field(default_factory=dict)
+    same: dict[str, str] = field(default_factory=dict)
 
     def at(self, path: str) -> str:
         """An expression of the json stage."""
@@ -292,9 +315,10 @@ class _Loki:
             if tree[0] == "there":
                 return f'{label}{"=" if no else "!="}""'
             return self.value(path, tree[2], tree[3], label, no)
-        if path not in self.deep:
-            self.deep.append(path)
-        n, op = self.deep.index(path), "!~" if no else "=~"
+        first: str = self.same.get(path) or path
+        n = self.deep.setdefault(first, len(set(self.deep.values())))
+        self.deep[path] = n
+        op = "!~" if no else "=~"
         if tree[0] == "there" or (pieces := _pattern(tree[2], tree[3])) == [-2]:
             return f"kn_all{op}`(?s)^(?:.*{_FROM}{n}:.*)$`"
         if tree[3] & set(_ORDER):
@@ -351,6 +375,7 @@ class _Loki:
     def query(self, tree: Tree) -> str:
         """The stages. What is cheap comes first: a word that has to be in the line, then the fields of the event, and
         the objects of the request only for the lines that are left."""
+        self.same = _together(tree)
         tops = list(tree[1:]) if tree[0] == "all" else [tree]
         first: list[Tree] = []
         then: list[Tree] = []
@@ -384,6 +409,11 @@ def _needed(tree: Tree) -> str:
         return ""
     text = "".join(chr(c) if c > 0 else "\n" for c in _pattern(tree[2], tree[3]))
     return max(_WORD.findall(text), key=len, default="")
+
+
+def _length(query: str) -> int:
+    """How long a query is to Loki, which writes it again with its quotes escaped before it reads it."""
+    return len(query) + sum(query.count(c) for c in '"\\')
 
 
 def loki(rules: Sequence[tuple[sigma.Rule, str]], window: str) -> Obj:
@@ -835,7 +865,7 @@ def report(files: Sequence[tuple[str, Sequence[Document]]], store: str, under: s
                 raise Cannot(f"a field with a character in its name that is not seen: {odd[0]!r}")
             if store == "loki":
                 query: Any = _Loki(selector, way).query(tree)
-                if len(query) > 131000:
+                if _length(query) > 131000:
                     raise Cannot("a query of more than 131000 characters, which is more than Loki takes")
             else:
                 tree = _as_fields(tree)
@@ -864,7 +894,9 @@ def report(files: Sequence[tuple[str, Sequence[Document]]], store: str, under: s
     limits = [*_LIMITS, *(_OF_LOKI if store == "loki" else _OF_ELASTIC)]
     if done and store == "loki":
         held_ = out["kube-noob-audit-rules.yaml"] = loki(done, window)
-        long = [r.title for (r, _), x in zip(done, held_["groups"][0]["rules"], strict=True) if len(x["expr"]) > 5120]
+        long = [
+            r.title for (r, _), x in zip(done, held_["groups"][0]["rules"], strict=True) if _length(x["expr"]) > 5120
+        ]
         if long:
             limits.append("Loki before 3.0 takes no query above 5120 characters, and then none of the file. These are "
                           f"longer: {', '.join(long)}")  # fmt: skip

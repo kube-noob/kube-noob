@@ -413,7 +413,7 @@ def test_a_key_with_dots_is_looked_for_as_one() -> None:
 
 def test_the_queries_that_come_along_fit_into_loki_2() -> None:
     _, out = queries.report(own(), "loki", window="60m")
-    assert all(len(r["expr"]) < 5120 for r in out["kube-noob-audit-rules.yaml"]["groups"][0]["rules"])
+    assert all(queries._length(r["expr"]) < 5000 for r in out["kube-noob-audit-rules.yaml"]["groups"][0]["rules"])
     many = {f"requestObject.spec.template.spec.x{i}.y{i}.z{i}.v": "x" for i in range(9)}
     assert queries.report(files(many), "loki")[0]["limits"][-1].endswith("These are longer: rule 0")
 
@@ -427,6 +427,16 @@ def test_patterns_are_joined_only_where_they_say_the_same() -> None:
     assert get in stages(one({"a": a, "b": b, "condition": "a and b"}))
     gone = one({"a": {"user.groups": None}, "b": {"sourceIPs": None}, "condition": "not a and not b"})
     assert "`(?s)^(?:.*\\x020:.*)$`" in gone and "`(?s)^(?:.*\\x021:.*)$`" in gone
+
+
+def test_paths_that_are_asked_for_one_thing_have_one_number() -> None:
+    a, b = {"requestObject.spec.containers.tty": True}, {"requestObject.spec.initContainers.tty": True}
+    query = one({"a": a, "b": b, "condition": "a or b"})
+    assert "`(?is)^(?:.*\\x020:(?:true)\\x03.*)$`" in query and "x021:" not in query
+    assert query.count('(index . "tty")') == 1  # what is below both is written once
+    for detection in ({"a": a, "b": b, "condition": "a and b"}, {"a": a, "b": b, "condition": "(a or b) and not a"},
+                      {"a": a, "b": {"requestObject.spec.initContainers.tty": "x"}, "condition": "a or b"}):  # fmt: skip
+        assert '{{"\\x02"}}1:' in one(detection)
 
 
 def test_true_is_not_one() -> None:

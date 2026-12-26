@@ -236,6 +236,11 @@ def loki(image: str) -> None:
         for name, (rules, lines, said) in sets.items():
             want = expected(rules, map(without_empty, lines))
             same = 0
+            if ":2." in image and (long := [q for q in said["queries"] if queries._length(q["query"]) > 5120]):
+                print(f"{name}: Loki 2 takes no query as long as {[q['title'] for q in long]}, as the limits say")
+                said["queries"] = [q for q in said["queries"] if q not in long]
+                if name != "under":
+                    problems.append(f"{name}: a query is too long")
             for q in said["queries"]:
                 args = urllib.parse.urlencode({"query": q["query"], "start": now - 1, "end": now + len(lines) + 1,
                                                "limit": 5000})  # fmt: skip
