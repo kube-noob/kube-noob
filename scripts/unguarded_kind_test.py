@@ -287,7 +287,8 @@ def main() -> int:
             ("gaps-maker", "open", ["gaps"]), ("deployer", "open", ["full"]),
             ("changer", "open", ["gaps"]), ("runner", "open", None), ("relay", "open", None),
             ("adder", "open", None), ("attacher", "open", None), ("caller", "open", None), ("imager", "open", None),
-            ("unguard", "never-asked", None), ("bare-adder", "open", None), ("minter", "open", None), ("volumes", "only-reported", None),
+            ("unguard", "never-asked", None), ("bare-adder", "open", None), ("minter", "open", None),
+            ("volumes", "only-reported", None),
             ("hooks", "open", None), ("reader", "never-asked", None),
         ):  # fmt: skip
             ways = found.get(f"Deployment/shop/{name}", {})
