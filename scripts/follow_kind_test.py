@@ -149,9 +149,9 @@ def tricks(lab: tape.Lab) -> int:
     """What an attacker may choose about his own requests, to hide one of them. How many bodies nobody can read."""
     token = run(KUBECTL, "-n", "build", "create", "token", "ci").strip()
     curl = ["curl", "-sk", "-w", "\\n%{http_code}", "-H", f"Authorization: Bearer {token}"]
-    for who in ("first", "second", "third"):  # one number for three requests
-        got = run(*curl, "-H", "Audit-ID: 11111111-2222-3333-4444-555555555555", "-H",
-                  "X-Forwarded-For: 10.0.0.1, 10.0.0.2", f"{lab.server}/api/v1/secrets?limit=1&fieldManager={who}")  # fmt: skip
+    same = ["-H", "Audit-ID: 11111111-2222-3333-4444-555555555555", "-H", "X-Forwarded-For: 10.0.0.1, 10.0.0.2"]
+    for n in (1, 2, 3):  # one number for three requests
+        got = run(*curl, *same, f"{lab.server}/api/v1/secrets?limit={n}")
         if not got.endswith("200"):
             raise RuntimeError(f"tricks: {got[-300:]}")
     pod = lab.pod("web")
