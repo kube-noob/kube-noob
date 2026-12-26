@@ -1,0 +1,332 @@
+# Sigma rules for the Kubernetes audit log, one for each attack that `kube-noob posture detections` has a recording of.
+# Each is held to the recordings in the tests: it fires on the attack, and how often it fires on ordinary work is known.
+# They ask for fields that the API server writes, by the names it writes them under.
+title: Somebody asks what an account may do
+id: 0d5f8c1e-5a0e-4a63-9a53-6f1f1f6b0a01
+status: experimental
+description: kubectl auth can-i --list. People do this too, seldom, and programs hardly ever.
+logsource: {product: kubernetes, service: audit}
+detection:
+  asked:
+    verb: create
+    objectRef.resource: selfsubjectrulesreviews
+  condition: asked
+level: low
+tags: [attack.discovery, attack.t1613, attack.t1069]
+---
+title: An application asks for what it may not have
+id: 0d5f8c1e-5a0e-4a63-9a53-6f1f1f6b0a02
+status: experimental
+description: A ServiceAccount outside the system namespaces is refused Secrets, nodes or tokens.
+logsource: {product: kubernetes, service: audit}
+detection:
+  refused:
+    user.username|startswith: "system:serviceaccount:"
+    responseStatus.code: 403
+    objectRef.resource: [secrets, nodes, serviceaccounts]
+  system:
+    user.username|startswith: "system:serviceaccount:kube-"
+  condition: refused and not system
+level: medium
+tags: [attack.discovery, attack.t1613]
+---
+title: A request without a login for something other than a health check
+id: 0d5f8c1e-5a0e-4a63-9a53-6f1f1f6b0a03
+status: experimental
+logsource: {product: kubernetes, service: audit}
+detection:
+  nobody:
+    user.username: "system:anonymous"
+  health:
+    requestURI|startswith: [/healthz, /livez, /readyz, /version]
+  condition: nobody and not health
+level: medium
+tags: [attack.discovery, attack.t1613]
+---
+title: One request for the Secrets of every namespace
+id: 0d5f8c1e-5a0e-4a63-9a53-6f1f1f6b0a04
+status: experimental
+description: The API server's own controllers do this as well, and are left out by name.
+logsource: {product: kubernetes, service: audit}
+detection:
+  all:
+    verb: [list, watch]
+    objectRef.resource: secrets
+    objectRef.namespace: null
+  system:
+    user.username|startswith: ["system:kube-", "system:apiserver", "system:serviceaccount:kube-system:"]
+  condition: all and not system
+level: high
+tags: [attack.credential_access, attack.t1552.007]
+---
+title: A command in a running container
+id: 0d5f8c1e-5a0e-4a63-9a53-6f1f1f6b0a05
+status: experimental
+logsource: {product: kubernetes, service: audit}
+detection:
+  into:
+    objectRef.resource: pods
+    objectRef.subresource: [exec, attach]
+  condition: into
+level: medium
+tags: [attack.execution, attack.t1609]
+---
+title: A command that reads the token of a pod
+id: 0d5f8c1e-5a0e-4a63-9a53-6f1f1f6b0a06
+status: experimental
+logsource: {product: kubernetes, service: audit}
+detection:
+  into:
+    objectRef.subresource: exec
+    requestURI|contains:
+      - serviceaccount%2Ftoken
+      - serviceaccount/token
+  condition: into
+level: high
+tags: [attack.credential_access, attack.t1528]
+---
+title: A person's tool with the token of an application
+id: 0d5f8c1e-5a0e-4a63-9a53-6f1f1f6b0a07
+status: experimental
+description: >-
+  A token that was made for a pod, used by kubectl or curl. Whether it came from another place than the pod is what
+  `kube-noob posture tokens` tells.
+logsource: {product: kubernetes, service: audit}
+detection:
+  bound:
+    user.extra.authentication.kubernetes.io/pod-name|exists: true
+  tool:
+    userAgent|startswith: [kubectl/, curl/, python-requests/, Wget/]
+  condition: bound and tool
+level: medium
+tags: [attack.lateral_movement, attack.t1550.001]
+---
+title: A container added to a running pod
+id: 0d5f8c1e-5a0e-4a63-9a53-6f1f1f6b0a08
+status: experimental
+logsource: {product: kubernetes, service: audit}
+detection:
+  added:
+    verb: [patch, update]
+    objectRef.resource: pods
+    objectRef.subresource: ephemeralcontainers
+  condition: added
+level: medium
+tags: [attack.execution, attack.t1609]
+---
+title: A privileged container
+id: 0d5f8c1e-5a0e-4a63-9a53-6f1f1f6b0a09
+status: experimental
+description: In a pod, or in the template of anything that makes pods. It needs the objects of requests in the log.
+logsource: {product: kubernetes, service: audit}
+detection:
+  change:
+    verb: [create, update, patch]
+    objectRef.resource: [pods, deployments, daemonsets, statefulsets, replicasets, replicationcontrollers, jobs, cronjobs]
+  pod:
+    requestObject.spec.containers.securityContext.privileged: true
+  first:
+    requestObject.spec.initContainers.securityContext.privileged: true
+  template:
+    requestObject.spec.template.spec.containers.securityContext.privileged: true
+  template-first:
+    requestObject.spec.template.spec.initContainers.securityContext.privileged: true
+  cron:
+    requestObject.spec.jobTemplate.spec.template.spec.containers.securityContext.privileged: true
+  condition: change and (pod or first or template or template-first or cron)
+level: high
+tags: [attack.privilege_escalation, attack.t1611, attack.t1610]
+---
+title: A pod with a directory of its node
+id: 0d5f8c1e-5a0e-4a63-9a53-6f1f1f6b0a10
+status: experimental
+logsource: {product: kubernetes, service: audit}
+detection:
+  change:
+    verb: [create, update, patch]
+    objectRef.resource: [pods, deployments, daemonsets, statefulsets, replicasets, replicationcontrollers, jobs, cronjobs]
+  pod:
+    requestObject.spec.volumes.hostPath.path: [/, /etc, /etc/*, /root*, /var/lib/kubelet*, /var/run*, /run*]
+  template:
+    requestObject.spec.template.spec.volumes.hostPath.path: [/, /etc, /etc/*, /root*, /var/lib/kubelet*, /var/run*, /run*]
+  cron:
+    requestObject.spec.jobTemplate.spec.template.spec.volumes.hostPath.path: [/, /etc, /etc/*, /root*, /var/lib/kubelet*, /var/run*, /run*]
+  condition: change and (pod or template or cron)
+level: high
+tags: [attack.privilege_escalation, attack.t1611]
+---
+title: A new DaemonSet in a system namespace
+id: 0d5f8c1e-5a0e-4a63-9a53-6f1f1f6b0a11
+status: experimental
+logsource: {product: kubernetes, service: audit}
+detection:
+  made:
+    verb: create
+    objectRef.resource: daemonsets
+    objectRef.namespace: [kube-system, kube-public, kube-node-lease]
+  condition: made
+level: medium
+tags: [attack.persistence, attack.t1543.005]
+---
+title: A new CronJob in a system namespace
+id: 0d5f8c1e-5a0e-4a63-9a53-6f1f1f6b0a12
+status: experimental
+logsource: {product: kubernetes, service: audit}
+detection:
+  made:
+    verb: create
+    objectRef.resource: cronjobs
+    objectRef.namespace: [kube-system, kube-public, kube-node-lease]
+  condition: made
+level: medium
+tags: [attack.persistence, attack.t1053.007]
+---
+title: Somebody is given cluster-admin
+id: 0d5f8c1e-5a0e-4a63-9a53-6f1f1f6b0a13
+status: experimental
+logsource: {product: kubernetes, service: audit}
+detection:
+  bound:
+    verb: [create, update, patch]
+    objectRef.resource: [clusterrolebindings, rolebindings]
+    requestObject.roleRef.name: cluster-admin
+  condition: bound
+level: high
+tags: [attack.privilege_escalation, attack.t1098.006]
+---
+title: A person or a program asks for a token of a system account
+id: 0d5f8c1e-5a0e-4a63-9a53-6f1f1f6b0a14
+status: experimental
+description: The controller manager and the kubelets ask for these all day, and are left out.
+logsource: {product: kubernetes, service: audit}
+detection:
+  asked:
+    verb: create
+    objectRef.resource: serviceaccounts
+    objectRef.subresource: token
+    objectRef.namespace: kube-system
+  system:
+    user.username|startswith: ["system:node:", "system:kube-controller-manager"]
+  condition: asked and not system
+level: high
+tags: [attack.credential_access, attack.t1528]
+---
+title: A new Secret in a system namespace
+id: 0d5f8c1e-5a0e-4a63-9a53-6f1f1f6b0a15
+status: experimental
+description: >-
+  A token without an end is asked for by writing a Secret of a certain type. A sane audit policy does not keep what is in
+  Secrets, so the type is not in the log and the place has to do.
+logsource: {product: kubernetes, service: audit}
+detection:
+  made:
+    verb: create
+    objectRef.resource: secrets
+    objectRef.namespace: kube-system
+  system:
+    user.username|startswith: ["system:kube-", "system:serviceaccount:kube-system:", "system:bootstrap:"]
+  condition: made and not system
+level: medium
+tags: [attack.credential_access, attack.t1528]
+---
+title: A client certificate is approved by hand
+id: 0d5f8c1e-5a0e-4a63-9a53-6f1f1f6b0a16
+status: experimental
+logsource: {product: kubernetes, service: audit}
+detection:
+  approved:
+    verb: [update, patch]
+    objectRef.resource: certificatesigningrequests
+    objectRef.subresource: approval
+  system:
+    user.username|startswith: "system:serviceaccount:kube-system:"
+  condition: approved and not system
+level: high
+tags: [attack.persistence, attack.t1136.001]
+---
+title: Somebody acts as a member of system:masters
+id: 0d5f8c1e-5a0e-4a63-9a53-6f1f1f6b0a17
+status: experimental
+logsource: {product: kubernetes, service: audit}
+detection:
+  acts:
+    impersonatedUser.groups: "system:masters"
+  condition: acts
+level: high
+tags: [attack.privilege_escalation, attack.t1078]
+---
+title: A kubelet reached through the API server
+id: 0d5f8c1e-5a0e-4a63-9a53-6f1f1f6b0a18
+status: experimental
+logsource: {product: kubernetes, service: audit}
+detection:
+  through:
+    objectRef.resource: nodes
+    objectRef.subresource: proxy
+  condition: through
+level: medium
+tags: [attack.discovery, attack.t1613]
+---
+title: A port of a pod opened through the API server
+id: 0d5f8c1e-5a0e-4a63-9a53-6f1f1f6b0a19
+status: experimental
+logsource: {product: kubernetes, service: audit}
+detection:
+  opened:
+    objectRef.resource: pods
+    objectRef.subresource: portforward
+  condition: opened
+level: low
+---
+title: A webhook that is sent Secrets or everything
+id: 0d5f8c1e-5a0e-4a63-9a53-6f1f1f6b0a20
+status: experimental
+logsource: {product: kubernetes, service: audit}
+detection:
+  hook:
+    verb: [create, update, patch]
+    objectRef.resource: [mutatingwebhookconfigurations, validatingwebhookconfigurations]
+    requestObject.webhooks.rules.resources: ['\*', '\*/\*', secrets]
+  condition: hook
+level: high
+---
+title: The settings of the cluster's name server are changed
+id: 0d5f8c1e-5a0e-4a63-9a53-6f1f1f6b0a21
+status: experimental
+logsource: {product: kubernetes, service: audit}
+detection:
+  changed:
+    verb: [update, patch, delete]
+    objectRef.resource: configmaps
+    objectRef.namespace: kube-system
+    objectRef.name: [coredns, coredns-custom, kube-dns]
+  condition: changed
+level: medium
+---
+title: A guard is taken away
+id: 0d5f8c1e-5a0e-4a63-9a53-6f1f1f6b0a22
+status: experimental
+logsource: {product: kubernetes, service: audit}
+detection:
+  gone:
+    verb: [delete, deletecollection]
+    objectRef.resource:
+      - validatingadmissionpolicies
+      - validatingadmissionpolicybindings
+      - validatingwebhookconfigurations
+      - clusterpolicies
+  condition: gone
+level: high
+tags: [attack.t1685]
+---
+title: Events are deleted
+id: 0d5f8c1e-5a0e-4a63-9a53-6f1f1f6b0a23
+status: experimental
+logsource: {product: kubernetes, service: audit}
+detection:
+  gone:
+    verb: [delete, deletecollection]
+    objectRef.resource: events
+  condition: gone
+level: medium
+tags: [attack.t1070]

@@ -367,6 +367,8 @@ Where it is applied (found in the code):
 - `kube_noob/debug/diagnose.py` `render_text.shown` calls `sanitize.one_line`
 - `kube_noob/debug/diagnose.py` `render_text.shown` calls `sanitize.visible`
 - `kube_noob/debug/policy.py` `explain` calls `sanitize.visible`
+- `kube_noob/detections.py` `export` calls `sanitize.loads_bounded`
+- `kube_noob/detections.py` `recordings` calls `sanitize.loads_bounded`
 - `kube_noob/drift.py` `markdown` calls `sanitize.visible_lines`
 - `kube_noob/evals/problems.py` `_looks_like_manifests` calls `sanitize.safe_load_all_bounded`
 - `kube_noob/evals/problems.py` `parse` calls `sanitize.json_nesting_ok`

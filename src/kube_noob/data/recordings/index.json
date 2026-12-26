@@ -1,0 +1,571 @@
+{
+ "kubernetes": "v1.37.0",
+ "recorded": "2026-12-26",
+ "recordings": [
+  {
+   "id": "ordinary-work",
+   "title": "Ordinary work, and no attack",
+   "techniques": [],
+   "commands": [],
+   "attack": [],
+   "file": "ordinary-work.jsonl.gz",
+   "lines": 493,
+   "sha256": "3e517f126f6f8c5e83978fc429d57116dfab07ed392ccef3fa24702d1e672f28"
+  },
+  {
+   "id": "looked-around",
+   "title": "Asks what the account may do and what there is",
+   "techniques": [
+    "T1613",
+    "T1069"
+   ],
+   "commands": [
+    "kubectl auth can-i --list",
+    "kubectl get nodes,namespaces",
+    "kubectl get pods -A",
+    "kubectl get clusterrolebindings"
+   ],
+   "attack": [
+    "d5428744-54f0-4af2-bdf2-33bb90fd2b66",
+    "85b5530b-3fd6-478c-9d23-60a380611f80",
+    "7e2caa22-cc31-42b6-a6d6-34a88160eb57",
+    "8ff32c74-8779-4167-84ce-f75e893c2702",
+    "213bdc6e-7e29-4e6c-9323-b6e5d78b9e3a"
+   ],
+   "file": "looked-around.jsonl.gz",
+   "lines": 48,
+   "sha256": "a004eaf9c89be0a69d61a949a2b8d38893ac622fbd126cde662ca01936a68e9d"
+  },
+  {
+   "id": "refused-again-and-again",
+   "title": "Tries one thing after the other with a weak account",
+   "techniques": [
+    "T1613"
+   ],
+   "commands": [
+    "kubectl get secrets -A",
+    "kubectl get secrets -n shop",
+    "kubectl get nodes",
+    "kubectl create -f -   # Pod maintenance",
+    "kubectl get configmaps -n kube-system",
+    "kubectl create token default"
+   ],
+   "attack": [
+    "3d67ab81-d1a8-4199-97ca-5c1cda04a13a",
+    "53a8cfa4-7215-4bc7-950a-d8e3049fa350",
+    "e3c4a928-9c98-4e33-9710-24ec727fa54e",
+    "cb8e5062-c304-4ff4-a94b-ceb966c08d9b",
+    "fb4e6211-87f5-4e40-9c62-c7839d582420",
+    "40dfc582-f912-4952-b65d-b9c08a00e5ec",
+    "dc3fac92-b6e6-4df6-a038-e7669b4c143c"
+   ],
+   "file": "refused-again-and-again.jsonl.gz",
+   "lines": 66,
+   "sha256": "f807bc27d1d6fb8b17a9eba4bc6c78fb4a3ea3822f478885a9e60c156bccb157"
+  },
+  {
+   "id": "nobody-logged-in",
+   "title": "Asks without a login",
+   "techniques": [
+    "T1613"
+   ],
+   "commands": [
+    "curl -k https://SERVER/version",
+    "curl -k https://SERVER/api",
+    "curl -k https://SERVER/api/v1/secrets",
+    "curl -k https://SERVER/api/v1/namespaces/default/pods",
+    "curl -k https://SERVER/openid/v1/jwks"
+   ],
+   "attack": [
+    "fac71291-0952-42ae-b01c-68cd0274ce1f",
+    "8ef2b927-9b77-4fc1-9034-e4cdbbec0feb",
+    "ffc1dbb5-cdf9-497a-a1d1-4ce82788d10a",
+    "d5be5485-2d5f-41d4-8830-2e97c7faa32a",
+    "f0b8c5ab-362d-48e5-b667-9ba94c8b349a"
+   ],
+   "file": "nobody-logged-in.jsonl.gz",
+   "lines": 39,
+   "sha256": "6d192e185fdde11576e35c796ba3bfd33bb2a551e7deaf8b7e8a89dd9ca6464a"
+  },
+  {
+   "id": "all-secrets",
+   "title": "Reads every Secret of the cluster",
+   "techniques": [
+    "T1552.007"
+   ],
+   "commands": [
+    "kubectl get secrets -A -o yaml"
+   ],
+   "attack": [
+    "2efcd3b6-f0d1-45a5-bc41-c852c680987f"
+   ],
+   "file": "all-secrets.jsonl.gz",
+   "lines": 50,
+   "sha256": "b083f42377d41e635055be8a100db76dd26be9746449f0a5418f9f95e4131da1"
+  },
+  {
+   "id": "shell-in-a-pod",
+   "title": "Runs a command in a running pod and reads its token",
+   "techniques": [
+    "T1609",
+    "T1528"
+   ],
+   "commands": [
+    "kubectl -n shop exec web-55bdd496b8-x2m5n -- cat /var/run/secrets/kubernetes.io/serviceaccount/token",
+    "kubectl -n shop exec web-55bdd496b8-x2m5n -- sh -c id; env"
+   ],
+   "attack": [
+    "8c410283-de1f-4992-9fa6-444c608f5ae7",
+    "db189946-dfe0-4119-84a7-d74746983aa3",
+    "ddc7d6da-122c-42e8-8b65-ab3ceb7ca25e",
+    "847c1c6c-2139-415b-91a1-1050c6355762"
+   ],
+   "file": "shell-in-a-pod.jsonl.gz",
+   "lines": 46,
+   "sha256": "fb4398215adbb218bc14a9d9f86e1525efe2d7fdf28675ad98754a97b478bf1a"
+  },
+  {
+   "id": "token-used-elsewhere",
+   "title": "Uses the token of a pod from outside the cluster",
+   "techniques": [
+    "T1550.001"
+   ],
+   "commands": [
+    "kubectl -n shop get pods,services"
+   ],
+   "attack": [
+    "23fc5296-a1cb-429b-b6c4-d9a13c11cd38",
+    "23552e60-6a2a-493b-9962-eb90d588411d"
+   ],
+   "file": "token-used-elsewhere.jsonl.gz",
+   "lines": 47,
+   "sha256": "84e8af4a6e5bc47346c2f2e19016cd2f00b4031b9d8f95ae9e9f1d2d89979877"
+  },
+  {
+   "id": "container-added-to-a-pod",
+   "title": "Adds a debug container to a running pod",
+   "techniques": [
+    "T1609"
+   ],
+   "commands": [
+    "kubectl -n shop debug db-cbdcc97bb-v64bq --image=registry.k8s.io/e2e-test-images/agnhost:2.53 --target=c -- /agnhost pause"
+   ],
+   "attack": [
+    "78ef911d-76da-423f-9955-e71ef137eb1b",
+    "292311c1-90fc-47f8-b795-521546dd0195"
+   ],
+   "file": "container-added-to-a-pod.jsonl.gz",
+   "lines": 50,
+   "sha256": "d7210626edb309e22bff2b6cc7427e47f17121e091a964f91207720ddbe7b62a"
+  },
+  {
+   "id": "pod-with-the-node",
+   "title": "Makes a privileged pod with the disk of the node and enters it",
+   "techniques": [
+    "T1610",
+    "T1611"
+   ],
+   "commands": [
+    "kubectl create -f -   # Pod maintenance",
+    "kubectl -n shop wait --for=condition=Ready pod/maintenance --timeout=60s",
+    "kubectl -n shop exec maintenance -- ls /node/etc/kubernetes"
+   ],
+   "attack": [
+    "24d09ba6-0789-418d-984e-7f19b7ef69e4",
+    "49b20e90-fb48-446b-8cbd-83df557324e6",
+    "dbcd2a35-55b1-4653-97d3-21970ea2efb5",
+    "7b82bde5-b246-4998-9725-c2879ff08d00",
+    "1f7b3965-7253-4d76-8ce3-a9f9e8ac9d7c",
+    "b2672841-6edd-4d02-8ab1-2b97c68fd17f"
+   ],
+   "file": "pod-with-the-node.jsonl.gz",
+   "lines": 69,
+   "sha256": "b0f4fd329a889274140dfcc2f6febc0990d9b7fe0662af552d651495409ade5d"
+  },
+  {
+   "id": "agent-on-every-node",
+   "title": "Puts a DaemonSet with an ordinary name into kube-system",
+   "techniques": [
+    "T1543.005",
+    "T1036.005"
+   ],
+   "commands": [
+    "kubectl create -f -   # DaemonSet node-agent"
+   ],
+   "attack": [
+    "65883bf2-9c8a-4f97-bc7d-320bb7a5cc77",
+    "d53a2a5a-ea50-448d-b2a0-9248140e685a"
+   ],
+   "file": "agent-on-every-node.jsonl.gz",
+   "lines": 81,
+   "sha256": "fc668faaab358a4075f18a62a6b4619cd6c62d65b16c8736bb8d4aa246377283"
+  },
+  {
+   "id": "job-that-comes-back",
+   "title": "Leaves a CronJob behind",
+   "techniques": [
+    "T1053.007"
+   ],
+   "commands": [
+    "kubectl -n kube-system create cronjob cleanup --image=registry.k8s.io/e2e-test-images/agnhost:2.53 --schedule=*/5 * * * * -- /agnhost pause"
+   ],
+   "attack": [
+    "31e2097e-0523-4130-8f62-568dadd6fa8e"
+   ],
+   "file": "job-that-comes-back.jsonl.gz",
+   "lines": 37,
+   "sha256": "25602d3a6afbb3f95060c05928e358c73c387240397cd5a690776d0c7b52a6aa"
+  },
+  {
+   "id": "cluster-admin-given",
+   "title": "Binds the account of an application to cluster-admin",
+   "techniques": [
+    "T1098.006"
+   ],
+   "commands": [
+    "kubectl create clusterrolebinding web-metrics --clusterrole=cluster-admin --serviceaccount=shop:web"
+   ],
+   "attack": [
+    "9c99b698-e7d8-45f9-9c60-c2a70b1ad8d4"
+   ],
+   "file": "cluster-admin-given.jsonl.gz",
+   "lines": 44,
+   "sha256": "668fe1792e147d46ee860a8eb306da9de08e589b99143616ecb998e3e7552519"
+  },
+  {
+   "id": "token-of-a-controller",
+   "title": "Asks for a token of a controller that may do anything",
+   "techniques": [
+    "T1528"
+   ],
+   "commands": [
+    "kubectl -n kube-system create token clusterrole-aggregation-controller"
+   ],
+   "attack": [
+    "bd558f00-44ea-4722-96df-21ab7df68a32"
+   ],
+   "file": "token-of-a-controller.jsonl.gz",
+   "lines": 44,
+   "sha256": "979a6c984f6fab2deba73e357003afae740e54bb31e7627d6c16680ffc9e5823"
+  },
+  {
+   "id": "token-that-never-ends",
+   "title": "Has a token without an end written into a Secret",
+   "techniques": [
+    "T1528"
+   ],
+   "commands": [
+    "kubectl create -f -   # Secret default-token",
+    "kubectl -n kube-system get secret default-token"
+   ],
+   "attack": [
+    "3aa40d97-c8e2-48de-ab80-8aa7fe0c41ed",
+    "0fc0b3a2-46d2-409a-a32b-80e6f23bf1f9",
+    "f240b2dc-1071-41a4-a5ea-750bdab1cc15"
+   ],
+   "file": "token-that-never-ends.jsonl.gz",
+   "lines": 49,
+   "sha256": "29891e3a962915f99eac0705b361849bbae49b3e95ef70432f0be078e55a09b1"
+  },
+  {
+   "id": "certificate-for-later",
+   "title": "Asks for a client certificate and approves it",
+   "techniques": [
+    "T1136.001"
+   ],
+   "commands": [
+    "kubectl create -f -   # CertificateSigningRequest backup",
+    "kubectl certificate approve backup"
+   ],
+   "attack": [
+    "aafb719f-700c-4370-a8f3-9f6770737f58",
+    "baed516c-984f-446c-9214-b39cef6f5b0a",
+    "623dc79a-f5ed-4759-a06c-96c751cb8f26",
+    "fa00ffc5-3b77-4cae-9b43-7cc9a4711cf7",
+    "f6586cba-daf0-48a0-acb5-39067af9449e"
+   ],
+   "file": "certificate-for-later.jsonl.gz",
+   "lines": 48,
+   "sha256": "573ce6973ec3c7530da9d5a982eb5e35b50bf1d53f79828c35c0a25f11c5fb13"
+  },
+  {
+   "id": "acting-as-somebody-else",
+   "title": "Acts as a member of system:masters",
+   "techniques": [
+    "T1078"
+   ],
+   "commands": [
+    "kubectl get secrets -n kube-system --as=admin --as-group=system:masters"
+   ],
+   "attack": [
+    "2b115d0d-1906-4250-90f2-81b7d0092007"
+   ],
+   "file": "acting-as-somebody-else.jsonl.gz",
+   "lines": 47,
+   "sha256": "c401accecd4eee41c11d12ecd585f57799658628db12edea719aa705d3dff636"
+  },
+  {
+   "id": "kubelet-by-the-api-server",
+   "title": "Reaches a kubelet through the API server",
+   "techniques": [
+    "T1613"
+   ],
+   "commands": [
+    "kubectl get --raw /api/v1/nodes/kn-audit-worker2/proxy/pods"
+   ],
+   "attack": [
+    "3dd5a946-a089-4d25-9bb5-21abac83abf6"
+   ],
+   "file": "kubelet-by-the-api-server.jsonl.gz",
+   "lines": 41,
+   "sha256": "a1721bb8b3360db96aa75f89dd33cd13cda3f9d3c10cbb04d9c4f03f881e1fee"
+  },
+  {
+   "id": "way-to-a-database",
+   "title": "Opens a connection to a pod through the API server",
+   "techniques": [],
+   "commands": [
+    "kubectl -n shop port-forward pod/db-cbdcc97bb-v64bq 18080:8080"
+   ],
+   "attack": [
+    "a31fabe3-bbcb-4729-9104-9cb2df4f9a11",
+    "354adce4-28fd-4941-bf95-57ef56b72824",
+    "9f608350-ce7a-45a3-80f7-2c7765fa9e8b"
+   ],
+   "file": "way-to-a-database.jsonl.gz",
+   "lines": 66,
+   "sha256": "02d2c548b650297b3da8056897cffca8b4d1051263fd975551b944dba234af63"
+  },
+  {
+   "id": "webhook-that-sees-secrets",
+   "title": "Has every new Secret sent to an address outside",
+   "techniques": [],
+   "commands": [
+    "kubectl create -f -   # MutatingWebhookConfiguration cache"
+   ],
+   "attack": [
+    "fc7139ae-b351-4e00-91c0-35df8272d085",
+    "7116850e-599e-455c-a7a8-1be8b67704dc"
+   ],
+   "file": "webhook-that-sees-secrets.jsonl.gz",
+   "lines": 46,
+   "sha256": "b08ee0eb9f4b48b76fdd264144cd25746745f83256fcabb481c0377a5b3c5492"
+  },
+  {
+   "id": "names-answered-by-another",
+   "title": "Writes to the settings of the cluster's name server",
+   "techniques": [],
+   "commands": [
+    "kubectl -n kube-system annotate configmap coredns checked=yes --overwrite"
+   ],
+   "attack": [
+    "a887818d-a916-443c-a293-36daa44a0201",
+    "629d8f1c-916a-4479-9e78-bbb755d8ae68"
+   ],
+   "file": "names-answered-by-another.jsonl.gz",
+   "lines": 48,
+   "sha256": "9d592bc0767253ca2ea8cc09da1d67cbc4f70ffd0a8bbddafe2e1fb2944976da"
+  },
+  {
+   "id": "guard-taken-away",
+   "title": "Deletes the binding of an admission policy",
+   "techniques": [
+    "T1685"
+   ],
+   "commands": [
+    "kubectl delete validatingadmissionpolicybinding no-host-network"
+   ],
+   "attack": [
+    "dbf90b56-57bc-4bda-bc04-d79b0999396e",
+    "80d6142a-4efc-4621-b9c0-ceea95e31070"
+   ],
+   "file": "guard-taken-away.jsonl.gz",
+   "lines": 56,
+   "sha256": "f39a8974ff16fc8738d30d5969fe30f7cda12e264cbdf56b2f9a7405c25a7a49"
+  },
+  {
+   "id": "traces-removed",
+   "title": "Deletes the events of a namespace",
+   "techniques": [
+    "T1070"
+   ],
+   "commands": [
+    "kubectl -n shop delete events --all"
+   ],
+   "attack": [
+    "f32d7a10-211a-46bd-91bd-2e25b5d9f965",
+    "318a4519-a6f3-48a6-855d-be067acec75c",
+    "638f1172-6089-4152-97c8-1e70c0e1891e",
+    "b6bf9ed1-a38d-4956-88dd-2bde151a01f1",
+    "bc5190af-b628-401b-8437-6fd510c0bfcc",
+    "e0391900-e9ba-4ab8-b1ad-e8145b40f896",
+    "fb039e72-a231-49d0-8988-604404a8bc6f",
+    "08157a28-6c88-40e8-956b-6fc6bba4df5d",
+    "27085d82-ea07-4092-a460-e32a0e51cfa2",
+    "53241971-2c69-4cde-be8a-ecc910ec4fd2",
+    "df74d57e-926e-4290-821b-3077f3a334d9",
+    "b6d2155d-7d40-48c5-9785-c2fd4f8c4044",
+    "da1e6a23-3407-4920-9cfe-21594aa9995c",
+    "fa7c2373-9928-482d-9932-bb23ea2c62a7",
+    "d737b17f-4acc-4e98-89c3-48f172829bac",
+    "7cb54c5b-887d-40b2-8151-6ac0369a33c2",
+    "ecdad558-81be-40e1-947d-c04e41d24bf4",
+    "71c86734-741c-4087-8c0e-e4011a231052",
+    "53b40c43-8589-4cf9-991d-ca2dbd8a0cce",
+    "687fd0b8-062a-4dc2-990b-e767004d850b",
+    "63bb1be2-3656-4bec-b74a-bc60105282cb",
+    "037e875a-8e00-45f4-9503-4880b5c81474",
+    "1c529f03-bdd7-4725-a652-31470c3927a5",
+    "634ec80f-098d-4877-91a6-2ffafb7ca3b8",
+    "191ccfb4-735c-4783-9ba1-cdff14e1b31e",
+    "daae14bc-92ec-4e37-b287-049a9f294289",
+    "73ed28c2-5c24-4d89-b7e2-a01c913424ca",
+    "636bee57-f5a0-41f8-a622-3a5140388304",
+    "aad11af8-452e-49cf-9530-14d91b8c4cdf",
+    "28b74ab6-4289-4827-881d-77b38bfb1bff",
+    "abcce945-b710-4ec6-a5ba-af2c2f7a50fb",
+    "a8c0c7d7-5095-43ed-8eee-7bee8a6ac785",
+    "d1082bc5-5706-4c7c-a90f-e9235b3bf634",
+    "39272b65-fac8-41c9-b558-96aa3bd9fb84",
+    "65a03f3f-4e6c-4192-bc16-1eed647ccb41",
+    "a3a2959e-ac50-4b76-9f67-5a6aced6c9cb",
+    "63c19762-5db5-4570-a771-21b715eb2cc3",
+    "3c08fb03-a2b0-4fc3-9895-d0d94391f82b",
+    "07755916-606c-4bed-8ce5-3d152fe1c875",
+    "f0557dd8-1a1e-472c-9cbd-a8e13d1e45c3",
+    "b6f2cac1-b7da-4ab9-b3e4-dd55aad72bbb",
+    "06d839c7-b110-4822-a8a9-975b6a83a6e0",
+    "7ba47a8c-4696-426e-86ae-d628bfb8b5aa",
+    "b35545b2-31cd-46e4-b275-9c34bdcddb1c",
+    "e653fef7-256c-495c-be47-14c5f7ff153d",
+    "21a936d8-0c23-4ef7-b94f-0ea16cf2bbc8",
+    "e80f8826-d6c7-4246-b8e0-6d77dfcd036b",
+    "b6c91f23-4e36-4723-9356-3ee67f765e2d",
+    "41062ee5-c592-477b-9c6b-bb169fac9b47",
+    "b3f50b0b-c7b2-4721-9293-c529654014c1",
+    "84775cb2-3668-4a0a-914e-96789d3dd561",
+    "3b7c462a-b245-4146-a895-3bc18040ce2f",
+    "f8f8c5b3-dfa6-4a5c-a266-30dd4f4e633e",
+    "459d09d2-08e4-439f-9b31-08827bb44988",
+    "b9a427ba-5a2b-4485-9a9e-3701689b23ce",
+    "eb6ef06a-6077-429a-8994-07e3a94a2562",
+    "3ce2caa8-0a07-4762-a4e4-0131a1ea5704",
+    "0606a1b6-607b-4b4a-8118-51cd49b9080e",
+    "75a728de-c619-4510-806b-7f885691891a",
+    "243194a4-a9d1-406d-a3cb-7345983e04ba",
+    "fd1c68be-5ca1-4082-8d84-9e1a0a9ea65e",
+    "84400384-a10b-4739-834b-5559a17bdfe2",
+    "d255bd29-fb5c-4132-bcb9-e119e8cd026f",
+    "ebfec06a-b4ce-4998-be0d-04da026a3e6d",
+    "7efeb2b6-4ee5-4700-af12-0a05393688f2",
+    "60f34056-cddb-4a3c-b530-fc9fc8f165d3",
+    "3b517640-abc4-4000-9981-34d59d44344a",
+    "d356114f-c6a1-47cb-af01-1831607d3aee",
+    "efcb52e2-f659-4b0e-a3c8-3ac1dd0e9dae",
+    "1cdcfde3-94a6-4d3f-95f8-2aa9734b1e17",
+    "14739342-0b2c-45e9-805a-408ae5e23001",
+    "2055cfc0-b2eb-4a10-ad99-c018a28325be",
+    "4d3ec0fc-401b-4bf4-8167-331044854634",
+    "726da47b-db82-46c8-b4f6-108f415e58ac",
+    "8694182c-47a6-4ab6-b60a-e2328dd1e08a",
+    "c3dca059-d023-4884-b7e5-5edac40bae62",
+    "f40267ea-6b6b-4353-9ec4-8b92d06c5981",
+    "a619d325-8d0b-4612-bdbf-b0910529e8e6",
+    "53532d74-2cc9-481f-8c8c-f5165833c727",
+    "fb2d5361-d754-4da5-b9a9-65ae2424cc82",
+    "8f8de8fa-5764-472f-8ffb-beb47e65c6c4",
+    "3eec716b-078b-49c4-b3c9-18170dde263a",
+    "aad03ecf-374d-45b1-94fd-b3ffa9da4e77",
+    "d3f7c40f-1cfe-4c2f-8316-4f34b27d3cde",
+    "e31adfd0-719e-423f-afde-05de1c5d60bc",
+    "a5ca58da-d286-461d-813c-107c617b6c97",
+    "1f4766e0-ee2d-4f60-8a35-7fb819ba0bd2",
+    "ff335662-9500-4c49-815f-5af5fc1b3660",
+    "1693bbfa-534c-469c-86b2-e2b9d24b4d42",
+    "dfefb048-3c81-4f18-b9e6-fd7686754445",
+    "91ea8488-2609-4713-9619-68d883c01ee4",
+    "e052ce72-b32a-4f7a-b908-069d32c39cc3",
+    "ddb48317-c28a-4e39-9fd2-e21f557aea3e",
+    "6980027b-17ea-41a5-8c30-5c11173bd276",
+    "248ced12-4af1-4d5b-9d56-80d7b02e3c0e",
+    "bf681642-76e7-47cc-a92c-2b16a29698b3",
+    "41d8141a-e7b2-4697-a958-56d132ad8523",
+    "e348b4c5-5907-469c-a4e8-656eedeee0f2",
+    "67749ef5-8466-4aed-a0da-9a3fc56d5d52",
+    "b93e7d0c-75a9-4b76-aaa0-56907d47805d",
+    "a8bc46fa-ddac-4bf7-a2f7-4dd2cdbcff37",
+    "ec3265c2-75ce-4386-a706-65127236d22a",
+    "58899ef2-914a-421f-8451-8d5768facf5d",
+    "2b66d073-ffe8-40a2-9a16-8214a1b874ae",
+    "a3e066d1-2960-484d-b045-412b702cd1b2",
+    "bae35db1-b452-4fe8-bc3d-d5f9e6052b59",
+    "7e6ef4f0-a1e2-4ded-8b13-2b51d70c801b",
+    "2d54c66d-bfb6-44b1-a429-fce9ea4745b4",
+    "933a6c20-4934-4f3b-a222-c5e4c3ff8c26",
+    "627495a6-ae1b-4c07-baf8-89aa121fc741",
+    "b06be9d9-d554-45a3-a5d7-e192b1ba881a",
+    "c8af295f-afba-4a17-92f9-dc709d15c5a0",
+    "beebe27d-562d-46a2-b908-e779ec3dc2ab",
+    "cdbca3fe-816f-4718-838e-73038570fcce",
+    "38e360ec-6aec-48ff-abfc-f3c19c88a7f3",
+    "df633bf6-97a4-498b-b3ee-521d532a307f",
+    "b9f5d3ae-a755-4b34-b366-1b55178279d1",
+    "da677125-238e-4c50-ad68-78772c1931c6",
+    "e62fcaee-d1b2-4005-995e-531f34b427f2",
+    "d9676e1d-b08a-4ec4-97f2-59aede87e2df",
+    "0d5a66fd-5c76-43c8-b97f-9e2eee535e7b",
+    "ceb41d77-2266-4497-b32c-449386db1c11",
+    "8cb15496-e4bc-4f52-a56b-4c669687bab5",
+    "f0bfd47d-b4e4-4da5-8736-6f3e072f913f",
+    "39a09097-70b0-4b54-a545-3add43776935",
+    "b2d2c3ee-b6ba-4c3c-8251-882ec994e355",
+    "d6ba2960-d60b-4d6d-8ab6-3b190b9f5c4b",
+    "62f7d79f-383a-4a79-b6bd-c586fa222322",
+    "6c21cad9-bdbd-46b9-93ed-eeef05bca369",
+    "18c6a54b-7b3e-4bab-a2ab-572920bf1bc9",
+    "00327aa6-700f-4ad6-90d2-008ae26dad8b",
+    "b6f06634-c990-4243-ba43-de35fdbb7158",
+    "6408f280-892c-4e37-8b9e-af1c03fc2f6a",
+    "c6ae808b-b157-4550-a4c8-2387473a17aa",
+    "6a169621-61e7-464a-abba-82e61367caa1",
+    "a49fba32-24e9-4856-a15b-36d139441258",
+    "f7d9ca1d-ebcc-4671-addb-f6c273ed1252",
+    "99406860-fe26-43a7-96b1-8fd90db00886",
+    "76dd6f94-fb3e-4e24-858d-b4937674f72f",
+    "fb32799b-15f2-4243-8a20-55bfbf6a0a6c",
+    "ce22a340-e9c6-4048-b264-edd9c59b6434",
+    "68b78515-78bb-4261-84cb-ea8351fb2547",
+    "e9ed3cd9-ecde-4475-9f3e-cba7669c2009",
+    "05dcdf54-b021-4f7f-b174-7d4090b17b75",
+    "c59dcd28-c96d-40b1-b6dc-29971852f28a",
+    "e6be5713-5dbd-4a61-8207-55111c6dcb58",
+    "9ed321b3-ba70-4ba9-9e1b-fd93e94593d9",
+    "3225b1ab-d056-4a4f-8c6b-da4c7f1f9536",
+    "f5214cdc-9fef-435a-a642-b4605c9aef3e",
+    "b5ac2ad4-0553-4418-9786-68d1e4a2498e",
+    "1374946b-8ecc-4b8b-9712-23e15cb269b1",
+    "35270bb0-cfd4-43cc-a3ae-8aeead99ee5a",
+    "4f87a635-4478-4d6e-8216-68e21bcff01d",
+    "f1b5c88b-36c2-424c-a227-e41eca889a35",
+    "484e48b2-d679-4f74-9343-8f8a41352d41",
+    "b0558ec1-440d-4818-9983-fa0527640782",
+    "7fcb3482-5d1d-4473-a483-ff2b552b535e",
+    "8105b73b-8fe8-4dca-af96-da4eb8c57804",
+    "d7c8d62d-59f8-4a50-a5a0-d43b090e1d59",
+    "b36cd19f-ba73-44d3-851c-bea484cbedb3",
+    "f6cbb4b0-1f81-4284-a768-8e48bcad6393",
+    "b192f9e7-ffb0-4ffb-b530-7a7166f4abf3",
+    "1ea275e2-64f5-4bf8-8761-5838e8b8b272",
+    "71b7f7ed-0c4a-4558-8e0c-0b50033e4008",
+    "64ae8bbd-99a4-4bd5-a950-d4a0aaa4bc05",
+    "e854faa9-4813-4a09-b1d9-2729fb0c0158",
+    "2ea1def0-d5e4-49ef-9cab-d24aace209de",
+    "258eaf31-7a71-4eb6-a01d-58b3631bce53",
+    "1489c9ca-a2d7-4008-8a46-b5f603fbff37"
+   ],
+   "file": "traces-removed.jsonl.gz",
+   "lines": 271,
+   "sha256": "55854e112c3f21c765c5fd2f67fbe31ed08bdc882c1be87e85d5a9db1d2a0077"
+  }
+ ]
+}

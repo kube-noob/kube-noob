@@ -2264,6 +2264,43 @@ HIGH the token of Pod shop/web was used from 203.0.113.9 (nobody in the files)
   everybody.
 - It needs the nodes and Pods of the export, and an audit policy that keeps the user's extra fields, which `Metadata` does.
 
+### Would my detection rules fire on a real attack?
+
+A rule that never fires looks the same as a quiet cluster. kube-noob comes with recordings of 21 attacks, as the audit
+log of a real API server shows them, and runs your Sigma rules over them:
+
+```bash
+kube-noob posture detections                 # which attacks there are
+kube-noob posture detections -r rules/       # what your rules see of them
+kube-noob posture detections -r rules/ --log audit.log   # the same rules over a log of yours
+```
+
+```text
+HIGH Privileged pod can never fire: no audit event has a field capabilities
+MEDIUM no rule sees shell-in-a-pod: Runs a command in a running pod and reads its token (T1609, T1528)
+    kubectl -n shop exec web-55bdd496b8-x2m5n -- sh -c id; env
+  almost: Exec into container would see it but for verb, which is get
+how often they fire on 484 requests of ordinary work:
+  5 times: An application asks for what it may not have
+```
+
+- Only requests that the attacker made count. A rule that fires on what a controller does beside them sees something else.
+- A rule that asks for a field no audit event has can never fire, on any cluster. Some products rename the fields first:
+  `--map capabilities=requestObject.spec.containers.securityContext.capabilities.add` tells it what yours does, and
+  `--map kubernetes.audit.=` that it puts a prefix before each.
+- `almost` names a rule that sees the attack without one of its fields: `kubectl exec` is a `get` in the audit log today,
+  and many rules ask for `create`.
+- `--export recordings/` writes the recordings out as JSON lines, with the numbers of the attacker's requests, for your
+  SIEM or any other tool, and `rules.yml` with a rule for each attack, to start from. They are under kube-noob's licence.
+- Rules that count events or join several are not run, and said to be so. Rules for other logs are left out and counted.
+- It is one small cluster and one audit policy. A rule that sees these attacks can miss one that is done another way, and
+  your own audit policy may not keep what a rule needs. `--log` names each rule that goes by the object of a request which
+  your log does not have, line by line, and a log that leaves out reads or stops at a page.
+
+It exits 0 when every attack is seen by a rule and every rule can fire, 1 when not, and 5 when a rule could not be run. With
+`--log` it exits 0 when no rule fired and 1 when one did. The rules are read as the Sigma specification has it, and the tests
+hold that to the reference implementation, pySigma.
+
 ### Which attack paths does no guard of my cluster stop?
 
 `posture scan` lists the ways from outside to a node or to rights in the API. The cluster also has guards: Pod Security,

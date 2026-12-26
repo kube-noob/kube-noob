@@ -4684,6 +4684,41 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         help="one that is meant to be so, exactly as the report prints it: shown and not counted; repeat",
     )
 
+    pdt = posub.add_parser(
+        "detections",
+        help="Whether your rules for the audit log fire on a real attack",
+        description="A rule that never fires looks like a quiet cluster. This runs Sigma rules for the Kubernetes "
+        "audit log over recordings of attacks that come with kube-noob, each a few commands on a throwaway cluster as "
+        "a real API server wrote them down. It says which attack no rule sees, which rule can never fire because no "
+        "audit event has the field it asks for, and how often each fires on ordinary work. With --log it runs the "
+        "rules over a log of yours. Without rules it lists the recordings, and --export writes them out for any other "
+        "tool. Offline. Exit codes: 0 every attack is seen by a rule and every rule can fire (with --log: no rule "
+        "fired), 1 not so, 2 a usage error, 4 refused, 5 not determined. Example: kube-noob posture detections -r "
+        "rules/",
+    )
+    pdt.add_argument("-r", "--rules", action="append", default=[], help="Sigma rules: file, directory or '-'")
+    pdt.add_argument(
+        "--log", action="append", default=[], metavar="FILE", help="run them over this audit log instead; repeat"
+    )
+    pdt.add_argument(
+        "--map",
+        action="append",
+        default=[],
+        metavar="FIELD=PATH",
+        help="a field that your product renames, and where it is in the event, or a prefix as kubernetes.audit.= ; "
+        "repeat",
+    )
+    pdt.add_argument(
+        "--export", default="", metavar="DIR", help="write the recordings and kube-noob's own rules into this directory"
+    )
+    pdt.add_argument(
+        "--accept",
+        action="append",
+        default=[],
+        metavar="ID",
+        help="one that is meant to be so, exactly as the report prints it: shown and not counted; repeat",
+    )
+
     psc = posub.add_parser(
         "seccomp",
         help="What a seccomp profile lets through, as containerd and CRI-O read it",
@@ -10371,6 +10406,43 @@ def _posture_unguarded(a: argparse.Namespace, fmt: str) -> int:
     return unguarded.exit_code(report)
 
 
+def _posture_detections(a: argparse.Namespace, fmt: str) -> int:
+    """`kube-noob posture detections` (G679)."""
+    from kube_noob import detections
+    from kube_noob.yamlio import load_documents
+
+    if a.export:
+        if a.rules or a.log or a.map or a.accept:
+            raise ConfigError("--export only writes the recordings: give nothing else with it")
+        try:
+            names_ = detections.export(Path(a.export))
+        except OSError as exc:
+            raise ConfigError(str(exc)) from exc
+        _tprint(f"wrote {len(names_)} files into {a.export}: one audit log for each recording, and index.json, which "
+                "holds what was done and the auditID of each request of the attacker")  # fmt: skip
+        return 0
+    if not a.rules:
+        if a.log or a.map or a.accept:
+            raise ConfigError("give the rules with -r")
+        _tprint(detections.listing())
+        return 0
+    names = {}
+    for x in a.map:
+        old, eq, new = x.partition("=")
+        whole = old.endswith(".")  # a prefix that a product puts before every field
+        if not eq or not old or (not new and not whole) or (new and new.endswith(".") is not whole):
+            raise ConfigError("--map takes FIELD=PATH, such as capabilities=requestObject.spec.containers, or a prefix "
+                              f"and what stands for it, such as kubernetes.audit.= , and not {x}")  # fmt: skip
+        names[old] = new
+    files = [(name, load_documents(text)) for name, text in _yaml_files(a.rules)]
+    if a.log:
+        report = detections.on_a_log(files, names, (line for f in a.log for line in _lines(f)), a.accept)
+    else:
+        report = detections.report(files, names, a.accept)
+    _tprint(detections.text(report)) if a.format == "text" else _emit(report, fmt)
+    return detections.exit_code(report)
+
+
 def _posture_applied(a: argparse.Namespace, fmt: str) -> int:
     """`kube-noob posture applied` (G634)."""
     from kube_noob import applied
@@ -10467,6 +10539,7 @@ def _posture(a: argparse.Namespace, s: Settings, fmt: str) -> int:
         "accounts": _posture_accounts,
         "tokens": _posture_tokens,
         "unguarded": _posture_unguarded,
+        "detections": _posture_detections,
         "seccomp": _posture_seccomp,
     }
     if run := whole.get(a.posture_cmd):

@@ -1,0 +1,20 @@
+apiVersion: audit.k8s.io/v1
+kind: Policy
+omitStages: [RequestReceived]
+omitManagedFields: true
+rules:
+- level: None
+  users: ["system:kube-proxy"]
+  verbs: [watch]
+- level: None
+  resources: [{group: coordination.k8s.io, resources: [leases]}]
+- level: None
+  nonResourceURLs: ["/healthz*", "/livez*", "/readyz*"]
+  userGroups: ["system:masters", "system:nodes"]
+- level: Metadata
+  resources:
+  - {group: "", resources: [secrets, configmaps, "serviceaccounts/token"]}
+  - {group: authentication.k8s.io, resources: [tokenreviews]}
+- level: Request
+  verbs: [create, update, patch, delete, deletecollection]
+- level: Metadata
