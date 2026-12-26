@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
 """Hold ``posture incidents`` to a real Tetragon and the audit log of a real API server (G687).
 
-Five things happen on a throwaway cluster, one beside the other, and each makes alerts of the same rule:
+Six things happen on a throwaway cluster, most of them at once, and each makes alerts of the same rule:
 
 - somebody with a token of a CI account goes into a pod, makes a pod and goes into it, and leaves a Deployment behind;
 - an administrator looks at a file in the database's pod;
+- somebody with another token does the same in the same pod at the same moment, in a shell;
 - a program does by itself what the rule is about, in both of its pods, since it was started;
 - a program runs what a request tells it to, and the token that it gives away is used to go into another pod;
 - somebody goes into a container on its node, past the API server.
 
-The report has to have these five incidents, each with its own pods and its own way in, and nothing else.
+The report has to have these six incidents, each with its own pods, its own way in and every one of its alerts, and
+nothing else.
 
 Usage: python scripts/incidents_kind_test.py --image kindest/node:...   (needs kind, kubectl, helm, openssl and Docker)
 """
@@ -25,6 +27,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -70,6 +73,11 @@ def alerts_of(pod: str) -> int:
     return sum((o["process_kprobe"]["process"].get("pod") or {}).get("name") == pod for o in held)
 
 
+def space(o: Obj) -> str:
+    kind = next((k for k in o if k.startswith("process_")), "")
+    return str(((((o.get(kind) or {}).get("process") or {}).get("pod")) or {}).get("namespace") or "")
+
+
 def pods(ns: str, app: str) -> list[str]:
     return run(KUBECTL, "-n", ns, "get", "pods", "-l", f"app={app}", "--field-selector=status.phase=Running", "-o",
                "jsonpath={.items[*].metadata.name}").split()  # fmt: skip
@@ -82,34 +90,72 @@ def looped(name: str, ns: str, replicas: int) -> Obj:
     return out
 
 
-def stories(lab: tape.Lab) -> dict[str, tuple[set[str], str]]:
-    """What happens. For each its pods, and how the report has to say that it began."""
-    ci = ["--kubeconfig", lab.login("ci", run(KUBECTL, "-n", "build", "create", "token", "ci").strip())]
+def stories(lab: tape.Lab) -> list[tuple[str, set[str], str, str]]:
+    """What happens. For each its pods, how the report has to say that it began, and what it has to name."""
+
+    def login(name: str) -> list[str]:
+        token = run(KUBECTL, "-n", "build", "create", "token", "ci").strip()
+        return ["--kubeconfig", lab.login(name, token)]
+
+    ci, second = login("ci"), login("second")
     web, other = pods("shop", "web")
     db, runner, plain = pods("shop", "db")[0], pods("build", "runner")[0], pods("shop", "plain")[0]
     cat = ["cat", tape.AT]
-    run(KUBECTL, *ci, "-n", "shop", "exec", web, "--", "sh", "-c", f"id; {' '.join(cat)}")
-    run(KUBECTL, *ci, "-n", "build", "run", "tool", f"--image={tape.IMAGE}", "--command", "--", "sleep", "3600")
-    run(KUBECTL, "-n", "build", "wait", "--for=condition=Ready", "pod/tool", "--timeout=60s")
-    run(KUBECTL, *ci, "-n", "build", "exec", "tool", "--", "cat", "/etc/shadow")
-    run(KUBECTL, "-n", "shop", "exec", db, "--", "cat", "/etc/shadow")
-    ip = run(KUBECTL, "-n", "build", "get", "pod", runner, "-o", "jsonpath={.status.podIP}")
-    said = run(DOCKER, "exec", f"{CLUSTER}-control-plane", "curl", "-s", "-G", f"http://{ip}:8080/shell",
-               "--data-urlencode", f"cmd={' '.join(cat)}")  # fmt: skip
-    stolen = lab.login("stolen", json.loads(said)["output"].strip())
-    run(KUBECTL, "--kubeconfig", stolen, "-n", "shop", "exec", other, "--", *cat)
-    run(KUBECTL, *ci, "create", "-f", "-", stdin=tape._yaml(looped("kept", "build", 1)))
-    run(KUBECTL, "-n", "build", "wait", "--for=condition=Available", "deploy/kept", "--timeout=120s")
     node = run(KUBECTL, "-n", "shop", "get", "pod", plain, "-o", "jsonpath={.spec.nodeName}")
     box = run(DOCKER, "exec", node, "crictl", "ps", "-q", "--label", f"io.kubernetes.pod.name={plain}").strip()
-    run(DOCKER, "exec", node, "crictl", "exec", box, "cat", "/etc/shadow")
-    return {
-        "the CI token": ({f"shop/{web}", "build/tool", f"build/{pods('build', 'kept')[0]}"}, "login"),
-        "the administrator": ({f"shop/{db}"}, "login"),
-        "the program itself": ({f"shop/{p}" for p in pods("shop", "nosy")}, "inside"),
-        "the hole in a program": ({f"build/{runner}", f"shop/{other}"}, "inside"),
-        "past the API server": ({f"shop/{plain}"}, "entered"),
-    }
+    ip = run(KUBECTL, "-n", "build", "get", "pod", runner, "-o", "jsonpath={.status.podIP}")
+
+    def with_a_token() -> None:
+        run(KUBECTL, *ci, "-n", "shop", "exec", web, "--", "sh", "-c", f"id; {' '.join(cat)}")
+        run(KUBECTL, *ci, "-n", "build", "run", "tool", f"--image={tape.IMAGE}", "--command", "--", "sleep", "3600")
+        run(KUBECTL, "-n", "build", "wait", "--for=condition=Ready", "pod/tool", "--timeout=60s")
+        run(KUBECTL, *ci, "-n", "build", "exec", "tool", "--", "cat", "/etc/shadow")
+        run(KUBECTL, *ci, "create", "-f", "-", stdin=tape._yaml(looped("kept", "build", 1)))
+        run(KUBECTL, "-n", "build", "wait", "--for=condition=Available", "deploy/kept", "--timeout=120s")
+
+    def through_a_hole() -> None:
+        said = run(DOCKER, "exec", f"{CLUSTER}-control-plane", "curl", "-s", "-G", f"http://{ip}:8080/shell",
+                   "--data-urlencode", f"cmd={' '.join(cat)}")  # fmt: skip
+        stolen = lab.login("stolen", json.loads(said)["output"].strip())
+        run(KUBECTL, "--kubeconfig", stolen, "-n", "shop", "exec", other, "--", *cat)
+
+    at_once: list[Callable[[], object]] = [
+        with_a_token,
+        through_a_hole,
+        lambda: run(KUBECTL, "-n", "shop", "exec", db, "--", "cat", "/etc/shadow"),
+        lambda: run(KUBECTL, *second, "-n", "shop", "exec", db, "--", "sh", "-c", "cat /etc/shadow; id"),
+        lambda: run(DOCKER, "exec", node, "crictl", "exec", box, "cat", "/etc/shadow"),
+    ]
+    with ThreadPoolExecutor(len(at_once)) as held:
+        for each in [held.submit(x) for x in at_once]:
+            each.result()
+    return [
+        ("the CI token", {f"shop/{web}", "build/tool", f"build/{pods('build', 'kept')[0]}"}, "login", tape.CI),
+        ("the administrator", {f"shop/{db}"}, "login", "kubernetes-admin"),
+        ("the other token in the same pod", {f"shop/{db}"}, "login", tape.CI),
+        ("the program itself", {f"shop/{p}" for p in pods("shop", "nosy")}, "habit", "since it was started"),
+        ("the hole in a program", {f"build/{runner}", f"shop/{other}"}, "inside", "went on from there"),
+        ("past the API server", {f"shop/{plain}"}, "entered", "no request that is given says who"),
+    ]
+
+
+def held_to(report: Obj, wanted: list[tuple[str, set[str], str, str]], alerts: list[Obj]) -> list[str]:
+    out = []
+    left = list(report["findings"])
+    for name, each, way, named in wanted:
+        fits = [f for f in left if set(f["objects"]) == each and f["way"] == way and named in f["title"]]
+        if len(fits) != 1:
+            out.append(
+                f"{name}: {len(fits)} incidents have just the pods {sorted(each)}, begin by {way} and name {named}"
+            )
+        for f in fits[:1]:
+            left.remove(f)
+    out += [f"more than what happened: {f['way']}, {f['title']}, {f['objects']}" for f in left]
+    if report["notDetermined"]:
+        out.append(f"not determined: {report['notDetermined']}")
+    if sum(f["alerts"] for f in report["findings"]) != len(alerts):
+        out.append(f"the sensor wrote {len(alerts)} alerts, and the incidents have not each of them once")
+    return out
 
 
 def main() -> int:
@@ -138,12 +184,14 @@ def main() -> int:
             run(KUBECTL, "-n", ns, "wait", "--for=condition=Available", "deploy", "--all", "--timeout=300s")
         time.sleep(15)  # what comes from here on is no program's beginning
         wanted = stories(tape.Lab(home))
-        for each, _ in wanted.values():
+        for _, each, _, _ in wanted:
             for pod in each:
                 until(f"an alert of {pod}", lambda pod=pod: alerts_of(pod.partition("/")[2]) > 0, 60)  # type: ignore[misc]
         alerts, log = home / "alerts.log", home / "audit.log"
-        alerts.write_text("\n".join(x for x in exported() if '"namespace":"default"' not in x) + "\n")
+        lines = [json.loads(x) for x in exported()]
+        ours = [o for o in lines if space(o) != "default"]
         log.write_text("\n".join(tape.log()) + "\n")
+        alerts.write_text("\n".join(map(json.dumps, ours)) + "\n")
         line = [
             sys.executable,
             "-m",
@@ -159,21 +207,7 @@ def main() -> int:
         p = subprocess.run([*line, "--format", "json"], capture_output=True, text=True, timeout=300, check=False)
         if p.returncode != 1:
             problems.append(f"it ended with {p.returncode}: {p.stderr[-500:]}")
-        report = json.loads(p.stdout)
-        found = {frozenset(f["objects"]): f for f in report["findings"]}
-        for name, (each, way) in wanted.items():
-            one = found.pop(frozenset(each), None)
-            if one is None:
-                problems.append(f"{name}: no incident has just the pods {sorted(each)}")
-            elif one["way"] != way:
-                problems.append(f"{name}: it began by {one['way']}, and not by {way}")
-        problems += [f"more than what happened: {f['title']}, {f['objects']}" for f in found.values()]
-        if report["notDetermined"]:
-            problems.append(f"not determined: {report['notDetermined']}")
-        if low := {f["title"] for f in report["findings"] if f["severity"] == "low"} ^ {
-            f["title"] for f in report["findings"] if "shop/nosy" in f["title"]
-        }:
-            problems.append(f"only what a program does since its start is low: {low}")
+        problems += held_to(json.loads(p.stdout), wanted, [o for o in ours if "process_kprobe" in o])
         if problems:  # so that somebody can look into it
             print("\n".join(f"T:{x}" for x in alerts.read_text().splitlines() if '"process_kprobe"' in x)[:60_000])
     finally:

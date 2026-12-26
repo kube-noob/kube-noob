@@ -56,7 +56,7 @@ class Lab:
                 parent: str = "shim", workload: str = "") -> str:  # fmt: skip
         self.n += 1
         number = f"p{self.n}"
-        held = {"namespace": ns, "name": pod, "container": {"id": f"containerd://{ns}-{pod}"},
+        held = {"namespace": ns, "name": pod, "container": {"id": f"containerd://{ns}-{pod}", "name": "c"},
                 **({"workload": workload} if workload else {})}  # fmt: skip
         self.last = {"exec_id": number, "binary": binary, "arguments": words, "start_time": at(t),
                      "parent_exec_id": parent, "pod": held,
@@ -64,9 +64,10 @@ class Lab:
         self.alerts.append(json.dumps({"process_exec": {"process": self.last}, "node_name": "n1", "time": at(t)}))
         return number
 
-    def alert(self, t: float, rule: str = "sensitive-files") -> None:
+    def alert(self, t: float, rule: str = "sensitive-files", path: str = "/etc/shadow") -> None:
         self.alerts.append(json.dumps({
-            "process_kprobe": {"process": self.last, "policy_name": rule, "function_name": "fd_install"},
+            "process_kprobe": {"process": self.last, "policy_name": rule, "function_name": "fd_install",
+                               "args": [{"int_arg": self.n}, {"file_arg": {"path": path}}]},
             "node_name": "n1", "time": at(t)}))  # fmt: skip
 
     def cat(self, t: float, ns: str, pod: str, words: str = "/etc/shadow", **more: Any) -> None:
@@ -75,7 +76,7 @@ class Lab:
 
     def report(self, accept: tuple[str, ...] = (), audit: bool = True) -> Obj:
         alerts = joined.read(self.alerts)
-        return joined.report(alerts, joined.join(alerts, (lambda: self.log) if audit else None), accept)
+        return joined.report(alerts, joined.join(alerts, self.log if audit else None), accept)
 
 
 def shape(r: Obj) -> list[tuple[str, list[str], int]]:
@@ -117,7 +118,10 @@ def test_what_a_login_makes_afterwards_belongs_to_it_and_what_it_made_before_doe
     lab.cat(300, "build", "older")
     r = lab.report()
     assert shape(r) == [("inside", ["build/older"], 1), ("login", ["build/newer", "shop/web-1"], 2)]
-    assert "pod build/newer was made with" in str(r["findings"])
+    assert f"{CI} from 10.0.0.9 made pod build/newer" in str([f["why"] for f in r["findings"]])
+    older = next(f for f in r["findings"] if f["way"] == "inside")
+    assert f"which {CI} from 10.0.0.9 made" in older["title"]  # and who did is said
+    assert "he made build/older before" in str([f["maybe"] for f in r["findings"] if f["way"] == "login"])
 
 
 def test_a_stolen_token_joins_the_pod_that_it_was_taken_from() -> None:
@@ -180,11 +184,10 @@ def test_what_a_program_does_by_itself_is_one_for_its_workload_and_is_accepted_f
         for t in range(5):
             lab.cat(2 + t * 7, "shop", pod, workload="nosy")
     f = one(lab.report())
-    assert (
-        f["way"] == "inside" and f["severity"] == "low" and "since it was started" in f["title"] and f["alerts"] == 10
-    )
+    assert f["way"] == "habit" and f["severity"] == "low" and "since it was started" in f["title"] and f["alerts"] == 10
     r = lab.report((f["acceptAs"],))
     assert r["verdict"] == "ok"
+    lab.exec(901, CI, "shop", "x", ["true"])  # the log goes on
     lab.cat(900, "shop", "nosy-88db5c59d-lgfcs", workload="nosy")
     assert lab.report((f["acceptAs"],))["verdict"] == "ok"  # once more of the same
     lab.cat(901, "shop", "nosy-88db5c59d-lgfcs", "/token", workload="nosy")
@@ -196,7 +199,7 @@ def test_what_begins_long_after_the_start_is_not_a_habit() -> None:
     lab.make(0, "x", "shop", "web-1")
     lab.cat(600, "shop", "web-1")
     f = one(lab.report())
-    assert f["severity"] == "medium" and "by itself" in f["title"]
+    assert f["severity"] == "medium" and f["way"] == "inside"
 
 
 def test_an_accepted_visit_is_that_visit_alone() -> None:
@@ -223,19 +226,31 @@ def test_falco_is_read_too() -> None:
     lab.exec(1, CI, "shop", "web-1", ["sh"], token="t1")
     lab.alerts.append(falco(1.2, "Terminal shell in container", "Notice", "web-1", "sh", "containerd-shim"))
     lab.alerts.append(falco(9, "Read sensitive file untrusted", "Warning", "web-1", "cat /etc/shadow", "sh"))
-    f = one(lab.report())
-    assert f["way"] == "login" and f["alerts"] == 2 and "come after shop/web-1 was entered" in f["why"][0]
-    lab.alerts.append(falco(9000, "Read sensitive file untrusted", "Warning", "db-1", "cat /etc/shadow", "sh"))
-    assert shape(lab.report()) == [("login", ["shop/web-1"], 2), ("unknown", ["shop/db-1"], 1)]
-
-
-def test_an_alert_that_says_little_long_after_a_visit_is_not_of_it() -> None:
-    lab = Lab()
-    lab.exec(1, CI, "shop", "web-1", ["sh"], token="t1")
-    lab.alerts.append(falco(1.2, "Terminal shell in container", "Notice", "web-1", "sh", "containerd-shim"))
-    lab.alerts.append(falco(9000, "Read sensitive file untrusted", "Warning", "web-1", "cat /etc/shadow", "sh"))
     r = lab.report()
+    # The shell is his. What ran in there later is only told to have run while he may have been in there.
     assert shape(r) == [("login", ["shop/web-1"], 1), ("unknown", ["shop/web-1"], 1)]
+    assert CI in str([f["maybe"] for f in r["findings"] if f["way"] == "unknown"])
+
+
+@pytest.mark.parametrize("name", ["sh", "a-name-of-more-than-fifteen"])
+def test_falco_cuts_the_name_of_a_program(name: str) -> None:
+    lab = Lab()
+    lab.make(0, "x", "shop", "web-1")
+    lab.exec(1, "eve", "shop", "web-1", [f"/tmp/{name}", "-x"])
+    lab.alerts.append(falco(1.2, "Drop and execute", "Critical", "web-1", f"{name[:15]} -x", "runc"))
+    assert one(lab.report())["way"] == "login"
+
+
+def test_falco_alone_never_makes_a_command_a_habit() -> None:
+    lab = Lab()
+    lab.make(0, "system:kube-controller-manager", "shop", "web-1")
+    lab.exec(9, "eve", "shop", "web-1", ["sh"])
+    lab.alerts.append(falco(12, "Read sensitive file untrusted", "Warning", "web-1", "cat /etc/shadow", "sh"))
+    f = one(lab.report())
+    assert f["way"] == "unknown" and "eve" in f["maybe"][0]
+    lab.log.pop()  # and a policy that keeps no command is said
+    r = lab.report()
+    assert "keep pods/exec" in str(r["notDetermined"])
 
 
 def test_a_sensor_that_lost_events_is_no_quiet_one() -> None:
@@ -288,12 +303,12 @@ def test_the_command(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None
     key = said.partition("--accept ")[2].split()[0]
     assert cli.main([*line, "--audit-log", str(log), "--accept", key]) == 0
     assert cli.main(line) == 1
-    assert cli.main([*line, "--audit-log", "-"]) == 2
+    assert cli.main(["posture", "incidents", "--alerts", "-", "--audit-log", "-"]) == 2
 
 
 def test_a_program_that_is_taken_over_soon_after_its_start_is_no_habit() -> None:
     lab = Lab()
-    lab.make(0, "x", "shop", "web-1")
+    lab.make(0, "system:kube-controller-manager", "shop", "web-1")
     lab.cat(30, "shop", "web-1")
     assert one(lab.report())["severity"] == "low"  # the sensor does not say when the container began
     lab.last["pod"]["container"]["start_time"] = at(2)
@@ -319,3 +334,201 @@ def test_what_a_pod_did_with_its_token_is_followed_from_its_start_on() -> None:
     lab.cat(2.1, "shop", "web-1", first=False)
     f = one(lab.report())
     assert f["severity"] == "high" and f["objects"] == ["build/runner-1", "shop/web-1"]
+
+
+# what the review tried
+
+
+def test_an_accepted_visit_does_not_cover_the_next_one_in_the_same_log() -> None:
+    lab = Lab()
+    lab.exec(1, "admin", "shop", "db-1", ["cat", "/etc/shadow"])
+    lab.cat(1.1, "shop", "db-1", first=False)
+    keys = (one(lab.report())["acceptAs"],)
+    assert lab.report(keys)["verdict"] == "ok"
+    lab.exec(5000, "admin", "shop", "db-1", ["cat", "/token"])
+    lab.cat(5000.1, "shop", "db-1", "/token", first=False)
+    assert lab.report(keys)["verdict"] == "at-risk"
+    past = Lab()
+    past.exec(0, CI, "shop", "other", ["true"])
+    past.cat(1, "shop", "db-1", first=False)
+    keys = (one(past.report())["acceptAs"],)
+    assert past.report(keys)["verdict"] == "ok"
+    past.cat(90_000, "shop", "db-1", first=False)
+    past.exec(90_001, CI, "shop", "other", ["true"])
+    assert past.report(keys)["verdict"] == "at-risk"
+
+
+def test_an_attack_later_is_no_part_of_what_the_program_does_since_its_start() -> None:
+    lab = Lab()
+    lab.make(0, "system:kube-controller-manager", "shop", "web-1")
+    lab.cat(1, "shop", "web-1")
+    lab.process(90_000, "shop", "web-1", "/bin/sh", "-c curl")
+    lab.alert(90_000)
+    assert shape(lab.report()) == [("habit", ["shop/web-1"], 1), ("inside", ["shop/web-1"], 1)]
+
+
+def test_a_token_that_a_program_reads_at_its_start_and_somebody_uses_is_no_habit() -> None:
+    lab = Lab()
+    lab.make(0, "system:kube-controller-manager", "build", "runner-1")
+    lab.cat(1, "build", "runner-1", "/token")
+    lab.make(9000, CI, "kube-system", "miner", token="t9", of="runner-1", source="203.0.113.5")
+    lab.cat(9002, "kube-system", "miner", "/host/etc/shadow")
+    f = one(lab.report())
+    assert f["severity"] == "high" and "went on from there" in f["title"] and "203.0.113.5" in str(f["story"])
+
+
+def test_a_debug_container_is_of_whoever_put_it_there() -> None:
+    lab = Lab()
+    lab.make(0, "system:kube-controller-manager", "shop", "web-1")
+    lab.request(20, "eve", "patch", "/api/v1/namespaces/shop/pods/web-1/ephemeralcontainers",
+                {"resource": "pods", "subresource": "ephemeralcontainers", "namespace": "shop", "name": "web-1"},
+                requestObject={"spec": {"ephemeralContainers": [{"name": "debugger-x"}]}})  # fmt: skip
+    lab.process(22, "shop", "web-1", "/bin/cat", "/proc/1/root/etc/shadow")
+    lab.last["pod"]["container"] |= {"name": "debugger-x", "start_time": at(22)}
+    lab.alert(22)
+    f = one(lab.report())
+    assert f["way"] == "login" and f["title"].startswith("eve")
+
+
+def test_whoever_attached_to_a_program_is_named_beside_it() -> None:
+    lab = Lab()
+    lab.make(0, "system:kube-controller-manager", "shop", "web-1")
+    lab.request(20, "eve", "create", "/api/v1/namespaces/shop/pods/web-1/attach?container=c",
+                {"resource": "pods", "subresource": "attach", "namespace": "shop", "name": "web-1"}, 101)  # fmt: skip
+    lab.cat(25, "shop", "web-1")
+    f = one(lab.report())
+    assert f["way"] == "inside" and "eve" in f["maybe"][0] and f["severity"] == "medium"
+
+
+def test_who_made_a_pod_is_said_and_it_is_not_low() -> None:
+    lab = Lab()
+    lab.make(0, "eve", "shop", "x")
+    lab.cat(1, "shop", "x", "/host/etc/shadow")
+    lab.exec(60, "eve", "shop", "db-1", ["cat", "/etc/shadow"])
+    lab.cat(60.1, "shop", "db-1", first=False)
+    r = lab.report()
+    assert {f["severity"] for f in r["findings"]} == {"medium"} and "which eve from 10.0.0.9 made" in str(r["findings"])
+    assert "he made shop/x before" in str([f["maybe"] for f in r["findings"]])
+
+
+def test_a_pod_with_the_name_of_an_accepted_workload_is_another_one() -> None:
+    lab = Lab()
+    for pod in ("nosy-88db5c59d-vzk7w", "nosy-88db5c59d-lgfcs"):
+        lab.make(0, "system:kube-controller-manager", "shop", pod)
+        lab.cat(2, "shop", pod)
+    keys = (one(lab.report())["acceptAs"],)
+    lab.make(50, "eve", "shop", "nosy-bcdfg")
+    lab.cat(51, "shop", "nosy-bcdfg")
+    r = lab.report(keys)
+    assert r["verdict"] == "at-risk" and [f["objects"] for f in r["findings"] if not f["accepted"]] == [
+        ["shop/nosy-bcdfg"]
+    ]
+
+
+def test_the_same_program_that_opens_something_else_is_something_new() -> None:
+    lab = Lab()
+    lab.make(0, "system:kube-controller-manager", "shop", "web-1")
+    lab.process(1, "shop", "web-1", "/bin/web", "--serve")
+    lab.alert(1, path="/etc/passwd")
+    keys = (one(lab.report())["acceptAs"],)
+    lab.exec(1000, CI, "shop", "x", ["true"])  # the log goes on
+    lab.alert(1000, path="/etc/passwd")
+    assert lab.report(keys)["verdict"] == "ok"
+    lab.alert(1001, path="/run/secrets/kubernetes.io/serviceaccount/token")
+    r = lab.report(keys)
+    assert r["verdict"] == "at-risk" and "serviceaccount/token" in str(r["findings"])
+
+
+def test_one_request_starts_one_process() -> None:
+    lab = Lab()
+    lab.exec(1, "alice", "shop", "web-1", ["sh"])
+    lab.request(8, "eve", "create", "/api/v1/nodes/n1/proxy/exec/shop/web-1/c",
+                {"resource": "nodes", "subresource": "proxy", "name": "n1"})  # fmt: skip
+    for t in (1.1, 9):
+        shell = lab.process(t, "shop", "web-1", "/bin/sh", first=False)
+        lab.process(t + 0.1, "shop", "web-1", "/bin/cat", "/token", first=False, parent=shell)
+        lab.alert(t + 0.1)
+    r = lab.report()
+    assert shape(r) == [("entered", ["shop/web-1"], 1), ("login", ["shop/web-1"], 1)]
+    assert "eve" in str([f["maybe"] for f in r["findings"] if f["way"] == "entered"])
+
+
+def test_a_process_that_leaves_its_parent_is_still_not_the_program() -> None:
+    lab = Lab()
+    lab.make(0, "system:kube-controller-manager", "shop", "web-1")
+    main = lab.process(1, "shop", "web-1", "/bin/web")
+    lab.exec(100, "eve", "shop", "web-1", ["sh", "-c", "(sleep 1; cat /token) &"])
+    lab.cat(101, "shop", "web-1", "/token", first=False, parent=main)
+    f = one(lab.report())
+    assert f["way"] == "entered" and "eve" in f["maybe"][0]
+
+
+def test_an_alert_from_before_its_pod_is_no_habit() -> None:
+    lab = Lab()
+    lab.cat(600, "shop", "db-0")
+    lab.make(4000, "system:kube-controller-manager", "shop", "db-0")
+    assert one(lab.report())["way"] == "inside"
+
+
+def test_a_look_into_a_pod_that_runs_commands_all_day_does_not_make_these_his() -> None:
+    lab = Lab()
+    for t in (1, 500, 1000):
+        lab.exec(t, "system:serviceaccount:ci:jenkins", "ci", f"agent-{t}", ["cat", "/etc/shadow"], token="t5",
+                 of="jenkins-0")  # fmt: skip
+        lab.cat(t + 0.1, "ci", f"agent-{t}", first=False)
+        if t == 1:
+            lab.exec(100, "alice", "ci", "jenkins-0", ["cat", "/etc/shadow"])
+            lab.cat(100.1, "ci", "jenkins-0", first=False)
+    r = lab.report()
+    assert [f["objects"] for f in r["findings"] if f["title"].startswith("alice")] == [["ci/jenkins-0"]]
+
+
+@pytest.mark.parametrize(
+    "lost",
+    [
+        {"rate_limit_info": {"number_of_dropped_process_events": "48211"}, "node_name": "n1", "time": at(3)},
+        {"process_throttle": {"type": "THROTTLE_START", "cgroup": "c"}, "node_name": "n1", "time": at(3)},
+        {"process_exec": {}, "time": at(3)},
+    ],
+)
+def test_what_tetragon_did_not_write_is_no_pass(lost: Obj) -> None:
+    lab = Lab()
+    lab.exec(0, CI, "shop", "x", ["true"])
+    lab.cat(1, "shop", "web-1")
+    keys = (one(lab.report())["acceptAs"],)
+    assert lab.report(keys)["verdict"] == "ok"
+    lab.alerts.append(json.dumps(lost))
+    assert lab.report(keys)["verdict"] == "not-determined"
+
+
+def test_a_log_of_another_time_is_no_pass() -> None:
+    lab = Lab()
+    lab.exec(-900_000, CI, "shop", "x", ["true"])
+    lab.cat(1, "shop", "web-1")
+    r = lab.report((one(lab.report())["acceptAs"],))
+    assert r["verdict"] == "not-determined" and "does not reach 1 alert" in str(r["notDetermined"])
+
+
+@pytest.mark.parametrize("when", [None, "0001-01-01T00:00:00Z", "x", 5])
+def test_an_alert_without_a_time_is_no_pass(when: Any) -> None:
+    lab = Lab()
+    lab.exec(0, CI, "build", "runner-1", ["true"], of="web-1", token="t1")
+    lab.cat(1, "shop", "web-1")
+    x = json.loads(lab.alerts[-1])
+    lab.alerts[-1] = json.dumps({**x, "time": when})
+    r = lab.report((one(lab.report())["acceptAs"],))
+    assert r["verdict"] == "not-determined" and "without a time" in str(r["notDetermined"])
+
+
+def test_many_alerts_and_many_who_went_in(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Each alert is held to those who went in near its time, and not to everybody."""
+    lab = Lab()
+    for n in range(300):
+        lab.exec(n * 60, f"u{n}", "shop", "web-1", ["cat", "/etc/shadow"])
+        lab.cat(n * 60 + 0.1, "shop", "web-1", first=False)
+    asked = []
+    matches = joined._matches
+    monkeypatch.setattr(joined, "_matches", lambda a, e: asked.append(1) or matches(a, e))
+    r = lab.report()
+    assert len(r["findings"]) == 300 and len(asked) == 300 and sum(f["alerts"] for f in r["findings"]) == 300
+    assert "not followed" in str(r["notDetermined"])

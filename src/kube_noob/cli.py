@@ -10763,10 +10763,10 @@ def _posture_incidents(a: argparse.Namespace, fmt: str) -> int:
     """`kube-noob posture incidents` (G687)."""
     from kube_noob import detections, joined
 
-    if "-" in a.audit_log:
-        raise ConfigError("the audit log is read more than once, which standard input cannot be: give a file")
+    if [*a.audit_log, *a.alerts].count("-") > 1:
+        raise ConfigError("standard input can be one of the files and not two")
     alerts = joined.read(line for f in a.alerts for line in _lines(f))
-    found = joined.join(alerts, (lambda: (line for f in a.audit_log for line in _lines(f))) if a.audit_log else None)
+    found = joined.join(alerts, (line for f in a.audit_log for line in _lines(f)) if a.audit_log else None)
     report = joined.report(alerts, found, a.accept)
     _tprint(joined.text(report)) if a.format == "text" else _emit(report, fmt)
     return detections.exit_code(report)

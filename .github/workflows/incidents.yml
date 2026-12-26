@@ -1,7 +1,7 @@
 name: incidents
 
 # `posture incidents` joins the alerts of a real Tetragon by the audit log of a real API server, and is held to what was
-# done there: five things, one beside the other (G687).
+# done there: six things at once (G687).
 on:
   push:
     paths:
