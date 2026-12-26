@@ -4831,7 +4831,9 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         "is written, 1 one can never fire or the index hides something from it, 2 a usage error, 4 refused, 5 a rule "
         "is not written or something is not known. Example: kube-noob posture queries --for loki --output-dir alerts",
     )
-    pqu.add_argument("--for", dest="to", required=True, choices=["loki", "elastic"], help="where the log is kept")
+    pqu.add_argument(
+        "--for", dest="to", required=True, choices=["loki", "elasticsearch", "opensearch"], help="where the log is kept"
+    )
     pqu.add_argument("-r", "--rules", action="append", default=[], help="Sigma rules: file, directory or '-'")
     pqu.add_argument(
         "--under", default="", metavar="FIELD", help="where the event is in what is kept, such as kubernetes.audit"
@@ -10607,15 +10609,18 @@ def _posture_queries(a: argparse.Namespace, fmt: str) -> int:
     from kube_noob import detections, queries, sanitize
     from kube_noob.yamlio import load_documents
 
-    if a.mapping and a.to != "elastic":
-        raise ConfigError("--mapping is what an index of Elasticsearch or OpenSearch says of its fields: --for elastic")
+    if a.mapping and a.to == "loki":
+        raise ConfigError("--mapping is what an index of Elasticsearch or OpenSearch says of its fields")
     if a.to != "loki" and (a.selector or a.window):
         raise ConfigError("--selector and --window belong to a query of Loki: --for loki")
     selector, window = a.selector or queries.SELECTOR, a.window or "5m"
-    if not re.fullmatch(r"\{[^{}]+\}", selector.strip()):
+    one = r'\s*[A-Za-z_]\w*\s*(=~|!~|!=|=)\s*("([^"\\\n]|\\.)*"|`[^`\n]*`)\s*'
+    if not re.fullmatch(rf"\{{{one}(,{one})*\}}", selector.strip(), re.ASCII):
         raise ConfigError("--selector takes the labels of the stream, such as '{log_type=\"audit\"}'")
     if not re.fullmatch(r"[1-9][0-9]{0,4}[smhd]", window):
         raise ConfigError("--window takes a time such as 5m")
+    if window.endswith("s") and int(window[:-1]) < 60:
+        raise ConfigError("--window has to be a minute at least: the alerts are looked at once a minute")
     if not re.fullmatch(r"([A-Za-z_][\w-]*(\.[A-Za-z_][\w-]*)*)?", a.under, re.ASCII):
         raise ConfigError("--under takes the place of the event in what is kept, such as kubernetes.audit")
     target = Path(a.output_dir) if a.output_dir else None

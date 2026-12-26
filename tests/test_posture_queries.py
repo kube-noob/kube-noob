@@ -93,7 +93,7 @@ def found(query: Obj, event: Obj) -> bool:
 def test_the_queries_find_what_the_rules_find() -> None:
     events = [x for t in detections.recordings()[1] for x in t.lines]
     rules, _ = detections.rules(own(), detections._Names({}))
-    asked = queries.report(own(), "elastic")[0]
+    asked = queries.report(own(), "elasticsearch")[0]
     assert asked["verdict"] == "ok" and len(asked["queries"]) == len(rules) == 23
     for r, q in zip(rules, asked["queries"], strict=True):
         want = [bool(r.on(detections._Line(e, whole=True))) for e in events]
@@ -102,7 +102,7 @@ def test_the_queries_find_what_the_rules_find() -> None:
 
 def test_random_rules_are_the_same_or_are_not_written() -> None:
     held = json.loads((ROOT / "tests" / "data" / "sigma_answers.json").read_text(encoding="utf-8"))
-    report, _ = queries.report(files(*(d for d, _ in held["rules"])), "elastic")
+    report, _ = queries.report(files(*(d for d, _ in held["rules"])), "elasticsearch")
     answers = {f"r{i}": a for i, (_, a) in enumerate(held["rules"])}
     for q in report["queries"]:
         assert "".join("1" if found(q["query"], e) else "0" for e in held["events"]) == answers[q["rule"]], q
@@ -122,10 +122,15 @@ def test_random_rules_are_the_same_or_are_not_written() -> None:
     ({"requestURI|cased|contains": r"a?b\*"}, {"wildcard": {"requestURI": {"value": r"*a?b\**"}}}),
     ({"objectRef.name": "*"}, {"exists": {"field": "objectRef.name"}}),
     ({"objectRef.name": None}, {"bool": {"must_not": [{"exists": {"field": "objectRef.name"}}]}}),
-    ({"requestObject.spec.hostPID": True}, {"term": {"requestObject.spec.hostPID": {"value": True}}}),
+    ({"requestObject.spec.hostPID": True},
+     {"term": {"requestObject.spec.hostPID": {"value": "true", "case_insensitive": True}}}),
+    ({"requestObject.spec.x": 1000650000}, {"term": {"requestObject.spec.x": {"value": "1000650000"}}}),
+    ({"responseStatus.code": 403.0}, {"term": {"responseStatus.code": {"value": 403}}}),
+    ({"impersonatedUser|exists": True}, {"exists": {"field": "impersonatedUser.username"}}),
+    ({"requestObject|exists": True}, {"exists": {"field": "requestObject"}}),
 ])  # fmt: skip
 def test_what_is_asked_of_elasticsearch(detection: Any, query: Any) -> None:
-    assert one(detection, "elastic") == query
+    assert one(detection, "elasticsearch") == query
 
 
 @pytest.mark.parametrize(("detection", "why"), [
@@ -134,21 +139,30 @@ def test_what_is_asked_of_elasticsearch(detection: Any, query: Any) -> None:
     ({"user|contains": "x"}, "user holds other fields"), ({"verb": 7}, "is a text, and is asked for 7"),
     ({"responseStatus.code": "4*"}, "is a number to the index"), ({"verb": "gét"}, "letters outside ASCII"),
     ({"requestReceivedTimestamp|startswith": "2026"}, "is a time to the index"),
-    ({"verb|gt": 7}, "more or less than something"),
+    ({"stage|gt": 7}, "more or less than something"), ({"requestObject.spec.x|gt": 7}, "more or less than something"),
+    ({"requestObject.spec.x|exists": True}, "does not tell a field that is not there"),
+    ({"requestObject.spec.x": "*"}, "does not tell a field that is not there"),
+    ({"requestObject.spec.x|contains": "a"}, "finds only a whole value or the start of one"),
+    ({"requestObject.spec.x": "a?"}, "finds only a whole value or the start of one"),
+    ({"annotations|exists": True}, "whether annotations is there"),
+    ({"verb": "a\u200bb"}, "a character that is not seen"),
+    ({"responseStatus.code": "9007199254740993"}, "is a number to the index"),
+    ({"responseStatus.code|lt": float("inf")}, "a number without an end"),
 ])  # fmt: skip
 def test_what_elasticsearch_cannot_be_asked_is_not_written(detection: Any, why: str) -> None:
-    assert why in cannot(detection, "elastic")
+    assert why in cannot(detection, "elasticsearch")
 
 
 def test_the_mapping_has_the_fields_that_are_asked_for() -> None:
     _, out = queries.report(files({"requestURI|contains": "x", "responseStatus.code": 403, "verb": "get",
                                    "requestObject.spec.hostPID": True, "user.groups": "a"}),
-                            "elastic", under="kubernetes.audit")  # fmt: skip
+                            "elasticsearch", under="kubernetes.audit")  # fmt: skip
     top = out["kube-noob-audit-mapping.json"]["mappings"]
     assert top["dynamic"] is False  # an event has more fields than an index takes
     event = top["properties"]["kubernetes"]["properties"]["audit"]["properties"]
     assert event == {
-        "requestObject": {"properties": {"spec": {"properties": {"hostPID": {"type": "boolean"}}}}},
+        # A patch may hold anything anywhere, and one field for each value would refuse the event for it.
+        "requestObject": {"type": "flattened", "ignore_above": 8191, "depth_limit": 1000},
         "requestReceivedTimestamp": {"type": "date"}, "requestURI": {"type": "wildcard"},
         "responseStatus": {"properties": {"code": {"type": "long"}}}, "verb": {"type": "keyword"},
         "user": {"properties": {"groups": {"type": "keyword"}, "username": {"type": "keyword"}}}}  # fmt: skip
@@ -175,14 +189,16 @@ SPEC = {"requestObject": {"properties": {"spec": {"type": "nested", "properties"
     ({"verb": "get"}, {"verb": {"properties": {"x": KEYWORD}}}, "is an object in the index"),
     ({"objectRef.name": "x"}, {"objectRef": {"enabled": False}}, "(enabled: false)"),
     ({"requestObject.spec.hostPID": True}, SPEC, "is nested"),
-    ({"requestObject.kind|endswith": "x"}, {"requestObject": {"type": "flattened"}}, "is flattened"),
+    ({"requestObject.kind": "x"}, {"requestObject": {"type": "flattened", "index": False}}, "(index: false)"),
+    ({"level": "abc"}, {"level": {**KEYWORD, "ignore_above": 2}}, "longer than 2"),
+    ({"verb|cased": "get"}, {"verb": {**KEYWORD, "normalizer": "lowercase"}}, "has a normalizer"),
 ])  # fmt: skip
 def test_an_index_that_hides_a_field(detection: Any, fields: Any, why: str) -> None:
-    report, _ = queries.report(files(detection), "elastic", held=index(**fields))
+    report, _ = queries.report(files(detection), "elasticsearch", held=index(**fields))
     (f,) = report["findings"]
     assert why in f["title"] and "can never fire on this index" in f["title"] and f["severity"] == "high"
     assert queries.exit_code(report) == 1
-    again, _ = queries.report(files(detection), "elastic", held=index(**fields), accepted=[f["acceptAs"]])
+    again, _ = queries.report(files(detection), "elasticsearch", held=index(**fields), accepted=[f["acceptAs"]])
     assert again["verdict"] == "ok"
 
 
@@ -190,31 +206,59 @@ def test_a_part_that_is_hidden_is_less_than_a_rule_that_is() -> None:
     either = {"a": {"verb": "get"}, "b": {"level": "Request"}, "condition": "a or b"}
     but = {"a": {"verb": "get"}, "b": {"level": "Request"}, "condition": "a and not b"}
     for detection in (either, but):
-        report, _ = queries.report(files(detection), "elastic", held=index(verb=KEYWORD))
+        report, _ = queries.report(files(detection), "elasticsearch", held=index(verb=KEYWORD))
         (f,) = report["findings"]
         assert f["severity"] == "medium" and "does not see all that it asks for: level" in f["title"]
 
 
 def test_the_name_that_holds_whole_values_is_taken() -> None:
     text = {"type": "text", "fields": {"raw": {"type": "keyword", "ignore_above": 256}}}
-    held = {**index(requestURI=text), "audit-2": {"mappings": {"properties": {"requestURI": {"type": "wildcard"}}}}}
-    report, _ = queries.report(files({"requestURI|cased|contains": "x"}), "elastic", held=held)
-    asked = [{"wildcard": {name: {"value": "*x*"}}} for name in ("requestURI.raw", "requestURI")]
-    assert report["queries"][0]["query"] == {"bool": {"should": asked, "minimum_should_match": 1}}
+    held = index(requestURI=text)
+    report, _ = queries.report(files({"requestURI|cased|contains": "x"}), "elasticsearch", held=held)
+    assert report["queries"][0]["query"] == {"wildcard": {"requestURI.raw": {"value": "*x*"}}}
     (f,) = report["findings"]
     assert f["id"] == "long-values" and "a requestURI longer than 256 characters is not in the index" in f["title"]
 
 
+def test_a_length_that_matters_is_the_callers_to_choose() -> None:
+    def said(detection: Any, **kept: Any) -> list[str]:
+        return [f["id"] for f in queries.report(files(detection), "elasticsearch", held=index(**kept))[0]["findings"]]
+
+    short = {**KEYWORD, "ignore_above": 256}
+    assert said({"userAgent": "curl"}, userAgent=short) == []  # a longer one is another one
+    assert said({"userAgent|startswith": "curl"}, userAgent=short) == ["long-values"]
+    assert said({"requestURI|re": "x", "verb": "get"}, requestURI=short, verb=KEYWORD) == []  # it is not written
+    assert said({"userAgent": "curl"}, userAgent=KEYWORD) == ["refused-events"]
+    assert said({"userAgent": "curl"}, userAgent={"type": "wildcard"}) == []
+    assert said({"requestObject.a": "x"}, requestObject={"type": "flattened"}) == ["refused-events"]
+    assert said({"verb": "get"}, verb=KEYWORD, x={"dynamic": "strict"}) == ["refused-events"]
+
+
+def test_indexes_that_keep_a_field_in_two_ways_are_asked_one_at_a_time() -> None:
+    held = {"a": index(verb=KEYWORD)["audit-1"], "b": index(verb={"type": "text", "fields": {"k": KEYWORD}})["audit-1"]}
+    assert "do not keep in one way" in cannot({"verb": "get"}, "elasticsearch", held=held)
+    held["b"] = held["a"]
+    assert one({"verb|cased": "get"}, "elasticsearch", held=held) == {"term": {"verb": {"value": "get"}}}
+
+
+def test_a_name_with_dots_in_the_mapping_and_a_field_that_a_script_makes() -> None:
+    held: Obj = {"mappings": {"dynamic": False, "properties": {"objectRef.name": {"type": "wildcard"}}}}
+    assert queries.report(files({"objectRef.name": "x"}), "elasticsearch", held=held)[0]["verdict"] == "ok"
+    held["mappings"]["runtime"] = {"objectRef.name": {"type": "keyword"}}
+    report, _ = queries.report(files({"objectRef.name": "x"}), "elasticsearch", held=held)
+    assert "is a runtime field" in report["findings"][0]["title"]
+
+
 def test_an_alias_is_followed_and_a_ring_of_them_ends() -> None:
     fields = {"verb": {"type": "alias", "path": "action"}, "action": KEYWORD}
-    assert queries.report(files({"verb": "get"}), "elastic", held=index(**fields))[0]["verdict"] == "ok"
+    assert queries.report(files({"verb": "get"}), "elasticsearch", held=index(**fields))[0]["verdict"] == "ok"
     ring = {"verb": {"type": "alias", "path": "verb"}}
-    assert queries.report(files({"verb": "get"}), "elastic", held=index(**ring))[0]["verdict"] == "at-risk"
+    assert queries.report(files({"verb": "get"}), "elasticsearch", held=index(**ring))[0]["verdict"] == "at-risk"
 
 
 def test_a_field_that_the_index_has_not_seen_is_not_known() -> None:
     held = {"audit": {"mappings": {"properties": {"level": KEYWORD}}}}
-    report, _ = queries.report(files({"verb": "get"}), "elastic", held=held)
+    report, _ = queries.report(files({"verb": "get"}), "elasticsearch", held=held)
     assert report["findings"] == [] and "has not seen verb yet" in report["notDetermined"][0]["what"]
     assert queries.exit_code(report) == 5
 
@@ -222,17 +266,17 @@ def test_a_field_that_the_index_has_not_seen_is_not_known() -> None:
 def test_the_types_of_an_index_are_asked_as_they_are() -> None:
     held = index(requestObject={"properties": {"a": {"type": "boolean"}, "b": {"type": "long"}, "c": {"type": "ip"}}})
     ask = {"requestObject.a": "true", "requestObject.b": "80", "requestObject.c": "10.0.0.1"}
-    assert one(ask, "elastic", held=held) == {"bool": {"filter": [
+    assert one(ask, "elasticsearch", held=held) == {"bool": {"filter": [
         {"term": {"requestObject.a": {"value": True}}}, {"term": {"requestObject.b": {"value": 80}}},
         {"term": {"requestObject.c": {"value": "10.0.0.1"}}}]}}  # fmt: skip
     for path, value, why in (("a", "yes", "true or false"), ("b", "8*", "a number"), ("c", "10.*", "an address")):
-        assert why in cannot({f"requestObject.{path}": value}, "elastic", held=held)
+        assert why in cannot({f"requestObject.{path}": value}, "elasticsearch", held=held)
 
 
 @pytest.mark.parametrize("held", [[], {}, {"a": {"settings": {}}}, {"a": 7}])
 def test_what_is_no_mapping_is_refused(held: Any) -> None:
     with pytest.raises(ConfigError, match="no mapping in it"):
-        queries.report(own(), "elastic", held=held)
+        queries.report(own(), "elasticsearch", held=held)
 
 
 # ------------------------------------------------------------------------------------------------- Loki
@@ -249,9 +293,9 @@ def stages(query: str) -> list[str]:
     ({"requestURI|cased": "a.b*"}, r"kn_requestURI=~`(?s)^(?:a\.b.*)$`"),
     ({"responseStatus.code": 403}, "kn_responseStatus_code=~`(?s)^(?:403)$`"),
     ({"responseStatus.code|gte": 400}, '(kn_responseStatus_code!="" and kn_responseStatus_code >= 400)'),
-    ({"verb|re|i": "^g"}, "kn_verb=~`^(?s:.*)(?i:^g)(?s:.*)$`"),
+    ({"verb|re|i": "^g"}, "kn_verb=~`^(?s:.*)(?i-s:^g)(?s:.*)$`"),
     ({"verb": ""}, '(kn_verb!="" and kn_verb=~`(?s)^(?:)$`)'),
-    ({"userAgent|cased": "a`\n"}, r"kn_userAgent=~`(?s)^(?:a\x{60}\x{a})$`"),
+    ({"userAgent|cased": "a`é"}, r"kn_userAgent=~`(?s)^(?:a\x{60}\x{e9})$`"),
 ])  # fmt: skip
 def test_what_is_asked_of_loki(detection: Any, stage: str) -> None:
     assert stage in stages(one(detection))
@@ -267,16 +311,48 @@ def test_loki_has_no_not_so_it_is_taken_down_to_each_test() -> None:
 def test_each_value_of_a_list_is_held_to_the_whole_pattern() -> None:
     query = one({"user.groups|cased": ["a?b*", ""]})
     inside = r"[^\x02\x03]"
-    assert rf"kn_user_groups=~`(?s)^(?:.*\x02(?:a{inside}b{inside}*)\x03.*|.*\x02(?:)\x03.*)$`" in stages(query)
+    assert rf"kn_all=~`(?s)^(?:.*\x020:(?:a{inside}b{inside}*)\x03.*|.*\x020:(?:)\x03.*)$`" in stages(query)
     # A value with a mark in it would end before its end, so the marks are taken out of it.
-    assert r'{{regexReplaceAll "[\x02\x03]" . "\x01"}}' in query
+    assert r'{{regexReplaceAll "[\x02\x03]" (printf "%v" .) "\x01"}}' in query
+
+
+def test_a_key_with_dots_is_looked_for_as_one() -> None:
+    query = one({"requestObject.spec.containers.resources.limits.nvidia.com/gpu": 1})
+    assert '(index . "nvidia.com/gpu")' in query and '(index . "limits")' in query
+    # Kubernetes names the fields of a pod itself, and none of them has a dot.
+    assert '(index . "spec.containers")' not in one({"requestObject.spec.containers.image": "x"})
+    assert '(index . "requests.cpu")' in one({"requestObject.spec.hard.requests.cpu": "1"})
+
+
+def test_the_queries_that_come_along_fit_into_loki_2() -> None:
+    _, out = queries.report(own(), "loki", window="60m")
+    assert all(len(r["expr"]) < 5120 for r in out["kube-noob-audit-rules.yaml"]["groups"][0]["rules"])
+
+
+def test_true_is_not_one() -> None:
+    for value in ([1, True], [True, 1]):
+        query = one({"requestObject.spec.x": value})
+        assert "0:(?:1)" in query and "0:(?:true)" in query
+
+
+def test_no_word_is_taken_from_what_a_patch_says() -> None:
+    # The API server keeps a patch as it was sent, and `\u0063luster-admin` is cluster-admin.
+    assert "|~" not in one({"requestObject.roleRef.name": "cluster-admin"})
+
+
+def test_a_title_is_no_template() -> None:
+    held = files({"verb": "get"})
+    held[0][1][0].data.update(title="a {{ if", level="{{x}}")
+    (r,) = queries.report(held, "loki")[1]["kube-noob-audit-rules.yaml"]["groups"][0]["rules"]
+    assert r["annotations"]["summary"] == 'a {{"{{"}} if' and r["labels"]["severity"] == '{{"{{"}}x}}'
+    assert r["labels"]["rule"] == "r0"
 
 
 def test_the_cheap_stages_come_first() -> None:
     query = one({"objectRef.resource": "clusterrolebindings", "requestObject.roleRef.name": "cluster-admin"})
     assert query.startswith('{log_type="audit"} |~ `(?i)clusterrolebindings` | json ')
-    order = [query.index(x) for x in ("kn_objectRef_resource=~", "json kn_o0=`requestObject`", "label_format",
-                                      "kn_requestObject_roleRef_name=~", '__error__=""', "| drop kn_o0")]  # fmt: skip
+    order = [query.index(x) for x in ("kn_objectRef_resource=~", "label_format kn_all=", "kn_all=~", '__error__=""',
+                                      "| drop kn_all")]  # fmt: skip
     assert order == sorted(order)
     # The API server writes `&` in another way, and a word of a test that may be left out is not in every line.
     assert "|~" not in one({"requestURI|contains": "a&b&c"}) and "|~" not in one({"verb": ["create", "delete"]})
@@ -285,12 +361,14 @@ def test_the_cheap_stages_come_first() -> None:
 def test_an_event_that_is_kept_inside_something() -> None:
     query = one({"user.extra.example.com/x": "1", "verb": "get"}, under="kubernetes.audit", selector='{a="b"}')
     assert query.startswith('{a="b"} | json kn_verb=`kubernetes.audit.verb`, kn_user=`kubernetes.audit.user.username`')
-    assert 'kubernetes.audit.user.extra["example.com/x"]' in query
+    assert '(index . "example.com/x")' in query and '(index . "kubernetes")' in query
+    assert 'kubernetes.audit.annotations["a.b/c"]' in one({"annotations.a.b/c": "x"}, under="kubernetes.audit")
 
 
 @pytest.mark.parametrize(("detection", "why"), [
     ({"user.groups|re": "^g"}, "which may be a list"), ({"requestObject.spec.x|gt": 1}, "may be a list"),
-    ({"verb|re": "a`"}, "a backtick"), ({"annotations.a\"b": "x"}, "a field by the name"),
+    ({"verb|re": "a`"}, "a backtick"), ({"verb|re": r"\Qa"}, "with \\Q"),
+    ({"annotations.a\"b": "x"}, "a field by the name"),
     ({"requestObject.metadata.labels.a\"b": "x"}, "a field by the name"),
 ])  # fmt: skip
 def test_what_loki_cannot_be_asked_is_not_written(detection: Any, why: str) -> None:
@@ -330,11 +408,11 @@ def run(capsys: pytest.CaptureFixture[str], *words: str) -> tuple[int, str, str]
 
 def test_the_command_writes_the_files(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     to = tmp_path / "out"
-    code, out, _ = run(capsys, "--for", "elastic", "--output-dir", str(to))
-    assert code == 0 and "23 rules written for Elasticsearch and OpenSearch" in out and "written into" in out
+    code, out, _ = run(capsys, "--for", "elasticsearch", "--output-dir", str(to))
+    assert code == 0 and "23 rules written for Elasticsearch\n" in out and "written into" in out
     assert {p.name for p in to.iterdir()} == {"kube-noob-audit-queries.json", "kube-noob-audit-mapping.json"}
     assert len(json.loads((to / "kube-noob-audit-queries.json").read_text())) == 23
-    assert run(capsys, "--for", "elastic", "--output-dir", str(to))[0] == 2  # it is not empty
+    assert run(capsys, "--for", "elasticsearch", "--output-dir", str(to))[0] == 2  # it is not empty
     code, out, _ = run(capsys, "--for", "loki", "--format", "json")
     assert code == 0 and json.loads(out)["written"] == [] and len(json.loads(out)["queries"]) == 23
 
@@ -342,15 +420,16 @@ def test_the_command_writes_the_files(tmp_path: Path, capsys: pytest.CaptureFixt
 def test_the_command_reads_a_mapping(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     held = tmp_path / "mapping.json"
     held.write_text(json.dumps(index(verb={"type": "text"})))
-    code, out, _ = run(capsys, "--for", "elastic", "--mapping", str(held))
+    code, out, _ = run(capsys, "--for", "elasticsearch", "--mapping", str(held))
     assert code == 1 and "HIGH Somebody asks what an account may do can never fire on this index: verb" in out
     held.write_text("{}")
-    assert run(capsys, "--for", "elastic", "--mapping", str(held))[0] == 2
+    assert run(capsys, "--for", "elasticsearch", "--mapping", str(held))[0] == 2
 
 
 @pytest.mark.parametrize("words", [
-    ("--for", "loki", "--mapping", "x"), ("--for", "elastic", "--window", "5m"), ("--for", "loki", "--window", "soon"),
-    ("--for", "elastic", "--selector", "{a=\"b\"}"), ("--for", "loki", "--selector", "audit"),
+    ("--for", "loki", "--mapping", "x"), ("--for", "opensearch", "--window", "5m"), ("--for", "loki", "--window", "x"),
+    ("--for", "loki", "--window", "30s"), ("--for", "loki", "--selector", "{a=b}"),
+    ("--for", "elasticsearch", "--selector", "{a=\"b\"}"), ("--for", "loki", "--selector", "audit"),
     ("--for", "loki", "--under", "a b"), ("--for", "loki", "--selector", '{a="b"} | json {x}'),
 ])  # fmt: skip
 def test_what_the_command_does_not_take(words: tuple[str, ...], capsys: pytest.CaptureFixture[str]) -> None:

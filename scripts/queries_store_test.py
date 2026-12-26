@@ -6,7 +6,8 @@ written. The alerts are given to Loki's own ruler, which has to fire every one. 
 an index as it comes about when nobody gives it a mapping, and what they miss there has to be what `--mapping` said.
 
     python scripts/queries_store_test.py loki grafana/loki:3.5.0
-    python scripts/queries_store_test.py elastic IMAGE
+    python scripts/queries_store_test.py elasticsearch IMAGE
+    python scripts/queries_store_test.py opensearch IMAGE
 """
 
 from __future__ import annotations
@@ -75,30 +76,56 @@ def close() -> list[Obj]:
     for r in found:
         hit = next(e for e in events if r.on(detections._Line(e, whole=True)))
         for path in sorted({str(x[1]) for x in queries._leaves(r.part.tree)} if r.part else ()):
-            for turn in (lambda v: f"x{v}", lambda v: f"{v}x", lambda v: f"{v}/x", str.upper, lambda v: f"\x03{v}"):
+            for turn in (
+                lambda v: f"x{v}",
+                lambda v: f"{v}x",
+                lambda v: f"{v}/x",
+                str.upper,
+                lambda v: f"\x03{v}",
+                lambda v: v + '"\\',
+            ):
                 new = json.loads(json.dumps(hit))
-                if change(new, queries._steps(path), turn):
+                if change(new, path.split("."), turn):
                     out.append(new)
     way = next(e for e in events if "serviceaccount%2Ftoken" in e["requestURI"])
     return [*out, {**way, "requestURI": way["requestURI"].replace("command=", f"command={'%20' * 200}", 1)}]
 
 
+def escaped(event: Obj) -> str:
+    """An event with every letter of the object of the request written as a number, as whoever sends a patch may."""
+
+    def low(v: Any) -> str:
+        if isinstance(v, dict):
+            return "{" + ",".join(f"{low(k)}:{low(x)}" for k, x in v.items()) + "}"
+        if isinstance(v, list):
+            return "[" + ",".join(map(low, v)) + "]"
+        if not isinstance(v, str):
+            return json.dumps(v)
+        return (
+            '"' + "".join(f"\\u{ord(c):04x}" if c.isalpha() and c.isascii() else json.dumps(c)[1:-1] for c in v) + '"'
+        )
+
+    return "{" + ",".join(f"{json.dumps(k)}:{low(v) if k == 'requestObject' else json.dumps(v)}"
+                          for k, v in event.items()) + "}"  # fmt: skip
+
+
 def change(at: Any, steps: list[str], turn: Any) -> bool:
-    """Changes each text at a path, through lists."""
+    """Changes each text at a path, through lists and through keys with dots in them."""
     if isinstance(at, list):
         return True in [change(x, steps, turn) for x in at]  # every one, and not only the first
-    if not isinstance(at, dict) or steps[0] not in at:
+    if not isinstance(at, dict):
         return False
-    here = at[steps[0]]
-    if len(steps) > 1:
-        return change(here, steps[1:], turn)
-    if isinstance(here, str):
-        at[steps[0]] = turn(here)
-    elif isinstance(here, list) and all(isinstance(x, str) for x in here):
-        at[steps[0]] = [turn(x) for x in here]
-    else:
-        return False
-    return True
+    done = False
+    for i in range(1, len(steps) + 1):
+        key = ".".join(steps[:i])
+        here = at.get(key)
+        if here is not None and i < len(steps):
+            done = change(here, steps[i:], turn) or done
+        elif isinstance(here, str):
+            at[key], done = turn(here), True
+        elif isinstance(here, list) and here and all(isinstance(x, str) for x in here):
+            at[key], done = [turn(x) for x in here], True
+    return done
 
 
 def without_empty(event: Obj) -> Obj:
@@ -146,13 +173,15 @@ def loki(image: str) -> None:
         docker("run", "-d", "--name", "store", "-p", "3100:3100", "-v", f"{tmp}:/loki/rules:ro", image,
                "-config.file=/etc/loki/local-config.yaml")  # fmt: skip
         wait(f"{base}/ready", "ready")
-        nearly = queries.report(own(), "loki", selector='{log_type="close"}')[0]
-        sets = {"audit": (own(), recorded(), report), "close": (own(), close(), nearly)}
+        sets = {"audit": (own(), recorded(), report)}
+        for name, events in (("close", close()), ("escaped", [x for x in recorded() if "requestObject" in x])):
+            sets[name] = (own(), events, queries.report(own(), "loki", selector=f'{{log_type="{name}"}}')[0])
         events, files_ = random_rules()
         sets["random"] = (files_, events, queries.report(files_, "loki", selector='{log_type="random"}')[0])
         for name, (_, lines, _) in sets.items():
             for i in range(0, len(lines), 200):
-                values = [[str(now + i + n), json.dumps(x, separators=(",", ":"), ensure_ascii=False)]
+                values = [[str(now + i + n), escaped(x) if name == "escaped" else
+                           json.dumps(x, separators=(",", ":"), ensure_ascii=False)]
                           for n, x in enumerate(lines[i : i + 200])]  # fmt: skip
                 call(f"{base}/loki/api/v1/push",
                      json.dumps({"streams": [{"stream": {"log_type": name}, "values": values}]}))  # fmt: skip
@@ -231,9 +260,37 @@ def run(base: str, index: str, files: list[tuple[str, Any]], events: list[Obj], 
           f"{missed} miss some as --mapping says; not written: {len(said['notDetermined'])}")  # fmt: skip
 
 
-def elastic(image: str) -> None:
+def hostile(event: Obj) -> dict[str, str]:
+    """Events that whoever sends a patch can have written, each with something that an index may refuse."""
+    out = {}
+    deep: Any = "x"
+    for _ in range(60):
+        deep = {"a": deep}
+    for name, held in {
+        "a number for a text": {"roleRef": {"name": 7}}, "an object for a text": {"roleRef": {"name": {"a": 1}}},
+        "a text for true": {"spec": {"containers": [{"securityContext": {"privileged": "no"}}]}},
+        "a long text": {"roleRef": {"name": "x" * 40000}}, "a deep object": deep,
+        "a list for the object": [{"op": "add", "path": "/a", "value": {"b": 1}}],
+        "a long address": None,
+    }.items():  # fmt: skip
+        out[name] = json.dumps({**event, "requestObject": held} if held else
+                               {**event, "requestURI": f"{event['requestURI']}?x={'y' * 40000}"})  # fmt: skip
+    out["a key twice"] = json.dumps({**event, "requestObject": {"a": 1, "b": 2}}).replace('"b": 2', '"a": 2')
+    return out
+
+
+def lone(base: str, index: str, text: str) -> str:
+    """What an index says of one event: nothing, or why it is refused."""
+    try:
+        call(f"{base}/{index}/_doc", text)
+    except RuntimeError as exc:
+        return str(exc)
+    return ""
+
+
+def elastic(image: str, store: str) -> None:
     base = "http://127.0.0.1:9200"
-    if "opensearch" in image:
+    if store == "opensearch":
         settings = {"DISABLE_SECURITY_PLUGIN": "true", "DISABLE_INSTALL_DEMO_CONFIG": "true",
                     "OPENSEARCH_JAVA_OPTS": "-Xms1g -Xmx1g"}  # fmt: skip
     else:
@@ -244,30 +301,36 @@ def elastic(image: str) -> None:
     version = call(base)["version"]
     print(version.get("distribution", "elasticsearch"), version["number"])
     events = [*recorded(), *close()]
-    rules, files = own(), queries.report(own(), "elastic")
+    rules, files = own(), queries.report(own(), store)
     took = fill(base, "offered", events, files[1]["kube-noob-audit-mapping.json"])
     if len(took) != len(events):
         problems.append(f"the mapping that is offered takes {len(took)} of {len(events)} events")
     run(base, "offered", rules, events, took, files[0])
+    patch = next(e for e in events if e["verb"] == "patch" and "requestObject" in e)
+    for what, event in hostile(patch).items():
+        why = lone(base, "offered", event)
+        print(f"  {what}: {'refused: ' + why[:300] if why else 'taken'}")
+        if why and what != "a key twice" and not (store == "opensearch" and what == "a long text"):
+            problems.append(f"the mapping that is offered refuses {what}")
 
     # In another place, as the shippers of some products have it.
-    said, out = queries.report(rules, "elastic", under="kubernetes.audit")
+    said, out = queries.report(rules, store, under="kubernetes.audit")
     took = fill(base, "under", events, out["kube-noob-audit-mapping.json"], "kubernetes.audit")
     run(base, "under", rules, events, took, said)
 
-    # The objects as one flat field each.
-    flat = "flat_object" if version.get("distribution") == "opensearch" else "flattened"
+    # The objects as one flat field each, and the event itself as ordinary texts.
+    flat = "flat_object" if store == "opensearch" else "flattened"
     keyword = {"type": "keyword"}
     names = {"dynamic_templates": [{"s": {"match_mapping_type": "string", "mapping": keyword}}],
              "properties": {"requestObject": {"type": flat}, "responseObject": {"type": flat}}}  # fmt: skip
     took = fill(base, "flat", events, {"mappings": names})
     held = call(f"{base}/flat/_mapping")
-    run(base, "flat", rules, events, took, queries.report(rules, "elastic", held=held)[0])
+    run(base, "flat", rules, events, took, queries.report(rules, store, held=held)[0])
 
     # No mapping at all.
     took = fill(base, "nobody", events, {"settings": {"index.mapping.total_fields.limit": 20000}})
     held = call(f"{base}/nobody/_mapping")
-    said = queries.report(rules, "elastic", held=held)[0]
+    said = queries.report(rules, store, held=held)[0]
     for f in said["findings"]:
         print(f"  {f['severity']}: {f['title']}")
     for x in said["notDetermined"]:
@@ -278,7 +341,7 @@ def elastic(image: str) -> None:
     run(base, "nobody", rules, events, took, said, {n for n, fields in asks.items() if fields & long})
 
     events, files_ = random_rules()
-    said, out = queries.report(files_, "elastic")
+    said, out = queries.report(files_, store)
     took = fill(base, "random", events, out["kube-noob-audit-mapping.json"])
     run(base, "random", files_, events, took, said)
 
@@ -286,7 +349,7 @@ def elastic(image: str) -> None:
 if __name__ == "__main__":
     kind, image = sys.argv[1:]
     try:
-        {"loki": loki, "elastic": elastic}[kind](image)
+        loki(image) if kind == "loki" else elastic(image, kind)
     finally:
         subprocess.run([DOCKER, "logs", "--tail", "25", "store"], check=False)
     print(docker("image", "inspect", "--format", "{{index .RepoDigests 0}}", image))

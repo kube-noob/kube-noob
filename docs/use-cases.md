@@ -2306,9 +2306,9 @@ hold that to the reference implementation, pySigma.
 A rule in a file watches nothing. This writes it in the language of the store that holds your audit log:
 
 ```bash
-kube-noob posture queries --for loki --output-dir alerts           # alerts for the ruler of Loki
-kube-noob posture queries --for elastic --output-dir queries       # Elasticsearch and OpenSearch, with a mapping
-kube-noob posture queries --for elastic --mapping mapping.json     # can they fire on the index you have
+kube-noob posture queries --for loki --output-dir alerts               # alerts for the ruler of Loki
+kube-noob posture queries --for elasticsearch --output-dir queries     # or opensearch: queries, and a mapping for them
+kube-noob posture queries --for elasticsearch --mapping mapping.json   # can they fire on the index you have
 ```
 
 ```text
@@ -2323,8 +2323,10 @@ MEDIUM a requestURI longer than 256 characters is not in the index (ignore_above
 - `mapping.json` is what `GET INDEX/_mapping` answers. Elasticsearch gives a text without a mapping an exact copy of at most
   256 characters. A longer one is left out of it and nothing says so, so an attacker who puts blanks into his command is not
   found by a rule that asks for the address of the request. CI shows this on a real Elasticsearch.
-- The mapping that it writes keeps the fields that the rules ask for, each as the type it has to be, and leaves the rest of
-  an event in its source: the objects of all kinds together have more fields than an index takes.
+- The mapping that it writes keeps the fields that the rules ask for and leaves the rest of an event in its source. The
+  object of a request is one field in it: whoever sends a patch can put anything anywhere into it, and an index that has a
+  type for each value refuses the whole event. An event with one key twice is refused all the same, so let your shipper
+  tell you what the index refuses.
 - `--under kubernetes.audit` is for a shipper that puts the event inside a field, and `--selector '{job="audit"}'` for the
   labels that your stream has in Loki. The default is `{log_type="audit"}`, as OpenShift's logging names it.
 - What a store cannot be asked in the same meaning is not written, and named with the reason: a search word without a field,
