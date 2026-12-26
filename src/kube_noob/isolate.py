@@ -1161,7 +1161,7 @@ def _steps(
 def _plain(policy: Obj) -> Obj:
     """A policy of the export as it can be applied again."""
     meta = policy["metadata"]
-    notes = {k: v for k, v in (meta.get("annotations") or {}).items() if str(k).startswith("kube-noob.io/")}
+    notes = {k: v for k, v in (meta.get("annotations") or {}).items() if str(k).partition("/")[0] == "kube-noob.io"}
     held = {"name": meta["name"], "namespace": meta["namespace"], "annotations": notes}
     return {"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": held, "spec": policy["spec"]}
 
