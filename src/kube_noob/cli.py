@@ -4819,6 +4819,37 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         help="one that is meant to be so, exactly as the report prints it: shown and not counted; repeat",
     )
 
+    pqu = posub.add_parser(
+        "queries",
+        help="Rules for the audit log as queries for Loki, Elasticsearch and OpenSearch",
+        description="Writes Sigma rules for the Kubernetes audit log in the language of the store that holds the log: "
+        "alerts for the ruler of Loki, or queries for Elasticsearch and OpenSearch with the mapping they need. Without "
+        "-r it takes the rules that come with kube-noob, one for each recorded attack. CI puts the recordings into "
+        "each of the three and holds every query to finding what the rule finds. With --mapping it reads what "
+        "GET INDEX/_mapping answers, and says which rule cannot fire on that index: a field that is cut into words, "
+        "or a value that is too long and was left out of the index without a word. Offline. Exit codes: 0 every rule "
+        "is written, 1 one can never fire or the index hides something from it, 2 a usage error, 4 refused, 5 a rule "
+        "is not written or something is not known. Example: kube-noob posture queries --for loki --output-dir alerts",
+    )
+    pqu.add_argument("--for", dest="to", required=True, choices=["loki", "elastic"], help="where the log is kept")
+    pqu.add_argument("-r", "--rules", action="append", default=[], help="Sigma rules: file, directory or '-'")
+    pqu.add_argument(
+        "--under", default="", metavar="FIELD", help="where the event is in what is kept, such as kubernetes.audit"
+    )
+    pqu.add_argument(
+        "--selector", default="", metavar="LABELS", help='the stream of the log in Loki (default: {log_type="audit"})'
+    )
+    pqu.add_argument("--window", default="", metavar="TIME", help="the time an alert of Loki looks back (default: 5m)")
+    pqu.add_argument("--mapping", default="", metavar="FILE", help="what GET INDEX/_mapping answers, as JSON")
+    pqu.add_argument("--output-dir", default="", metavar="DIR", help="write the files into this new or empty folder")
+    pqu.add_argument(
+        "--accept",
+        action="append",
+        default=[],
+        metavar="ID",
+        help="one that is meant to be so, exactly as the report prints it: shown and not counted; repeat",
+    )
+
     psc = posub.add_parser(
         "seccomp",
         help="What a seccomp profile lets through, as containerd and CRI-O read it",
@@ -10571,6 +10602,43 @@ def _posture_detections(a: argparse.Namespace, fmt: str) -> int:
     return detections.exit_code(report)
 
 
+def _posture_queries(a: argparse.Namespace, fmt: str) -> int:
+    """`kube-noob posture queries` (G684)."""
+    from kube_noob import detections, queries, sanitize
+    from kube_noob.yamlio import load_documents
+
+    if a.mapping and a.to != "elastic":
+        raise ConfigError("--mapping is what an index of Elasticsearch or OpenSearch says of its fields: --for elastic")
+    if a.to != "loki" and (a.selector or a.window):
+        raise ConfigError("--selector and --window belong to a query of Loki: --for loki")
+    selector, window = a.selector or queries.SELECTOR, a.window or "5m"
+    if not re.fullmatch(r"\{[^{}]+\}", selector.strip()):
+        raise ConfigError("--selector takes the labels of the stream, such as '{log_type=\"audit\"}'")
+    if not re.fullmatch(r"[1-9][0-9]{0,4}[smhd]", window):
+        raise ConfigError("--window takes a time such as 5m")
+    if not re.fullmatch(r"([A-Za-z_][\w-]*(\.[A-Za-z_][\w-]*)*)?", a.under, re.ASCII):
+        raise ConfigError("--under takes the place of the event in what is kept, such as kubernetes.audit")
+    target = Path(a.output_dir) if a.output_dir else None
+    if target is not None and target.exists() and (not target.is_dir() or any(target.iterdir())):
+        raise ConfigError(f"--output-dir takes a new or an empty folder: {target}")
+    given = _yaml_files(a.rules) if a.rules else [("rules.yml", detections.own_rules())]
+    held = sanitize.loads_bounded(_read(a.mapping)) if a.mapping else None
+    files = [(name, load_documents(text)) for name, text in given]
+    report, out = queries.report(files, a.to, a.under, selector.strip(), window, held, a.accept)
+    report["written"] = []
+    if target is not None and out:
+        target.mkdir(parents=True, exist_ok=True)
+        for name, what in out.items():
+            (target / name).write_text(queries.body(name, what), encoding="utf-8", errors="replace")
+        report["written"] = [str(target / name) for name in out]
+    if a.format == "text":
+        said = queries.text(report)
+        _tprint(said + (f"\nwritten into {target}: {', '.join(out)}" if report["written"] else ""))
+    else:
+        _emit(report, fmt)
+    return queries.exit_code(report)
+
+
 def _posture_left_behind(a: argparse.Namespace, fmt: str) -> int:
     """`kube-noob posture left-behind` (G682)."""
     from kube_noob import leftbehind, tokens
@@ -10723,6 +10791,7 @@ def _posture(a: argparse.Namespace, s: Settings, fmt: str) -> int:
         "rights": _posture_rights,
         "unguarded": _posture_unguarded,
         "detections": _posture_detections,
+        "queries": _posture_queries,
         "first-seen": _posture_first_seen,
         "left-behind": _posture_left_behind,
         "seccomp": _posture_seccomp,

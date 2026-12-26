@@ -1,0 +1,47 @@
+name: queries
+
+# `posture queries` (G684) against the stores it writes for: the recorded attacks go into a real Loki, Elasticsearch and
+# OpenSearch, and each query has to find the events that the rule finds.
+on:
+  push:
+    paths:
+      - "src/kube_noob/queries.py"
+      - "src/kube_noob/detections.py"
+      - "src/kube_noob/data/recordings/**"
+      - "scripts/queries_store_test.py"
+      - ".github/workflows/queries.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: queries-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  store:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {kind: loki, image: "docker.io/grafana/loki:2.9.8"}
+          - {kind: loki, image: "docker.io/grafana/loki:3.5.0"}
+          - {kind: elastic, image: "docker.elastic.co/elasticsearch/elasticsearch:8.17.0"}
+          - {kind: elastic, image: "docker.elastic.co/elasticsearch/elasticsearch:9.0.0"}
+          - {kind: elastic, image: "docker.io/opensearchproject/opensearch:2.17.0"}
+          - {kind: elastic, image: "docker.io/opensearchproject/opensearch:3.0.0"}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: pip install -e .
+      - run: python scripts/queries_store_test.py "$KIND" "$IMAGE"
+        env:
+          KIND: ${{ matrix.kind }}
+          IMAGE: ${{ matrix.image }}
