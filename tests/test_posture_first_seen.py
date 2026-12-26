@@ -220,6 +220,11 @@ def test_what_the_table_does_not_judge_is_named(event: tuple[str, ...]) -> None:
     assert f"{what} (2 accounts)" in firstseen.text(more)
 
 
+def test_a_group_that_only_ends_like_another_is_not_of_it() -> None:
+    for kind in ("things.mykyverno.io", "things.notargoproj.io", "things.myvelero.io"):
+        assert said(USUAL, [ev("create", kind, "shop", "a", day=20)])["otherNew"] == {CI: [f"create {kind} in shop"]}
+
+
 def test_a_dry_run_changes_nothing() -> None:
     uri = {"requestURI": "/api/v1/namespaces/shop/pods?dryRun=All"}
     assert news(USUAL, [ev("create", "pods", "shop", day=20, **uri)]) == []

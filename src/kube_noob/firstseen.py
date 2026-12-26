@@ -160,6 +160,11 @@ def _special(ns: str) -> bool:
     return _is_system(ns) or "/" in ns or ns in _GUARDED
 
 
+def _is_of(group: str, names: tuple[str, ...]) -> bool:
+    """Whether an API group is one of these, or below one: constraints.gatekeeper.sh is of gatekeeper.sh."""
+    return any(group == n or group.endswith(f".{n}") for n in names)
+
+
 def _weigh(deed: Deed, ns: str) -> tuple[str, str] | None:
     """How much a deed is worth to an attacker and for what, or None where it is not in the table."""
     act, kind, sub = deed
@@ -167,7 +172,7 @@ def _weigh(deed: Deed, ns: str) -> tuple[str, str] | None:
     if act == _TRIED or kind.startswith("/"):
         return None
     if act == _CONNECT:
-        if group.endswith("kubevirt.io"):
+        if _is_of(group, ("kubevirt.io",)):
             return "high", "takes over the console of a virtual machine"
         return {
             "pods/exec": ("high", "runs a command in a container"),
@@ -207,17 +212,17 @@ def _weigh(deed: Deed, ns: str) -> tuple[str, str] | None:
         return None
     if group in _GRANTS:
         return "high", "changes who may do what"
-    if group.endswith(_GUARDS) or kind in _TRACING:
+    if _is_of(group, _GUARDS) or kind in _TRACING:
         return "high", "changes what guards the cluster or how it is set up"
     if _NETWORK.match(kind):
         return "medium", "changes which connections are let through"
     if resource == "events" and removes:
         return "high", "removes traces"
-    if group.endswith(_COPIES):
+    if _is_of(group, _COPIES):
         return "medium", "removes a copy" if removes else "copies or brings back what is stored"
     if act == "deletecollection" or (removes and kind in {"namespaces", "persistentvolumeclaims", "persistentvolumes"}):
         return "medium", "removes what may not come back"
-    if group.endswith(_DELEGATES):
+    if _is_of(group, _DELEGATES):
         return None if removes else ("medium", "has a controller run or grant something with its own rights")
     if kind == "configmaps" and _special(ns):
         return "high", "changes the settings of a guard or a part of the cluster"
