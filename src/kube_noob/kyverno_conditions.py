@@ -156,7 +156,7 @@ def _allowed(content: str, world: World) -> bool:
     """Whether Kyverno's check of a policy takes a variable: it names something Kyverno knows, or an entry of the
     rule's context."""
     said = content.strip().replace('"', "")
-    if kj._ALLOWED.search(said) is not None:
+    if kj._ALLOWED.search(said) is not None or ("target" in world.bound and "target." in said):
         return True
     for name in world.entries:
         if name in world.unknown:

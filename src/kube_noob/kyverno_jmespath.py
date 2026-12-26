@@ -402,6 +402,9 @@ class World:
     bound: Mapping[str, Val] = field(default_factory=dict)
     #: Which of them are entries of a context: see `Writer.query`.
     entries: tuple[str, ...] = ()
+    #: For who works the entries out in front of each expression that reads them, and not once for the policy: the
+    #: names they have in CEL, and CEL for each (`kyverno_mutate`).
+    around: tuple[tuple[str, str], ...] = ()
     #: Entries of a foreach inside another, which Kyverno's check of a policy does not count as names it knows.
     unknown: tuple[str, ...] = ()
 
@@ -488,7 +491,8 @@ _CUT = "\ue002"
 _ON_TEXTS = {"to_upper": 1, "to_lower": 1, "equal_fold": 2, "starts_with": 2, "ends_with": 2, "split": 2,
              "replace_all": 3, "trim_prefix": 2}  # fmt: skip
 _ARITY = {"length": 1, "keys": 1, "values": 1, "contains": 2, "regex_match": 2, "to_string": 1, "to_array": 1,
-          "not_null": 0, "to_number": 1, "type": 1, "join": 2, "sort": 1, "label_match": 2, **_ON_TEXTS}  # fmt: skip
+          "not_null": 0, "to_number": 1, "type": 1, "join": 2, "sort": 1, "label_match": 2,
+          "regex_replace_all": 3, **_ON_TEXTS}  # fmt: skip
 #: A text that Go's ParseFloat takes and CEL's double() reads the same, and one that is surely no number to Go.
 _FLOAT = "^[+-]?([0-9]+[.]?[0-9]*|[.][0-9]+)([eE][+-]?0*[0-9]{1,2})?$"
 _NO_FLOAT = "^$|^[^0-9.+iInN-]|^[0-9.]+[^0-9.eExX_pP+-]"
@@ -513,6 +517,68 @@ def template(text: str) -> tuple[str, list[str]]:
         if made == text:
             return text, held
         text = made
+
+
+def _front(regex: str) -> tuple[str, bool]:
+    """An expression of the shape ``^(front)?(.*)$``: its front, and whether that may be missing."""
+    from kube_noob import cel as reader
+
+    wrong = Unwritten("regex_replace_all with an expression that is not ^( )?(.*)$, all that CEL can follow")
+    if not regex.startswith("^(") or regex[2:3] == "?" or len(regex) > 1024:
+        raise wrong
+    depth, at, inside = 0, 1, False
+    while at < len(regex):
+        c = regex[at]
+        if c == "\\":
+            if regex[at + 1 : at + 2] in {"Q", "E", ""}:
+                raise wrong
+            at += 1
+        elif inside:
+            inside = c != "]"
+        elif c == "[":
+            inside = True
+            # A bracket that comes first in a set is one of its characters.
+            at += 1 if regex[at + 1 : at + 2] == "^" else 0
+            at += 1 if regex[at + 1 : at + 2] == "]" else 0
+        elif c == "(":
+            if depth and regex[at + 1 : at + 3] != "?:":
+                raise wrong  # another group to count
+            depth += 1
+        elif c == ")":
+            depth -= 1
+            if not depth:
+                break
+        at += 1
+    front, rest = regex[2:at], regex[at + 1 :]
+    if rest not in {"?(.*)$", "(.*)$"} or "[[" in front:
+        raise wrong
+    try:
+        reader.evaluate(f"'a'.matches({_q(f'^(?:{front})')})", {})
+    except (reader.CelError, reader.Unsupported) as exc:
+        raise wrong from exc
+    return front, rest.startswith("?")
+
+
+def _expanded(new: str) -> list[str | int]:
+    """The text put in place of a match as Go reads it (``Regexp.Expand``): what is written, and which group."""
+    out: list[str | int] = []
+    at = 0
+    for m in re.finditer(r"\$(\$|[0-9A-Za-z_]+|\{[0-9A-Za-z_]+\})", new):
+        if m.start() < at:
+            continue
+        out.append(new[at : m.start()])
+        name = m.group(1).strip("{}")
+        if name == "$":
+            out.append("$")
+        elif re.fullmatch(r"[0-9]+", name) and int(name) <= 2:
+            out.append(int(name))
+        elif not name.isascii():
+            raise Unwritten("regex_replace_all with a group whose name is not ASCII")
+        at = m.end()
+    out.append(new[at:])
+    if any(isinstance(p, str) and not p.isascii() and "$" in new for p in out):
+        raise Unwritten("regex_replace_all with a replacement that has a $ beside other letters than ASCII")
+    return [p for p in out if p != ""]
 
 
 class Writer:
@@ -1105,6 +1171,8 @@ class Writer:
             raise Unwritten(f"{name} with {len(args)} arguments, which Kyverno does not take")
         if name in _ON_TEXTS:
             return self._on_texts(name, args)
+        if name == "regex_replace_all":
+            return self._replaced(args)
         if name in {"to_string", "to_array", "not_null", "to_number", "type", "join", "sort", "label_match"}:
             return self._other(name, args)
         thrown = self._thrown(*args)
@@ -1162,6 +1230,30 @@ class Writer:
             return f"(type({v}) == string ? [dyn({v}.matches({regex}))] : {number})"
 
         return Val(self.let(self.plain(args[1]), matched), miss=True, fails=thrown, errs=True)
+
+    def _replaced(self, args: list[Val]) -> Val:
+        """``regex_replace_all``. CEL replaces no expression by another, but it finds one. So it is followed for the
+        shape most rules for images have: something at the front, in brackets, and then all the rest, ``(.*)$``."""
+        regex, new = (a.texts[0] if a.texts is not None and len(a.texts) == 1 else None for a in (args[0], args[2]))
+        if not isinstance(regex, str) or not isinstance(new, str):
+            raise Unwritten("regex_replace_all with an expression or a replacement that is not written out")
+        front, optional = _front(regex)
+        parts = _expanded(new)
+        s, f = self.names.new("s"), self.names.new("f")
+        put = {0: s, 1: f, 2: f"{s}.substring(size({f}))"}
+        made = " + ".join(put[p] if isinstance(p, int) else _q(p) for p in parts) or '""'
+        found = _q(f"^(?:{front})")
+        text = f"[{s}.find({_q(f'^(?:{front})?')})].map({f}, {made})[0]"
+        if not optional:
+            text = f"({s}.matches({found}) ? [{s}.find({found})].map({f}, {made})[0] : {s})"
+
+        def body(v: str) -> str:
+            # `.` does not take the end of a line, and a number is written out as a 32-bit float: neither is followed.
+            whole = f'[string({v})].map({s}, {s}.contains("\\n") ? dyn({UNDECIDED}) : dyn({text}))[0]'
+            number = f"type({v}) == int || type({v}) == double || type({v}) == bool ? {UNDECIDED} : {ERRS}"
+            return f"(type({v}) == string ? [dyn({whole})] : ({number}))"
+
+        return Val(self.let(self.plain(args[1]), body), miss=True, fails=args[1].fails, errs=True, kind="string")
 
     def _bound(self, args: list[Val], body: Callable[..., str]) -> str:
         """``body`` of the arguments, each worked out once."""

@@ -420,6 +420,17 @@ def test_a_null_in_a_pattern_is_read_both_as_kubectl_create_and_as_kubectl_apply
     assert in_a_list.objects and not in_a_list.notes[1:]  # both send it
 
 
+def test_an_update_is_let_through_for_a_null_only_where_the_old_object_failed_both_ways() -> None:
+    """A run against Kyverno's webhook found it. The rule as ``kubectl apply`` sends it has no ``d``, so the old object
+    did not fail and the update is refused; as written the old object fails for its ``d``."""
+    c = _made(_pattern({"d": None, "=(c)": {"b": "1"}}))
+    good, bad = _probe(d=["x"]), _probe(c="x", d="10")
+    asked = vap.Request(bad, old=good, operation="UPDATE")
+    assert vap.decide(c.objects[0], c.objects[1:2], asked).outcome == "denied"
+    again = vap.Request(bad, old=_probe(c="y"), operation="UPDATE")  # fails for its c, whichever way it is read
+    assert vap.decide(c.objects[0], c.objects[1:2], again).outcome == "allowed"
+
+
 def test_every_label_a_wildcard_key_fits_is_held_to_the_pattern() -> None:
     """Kyverno takes the first it comes upon in a map of Go, whose order is chance: the same object passes one time and
     fails another."""
