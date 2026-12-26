@@ -3834,6 +3834,46 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
     )
     pad.add_argument("-f", "--file", action="append", required=True, help="the manifests: YAML, a directory or -")
     pad.add_argument("--no-pods", action="store_true", help="do not ask about the pod of each controller")
+    prd = psub.add_parser(
+        "ready",
+        help="Which policies may go from warning to refusing, and what would stop when they do",
+        description="For each binding of a ValidatingAdmissionPolicy that warns or audits: what the API server's audit "
+        "log says it would have refused since it was last changed, and which objects that are there could no longer be "
+        "changed, or would not get their Pods back after a drain. It is ready when a week of the whole log holds "
+        "nothing and nothing that is there breaks it, and then the command that switches it on is printed. Offline: "
+        "it reads files and applies nothing. Exit codes: 0 every one is ready, 1 at least one would stop something, 2 "
+        "a usage error, 4 refused, such as more than 20,000 objects, 5 not determined. Example: kubectl get "
+        "validatingadmissionpolicies,validatingadmissionpolicybindings,namespaces,deployments,statefulsets,daemonsets,"
+        "jobs,cronjobs,replicasets,pods -A -o yaml --show-managed-fields > export.yaml && kube-noob policy ready -f "
+        "export.yaml --audit-log audit.log --every-api-server",
+    )
+    prd.add_argument(
+        "-f", "--file", action="append", required=True, help="exported policies, bindings and what they look at"
+    )
+    prd.add_argument(
+        "--audit-log",
+        action="append",
+        default=[],
+        metavar="FILE",
+        help="the API server's audit log, one event a line; repeat for several",
+    )
+    prd.add_argument("--days", type=int, default=7, metavar="N", help="how long nothing may have been refused (7)")
+    prd.add_argument(
+        "--every-api-server",
+        action="store_true",
+        help="you checked that the logs hold the requests of every API server; each writes its own",
+    )
+    prd.add_argument(
+        "--complete", action="store_true", help="the files hold every object the policies look at, so a kind that is "
+        "not in them does not exist"
+    )  # fmt: skip
+    prd.add_argument(
+        "--accept",
+        action="append",
+        default=[],
+        metavar="ID",
+        help="one you looked into, exactly as the report prints it: shown and not counted; repeat",
+    )
 
     pos = sub.add_parser(
         "posture",
@@ -6834,6 +6874,8 @@ def _policy(a: argparse.Namespace, s: Settings, kit: Any, fmt: str) -> int:
         return _policy_test(a, fmt)
     if a.policy_cmd == "admit":
         return _policy_admit(a, fmt)
+    if a.policy_cmd == "ready":
+        return _policy_ready(a, fmt)
     if a.policy_cmd == "explain":
         if a.text and a.file is not None:
             raise ConfigError("pass the text or -f, not both")
@@ -7241,6 +7283,23 @@ def _policy_admit(a: argparse.Namespace, fmt: str) -> int:
         for line in [*notes, *body["limits"]]:
             _tprint(sanitize.one_line(f"note: {line}"))
     return 1 if counts.get("denied") else 5 if counts.get("undetermined") else 0
+
+
+def _policy_ready(a: argparse.Namespace, fmt: str) -> int:
+    """`kube-noob policy ready` (G673)."""
+    from kube_noob import policy_ready
+    from kube_noob.attack_paths import refuse_if_no_objects
+    from kube_noob.yamlio import load_documents
+
+    if not 1 <= a.days <= 365:
+        raise ConfigError("--days is a number of days, from 1 to 365")
+    with _whole_cluster("policy ready"):
+        read = [(name, load_documents(text)) for name, text in _yaml_files(a.file)]
+        refuse_if_no_objects([d for _, docs in read for d in docs])
+        seen = policy_ready.read_log(line for f in a.audit_log for line in _lines(f)) if a.audit_log else None
+        report = policy_ready.report(read, seen, a.days, a.every_api_server, a.complete, a.accept)
+    _tprint(policy_ready.text(report)) if a.format == "text" else _emit(report, fmt)
+    return policy_ready.exit_code(report)
 
 
 def _policy_migrate(a: argparse.Namespace, fmt: str) -> int:

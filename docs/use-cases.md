@@ -2909,6 +2909,32 @@ kube-noob policy generate --mode enforce --spare-existing -o enforce.yaml
 - What makes objects with an account of its own is judged like any user: an Argo Rollout with a new ReplicaSet, and the
   hook Pods of an OpenShift DeploymentConfig.
 
+**Which policies may refuse now?** Under `Audit` the API server writes each request a policy would refuse into its audit
+log. `policy ready` reads that, and asks about what is there as well, because a workload that nobody touched for a week
+leaves no line and stops all the same:
+
+```bash
+kubectl get validatingadmissionpolicies,validatingadmissionpolicybindings,namespaces,deploy,sts,ds,rs,rc,jobs,cronjobs,pods \
+  -A -o yaml --show-managed-fields > export.yaml
+kube-noob policy ready -f export.yaml --audit-log audit.log --every-api-server --complete
+```
+
+```text
+ready: kube-noob-kn-s010
+  switch it on: kubectl patch validatingadmissionpolicybinding kube-noob-kn-s010 --type merge -p '{"spec":{"validationActions":["Deny","Audit"]}}'
+not ready: kube-noob-kn-s001
+HIGH kube-noob-kn-s001 is not ready to refuse: it would stop 1 objects that are there
+  The Pods of Deployment shop/old would not be made again after a drain, and it could not be scaled or patched.
+```
+
+- A policy is ready when the log ends with a week (`--days`) in which it would have refused nothing, and nothing in the
+  files breaks it. The week begins after the policy or its binding was last changed, and anew after each request it would
+  have refused.
+- A quiet log counts only when it is whole: no hour is missing, it holds the requests of every API server, which is your
+  word (`--every-api-server`), and it holds writes of what the policy looks at.
+- `--complete` is your word that a kind which is not in the files does not exist in the cluster.
+- It reads ValidatingAdmissionPolicies. Kyverno and Gatekeeper write what they would refuse into reports of their own.
+
 Through the MCP or HTTP tool there is no `-o`, so the inline YAML is capped at 128 KiB: every rule on every
 engine renders about 380 KB (~95,000 tokens), which is more than most callers can hold. Over the limit the result
 is the counts, `skipped`, `yamlOmitted: true`, the byte count and how to ask for less -- 14,168 bytes instead of

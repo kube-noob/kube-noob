@@ -19,7 +19,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections import defaultdict
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any
@@ -83,8 +83,9 @@ class _Log:
         return out
 
 
-def read_log(lines: Iterable[str]) -> _Log:
-    """An audit log, one event a line, in any of the wrappings `posture contain` reads."""
+def read_log(lines: Iterable[str], each: Callable[[Any, Obj], None] | None = None) -> _Log:
+    """An audit log, one event a line, in any of the wrappings `posture contain` reads. ``each`` is given every event,
+    with what the log holds of it."""
     from kube_noob.containment import runtime
 
     log = _Log()
@@ -107,6 +108,8 @@ def read_log(lines: Iterable[str]) -> _Log:
                 continue
             e = runtime._event(item)
             log.events += 1
+            if each is not None:
+                each(e, item)
             who = e.authenticated or e.user
             if e.resource == "tokenreviews":
                 log.reviewers.add("a kubelet" if who.startswith("system:node:") else who)
