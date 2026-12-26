@@ -2330,6 +2330,43 @@ It exits 0 when every attack is seen by a rule and every rule can fire, 1 when n
 `--log` it exits 0 when no rule fired and 1 when one did. The rules are read as the Sigma specification has it, and the tests
 hold that to the reference implementation, pySigma.
 
+### Can it tell me while it happens?
+
+Yes, without anything installed in the cluster. It reads the audit log as the API server writes it:
+
+```bash
+kube-noob posture detections --follow --log /var/log/kubernetes/audit.log                         # on the control plane
+ssh cp1 sudo tail -n 0 -F /var/log/kubernetes/audit.log | kube-noob posture detections --follow --log -   # from elsewhere
+```
+
+```text
+2026-12-26T12:00:01Z 23 rules over standard input; they see 21 of the 21 recorded attacks
+2026-12-26T12:04:08Z HIGH A command that reads the token of a pod: system:serviceaccount:build:ci get pods/exec shop/web-55bdd496b8-x2m5n from 172.18.0.1
+2026-12-26T12:09:08Z MEDIUM Events are deleted: system:serviceaccount:build:ci, 83 more: events shop/cart-565bf7f57f-b62qd.18f4c58b83c38d76, ...
+2026-12-26T12:31:40Z SILENT no event for 5 minutes: the log has stopped, or it no longer gets here
+```
+
+- A log that stops looks like a quiet cluster, so silence is said, after five minutes or `--silence SECONDS`. So are a reader
+  that is behind, a line that is no event, and a rule that cannot judge because the audit policy does not keep the object.
+- What one account does again is counted and told every five minutes (`--again SECONDS`), with up to 50 names and the number
+  of the others. Beyond 20 accounts and deeds at once, the rest of that rule is told together. Another rule that fires is
+  told at once all the same, so noise does not hide it.
+- It goes over to the new file when the API server starts one, and reads those that came and went meanwhile. A log that is
+  emptied in its place can lose what was written just before, and a file that was deleted before it was read is lost to it.
+  Both are said.
+- The address is the one that the API server saw. A client can name others before it, and JSON has them under `claimed`.
+- A client can choose the number of its request (`Audit-ID`) and send a body that is too deep to be read. Neither hides the
+  request: it is told apart by who, what and when, and judged by the rest of the event.
+- `--format json` writes one record in each line, for whatever sends your alerts. It keeps nothing itself and sends nothing.
+- With several control planes, each API server writes its own log: follow each of them.
+- It ends with the log, or with Ctrl-C or SIGTERM after it has read what is written by then, and says what it saw. It exits
+  1 when a rule fired; 5 when none did but the log fell silent, was not read whole or not to its end in time, or a rule
+  could not run or judge; and 0 otherwise.
+
+It is one process that somebody has to keep running, and whoever has root on the control plane can write what he likes into
+the log. CI holds it to a real API server that starts new files while the recorded attacks run: every event is read, every
+rule fires as often as it does over the same log at rest, and the cluster is stopped for a while to hear it say so.
+
 ### How do I get these rules into Loki or Elasticsearch?
 
 A rule in a file watches nothing. This writes it in the language of the store that holds your audit log:

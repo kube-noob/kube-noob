@@ -58,6 +58,10 @@ _WORD = re.compile(r"\s*(\(|\)|[^\s()]+)")
 _SHOWN = 5
 
 
+NO_OBJECT = "the audit policy does not keep the object of that request"
+OBJECT_GONE = "the object of that request is not in the event: it was too large, or it cannot be read"
+
+
 class Unread(Exception):
     """Something in a rule that is not read here, so the rule is not run."""
 
@@ -68,12 +72,14 @@ class Unread(Exception):
 class _Line:
     """An audit event, and what a rule asks it. An audit policy keeps the objects of some requests and not of others, so
     where an object may have been there and was not kept, what a rule asks of it is not known. The API server also takes
-    the objects out of an event that is too large, and says so. ``whole`` takes the event for all there is."""
+    the objects out of an event that is too large, and says so, and a client can send one that nobody can read.
+    ``whole`` takes the event for all there is."""
 
     def __init__(self, event: Obj, whole: bool = False) -> None:
         self.event = event
         level, notes = event.get("level"), event.get("annotations")
-        self.cut = isinstance(notes, dict) and str(notes.get("audit.k8s.io/truncated")).lower() == "true"
+        self.cut = isinstance(notes, dict) and (
+            str(notes.get("audit.k8s.io/truncated")).lower() == "true" or sanitize.UNREADABLE in notes)  # fmt: skip
         asked = level in ("Request", "RequestResponse") and not self.cut
         self.lost = set() if whole else {
             k for k, kept in (("requestObject", asked or str(event.get("verb")) in _READS),
@@ -858,8 +864,8 @@ def on_a_log(files: Sequence[tuple[str, Sequence[Document]]], given: Mapping[str
             opened.append({"what": f"{r.title} can never fire: {'; '.join(dead[:3])}",
                            "acceptAs": f"never-fires={_digest(r.name, dead)}"})  # fmt: skip
         for cut, key, why in (
-            (False, "no-object", "the audit policy does not keep the object of that request"),
-            (True, "cut", "the API server took the object out of that event, which was too large")):  # fmt: skip
+            (False, "no-object", NO_OBJECT),
+            (True, "cut", OBJECT_GONE)):  # fmt: skip
             if blind[i, cut]:
                 some = next(iter(dark[i, cut].values()))
                 opened.append({"what": f"{r.title}: not known for {_count(blind[i, cut], 'line')}, such as "

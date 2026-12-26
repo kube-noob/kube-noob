@@ -18,8 +18,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections import defaultdict
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any
@@ -83,6 +84,87 @@ class _Log:
         return out
 
 
+_STRING = r'"[^"\\]*+(?:\\.[^"\\]*+)*+"'
+#: What parts an object, and what is a level further down: runs of brackets are one step, since whoever sends a body
+#: chooses how many it has. A quote alone is one that nothing closes, and is tried once.
+_PARTS = re.compile(rf'{_STRING}|[{{}}\[\],:"]', re.DOTALL)
+_DEEP = re.compile(rf'{_STRING}|[{{\[]++|[}}\]]++|"', re.DOTALL)
+_BODIES = ('"requestObject"', '"responseObject"')
+
+
+def _members(text: str) -> dict[str, str] | None:
+    """The members of the object that a text is, by their names as they are written, each as its text."""
+    parts: dict[str, str] = {}
+    depth, key, start, at = 0, "", -1, 0
+    while m := (_PARTS if depth < 2 else _DEEP).search(text, at):
+        t, at = m[0], m.end()
+        if t == '"':
+            return None  # cut inside of a text
+        if t[0] in "{[":
+            depth += len(t)
+        elif t[0] in "}]":
+            down = min(len(t), depth - 1) or 1  # one after the other where the outermost ends
+            at = m.start() + down
+            if depth == 1:
+                if start >= 0:
+                    if key in parts:
+                        return None
+                    parts[key] = text[start : m.start()]
+                return parts if not text[at:].strip() else None
+            depth -= down
+        elif depth == 1:
+            if t == "," and start >= 0:
+                if key in parts:
+                    return None
+                parts[key], start = text[start : m.start()], -1
+            elif t == ":" and start < 0:
+                start = at
+            elif start < 0:
+                key = t
+    return None
+
+
+def without_objects(text: str) -> Obj | None:
+    """An event without the objects that make it unreadable. The API server writes the body of a patch as it was
+    sent, so whoever sends one can nest it deeper than anybody reads, name a key twice, or give a number of ten
+    thousand digits. What he did, to what and as whom is in the rest."""
+    parts = _members(text) if text.startswith("{") else None
+    if parts is None:
+        return None
+    event: Obj = {}
+    bad = False
+    for name, raw in parts.items():
+        body = name in _BODIES
+        try:
+            event[str(sanitize.loads_bounded(name))] = sanitize.loads_bounded(
+                raw, object_pairs_hook=sanitize.unique_keys if body else None
+            )
+        except (ValueError, RecursionError):
+            if not body:
+                return None
+            bad = True
+    notes = event.get("annotations")
+    event["annotations"] = {**(notes if isinstance(notes, dict) else {}), sanitize.UNREADABLE: "true"}
+    return event if bad else None
+
+
+def events(text: str, notes: set[str]) -> Iterator[tuple[Obj | None, bool]]:
+    """The events in one line of a log, and whether something in each cannot be read. None is no event."""
+    from kube_noob.containment import runtime
+
+    start = text.find("{")
+    try:
+        body = sanitize.loads_bounded(text[start:]) if start >= 0 else None
+    except (ValueError, RecursionError):
+        body = without_objects(text[start:].strip())
+    for item in runtime._unwrapped(body, notes=notes, rescue=without_objects):
+        if not isinstance(item, dict) or not isinstance(item.get("verb"), str) or "auditID" not in item:
+            yield None, True
+        else:
+            said = item.get("annotations")
+            yield item, isinstance(said, dict) and sanitize.UNREADABLE in said
+
+
 def read_log(lines: Iterable[str], each: Callable[[Any, Obj], None] | None = None) -> _Log:
     """An audit log, one event a line, in any of the wrappings `posture contain` reads. ``each`` is given every event,
     with what the log holds of it."""
@@ -93,18 +175,13 @@ def read_log(lines: Iterable[str], each: Callable[[Any, Obj], None] | None = Non
         text = line.strip()
         if not text:
             continue
-        start = text.find("{")
-        try:
-            body = sanitize.loads_bounded(text[start:]) if start >= 0 else None
-        except (ValueError, RecursionError):
-            body = None
         said: set[str] = set()
-        held = runtime._unwrapped(body, notes=said)
+        held = list(events(text, said))
         log.notes |= said
         partial = runtime._ADMIN_ONLY in said
-        for item in held:
-            if not isinstance(item, dict) or not isinstance(item.get("verb"), str) or "auditID" not in item:
-                log.unread += 1
+        for item, bad in held:
+            log.unread += bad
+            if item is None:
                 continue
             e = runtime._event(item)
             log.events += 1
