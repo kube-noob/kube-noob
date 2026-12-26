@@ -4,29 +4,34 @@ Everybody recommends a default-deny NetworkPolicy, and few switch it on, because
 reads what is there and what a flow source saw (``hubble observe -o json``), and writes one file for each namespace:
 a policy for each workload with what it needs, and the default-deny at the end. What decides is what must not break:
 
-- **What was seen** is kept: each forwarded connection of the window. An address outside the cluster is kept as the port
-  to any address outside, because such addresses change.
+- **What was seen** is kept, whichever end of a connection a record is about: for two Pods of one node Hubble writes
+  one record and not two. An address outside the cluster is kept as the port to any address outside, because such
+  addresses change.
 - **What is declared** is kept, seen or not: the port of a LoadBalancer or NodePort Service, of an Ingress, Route or
-  Gateway route, of an admission webhook and of an aggregated API, for whoever asks; and the Service that another
-  workload's own configuration names, for that workload. A failover path or a webhook that nobody needed this week is
-  how a default-deny becomes an outage.
+  Gateway route, of an admission webhook, a conversion webhook and an aggregated API, for whoever asks; and the Service
+  that another workload's own configuration names, for that workload. A failover path or a webhook that nobody needed
+  this week is how a default-deny becomes an outage. A declaration that leads nowhere in the files is said.
 - **What cannot be told** is left open: a workload whose traffic was not watched for the whole window gets a policy
   that allows everything in that direction, by its name and with the reason, so that the default-deny of its namespace
-  does not hold it.
-- **What no window shows** is said: a CronJob that did not run, a Deployment at no replicas.
+  does not hold it. A namespace whose policies cannot be written without opening or cutting something waits.
+- **What no window shows** is said: a CronJob that did not run, a Pod that nothing in the files makes again.
 
-The files are read back into the evaluator and every connection that was seen is asked again before they are written.
-Policies add up and each namespace holds only its own Pods, so what the last step lets through passed at every step
-before it. Nothing is applied, and a direction that a policy of today already holds is left as it is.
+Whom a policy selects is asked of the labels of the Pods that run, and not only of the templates. The files are read
+back into the evaluator and every connection that was seen is asked again before they are written. Policies add up and
+each namespace holds only its own Pods, so what the last step lets through passed at every step before it. Within a
+file a policy comes before each one that also selects its Pods, and the undo goes the other way. Nothing is applied,
+and a direction that a policy of today already holds is left as it is.
 """
 
 from __future__ import annotations
 
+import itertools
 import re
+import shlex
 from collections import defaultdict
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 import yaml
@@ -48,15 +53,29 @@ _SYSTEM = re.compile(r"^(?:kube-(?:system|public|node-lease)|openshift(?:-.*)?)\
 _ROUTES = {"Ingress", "Route", "HTTPRoute", "GRPCRoute", "TCPRoute", "TLSRoute", "UDPRoute"}
 _WEBHOOKS = {"ValidatingWebhookConfiguration", "MutatingWebhookConfiguration"}
 _TEMPLATED = {"Job", "CronJob"}  # the API server makes their selector, so their template's labels are used
+#: Labels that differ between the Pods of one owner, or from one release to the next
+_PASSING = re.compile(
+    r"(?i)hash|revision|generation|instance[-_]?(?:name|index)|pod[-_]?(?:name|index)|ordinal|(?:^|[/_-])role\Z"
+)
+#: How long a watched node may show nothing: probes and lookups are there every few seconds
+GAP = timedelta(minutes=10)
+MARK = "kube-noob.io/default-deny"
 NAME = "kube-noob-default-deny"
+_NEEDED = ("Node", "Service", "EndpointSlice", "CronJob", "Ingress", "ValidatingWebhookConfiguration",
+           "MutatingWebhookConfiguration", "APIService", "CustomResourceDefinition", "NetworkPolicy")  # fmt: skip
+_SCHEMES = {"http": 80, "https": 443, "ws": 80, "wss": 443, "ldap": 389, "ldaps": 636, "smtp": 25, "smtps": 465,
+            "amqp": 5672, "amqps": 5671, "postgres": 5432, "postgresql": 5432, "mysql": 3306, "redis": 6379,
+            "rediss": 6379, "mongodb": 27017, "nats": 4222}  # fmt: skip
+_URL = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*)://(?:[^\s/@]*@)?([a-z0-9.-]+)(?::(\d{1,5}))?")
+_HOST = re.compile(r"(?i)(?<![\w./@-])([a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,}):(\d{1,5})(?!\d)")
 
 _LIMITS = [
     "A window shows what ran in it. What runs less often, such as a yearly report or a restore, is kept only where a "
     "manifest names it. A Service that is named in a ConfigMap, a Secret or a program is not found.",
-    "That the flows are complete and unfiltered is your word (--flows-unfiltered); what the records themselves "
-    "contradict is found.",
-    "Traffic from a Pod's own node, its probes among it, is taken as allowed: Cilium, Calico and OVN-Kubernetes allow "
-    "it. A Pod on the host's network is held by no NetworkPolicy.",
+    "That the flows are complete and unfiltered is your word (--flows-unfiltered), and that the files hold every "
+    "object too (--complete). What the records themselves contradict is found.",
+    "The probes of a Pod come from its own node, which Cilium, Calico and OVN-Kubernetes always let in. A Pod on the "
+    "host's network is held by no NetworkPolicy.",
     "Connections that are open when a policy comes may last until they end, so watch longer than a moment.",
     "What starts later in such a namespace is closed until somebody writes it a policy. That is the purpose of it.",
 ]
@@ -68,7 +87,7 @@ class _Side:
 
     rules: dict[str, tuple[Any, set[Port | None]]] = field(default_factory=dict)  # by the spelling of the peer
     seen: list[observed.Seen] = field(default_factory=list)
-    kept: list[str] = field(default_factory=list)  # what nobody saw and a manifest declares
+    kept: list[str] = field(default_factory=list)  # what a manifest declares
     wide: list[str] = field(default_factory=list)  # what is kept wider than it was seen
     why: list[str] = field(default_factory=list)  # why it is left open
     held: bool = False  # by a policy of today
@@ -93,170 +112,282 @@ class _Side:
 
 @dataclass
 class _Workload:
-    ref: str
+    """A workload of the files, or the Pods of one owner that the files do not hold."""
+
+    kind: str
     ns: str
-    site: Any
-    me: netpol.Endpoint
-    selector: Obj | None
+    name: str
     sides: dict[str, _Side]
+    refs: list[str] = field(default_factory=list)
+    specs: list[Obj] = field(default_factory=list)  # of its template and of its Pods that run
+    labels: list[dict[str, str]] = field(default_factory=list)
+    pods: list[Obj] = field(default_factory=list)  # that run
+    selector: Obj | None = None
+    made: datetime | None = None
 
     @property
-    def spec(self) -> Obj:
-        return self.site.spec if isinstance(self.site.spec, dict) else {}
+    def ref(self) -> str:
+        return f"{self.kind}/{self.ns}/{self.name}"
 
     @property
     def on_host(self) -> bool:
-        return self.spec.get("hostNetwork") is True
+        return bool(self.specs) and self.specs[0].get("hostNetwork") is True
+
+
+def _owner(o: Obj) -> Obj | None:
+    refs = running._sub(o, "metadata", "ownerReferences")
+    held = [r for r in refs if isinstance(r, dict) and r.get("controller") is True] if isinstance(refs, list) else []
+    return held[0] if held else None
+
+
+def _active(o: Obj) -> bool:
+    return running._sub(o, "status", "phase") not in ("Succeeded", "Failed")
 
 
 class _World:
     def __init__(self, docs: list[Obj], cni: str | None, ways: Sequence[str], wanted: Sequence[str]) -> None:
         self.docs, self.cni, self.ways = docs, cni, ways
-        try:
-            self.review = observed._Review(docs, cni)
-        except (AttributeError, TypeError, ValueError) as exc:
-            raise ConfigError(f"the NetworkPolicy evaluator could not read this input ({type(exc).__name__})") from exc
-        self.services = [d for d in docs if d.get("kind") == "Service"]
-        self.refused: dict[str, list[str]] = defaultdict(list)  # a namespace -> why it has to wait
-        self.all: list[_Workload] = []
+        self.review = observed._Review(docs, cni)
+        self.services = {(ap._ns(d), ap._name(d)): d for d in docs if d.get("kind") == "Service"}
+        self.slices: dict[tuple[str, str], list[Obj]] = defaultdict(list)
+        for d in docs:
+            name = running._sub(d, "metadata", "labels", "kubernetes.io/service-name")
+            if d.get("kind") == "EndpointSlice" and isinstance(name, str):
+                self.slices[ap._ns(d), name].append(d)
+        self.waits: dict[str, list[str]] = defaultdict(list)  # a namespace -> why it has to wait
+        self.by_ref: dict[str, _Workload] = {}
+        self.pods = {(ap._ns(d), ap._name(d)): d for d in docs if d.get("kind") == "Pod" and _active(d)}
+        groups: dict[Any, _Workload] = {}
         for ref, site in self.review.named:
-            phase = running._sub(site.obj, "status", "phase") if site.obj.get("kind") == "Pod" else None
-            if self.review.belongs[ref] or phase in ("Succeeded", "Failed"):
+            if self.review.belongs[ref] or (site.obj.get("kind") == "Pod" and not _active(site.obj)):
                 continue
-            ns = ap._ns(site.obj)
-            me = self.review.endpoint(ref)
-            why = observed._refusals(self.review, ref, site)
-            ident, unnamed = tripwires._identity(ref, site)
-            if why or ident is None or me is None:
-                self.refused[ns] += [f"{tripwires._safe(ref)}: {x}" for x in why or [unnamed]]
-            if me is None:
-                continue
-            sides = {way: _Side() for way in ways}
-            self.all.append(_Workload(ref, ns, site, me, _selector(site), sides))
-        self.by_ref = {w.ref: w for w in self.all}
+            self._add(groups, ref, site)
+        for (ns, name), pod in self.pods.items():
+            for ref in self.review.of_pod(ns, name):
+                if (w := self.by_ref.get(ref)) is not None and pod not in w.pods:
+                    w.pods.append(pod)
+                    w.labels.append(_strings(running._sub(pod, "metadata", "labels")))
+                    w.specs.append(pod.get("spec") or {})
+        self.all = list(groups.values())
+        for w in self.all:
+            if w.selector is None:
+                w.selector = _common(w)
         spaces = {w.ns for w in self.all}
         if missing := sorted(set(wanted) - spaces):
             raise ConfigError(f"no workload in namespace(s) {', '.join(missing)} is in the files")
-        self.spaces = sorted(wanted or (s for s in spaces if not _SYSTEM.match(s)))
+        self.spaces = sorted(set(wanted) or {s for s in spaces if not _SYSTEM.match(s)})
         self.skipped = sorted(s for s in spaces if s not in self.spaces and _SYSTEM.match(s))
         self.asked = [w for w in self.all if w.ns in self.spaces]
+        self.by_ip = {ip: w for w in self.all for p in w.pods if not w.on_host for ip in paths._ips(p)}
 
-    def behind(self, service: Obj) -> list[_Workload]:
-        chosen = running._sub(service, "spec", "selector")
-        if not isinstance(chosen, dict) or not chosen or running._sub(service, "spec", "type") == "ExternalName":
-            return []
-        want = {str(k): str(v) for k, v in chosen.items()}
-        return [w for w in self.all if w.ns == ap._ns(service) and want.items() <= w.me.labels.items()]
+    def _add(self, groups: dict[Any, _Workload], ref: str, site: Any) -> None:
+        o, ns = site.obj, ap._ns(site.obj)
+        kind, name = str(o.get("kind")), ap._name(o)
+        owner = _owner(o)
+        if owner is not None and owner.get("kind") != "Node":  # an operator's own kind, or one that is not exported
+            kind, name = str(owner.get("kind")), str(owner.get("name"))
+        why = observed._refusals(self.review, ref, site)
+        ident, unnamed = tripwires._identity(ref, site)
+        if ident is None or not re.fullmatch(r"[A-Za-z][A-Za-z0-9]{0,62}", kind) or not tripwires._NAME.match(name):
+            why = why or [unnamed or "the name of its owner is not a plain Kubernetes name"]
+        self.waits[ns] += [f"{tripwires._safe(ref)}: {x}" for x in why]
+        sides = {way: _Side() for way in self.ways}
+        w = groups.setdefault((kind, ns, name), _Workload(kind, ns, name, sides))
+        w.refs.append(ref)
+        w.labels.append({str(k): str(v) for k, v in site.template.labels().items()})
+        w.specs.append(site.spec if isinstance(site.spec, dict) else {})
+        w.made = observed.when(running._sub(o, "metadata", "creationTimestamp"))
+        if owner is None and kind != "Pod" and kind not in _TEMPLATED:
+            held = running._sub(o, "spec", "selector")
+            if isinstance(held, dict) and held and not {"matchLabels", "matchExpressions"} & set(held):
+                held = {"matchLabels": held}  # a ReplicationController's or a DeploymentConfig's
+            w.selector = observed._copy_selector(held) or None
+        self.by_ref[ref] = w
+
+    def behind(self, ns: str, name: str) -> list[_Workload]:
+        """The workloads whose Pods answer for a Service: by its selector, and by its EndpointSlices."""
+        service = self.services.get((ns, name))
+        want = _strings(running._sub(service, "spec", "selector"))
+        out = [w for w in self.all if want and w.ns == ns and any(want.items() <= x.items() for x in w.labels)]
+        for s in self.slices.get((ns, name), []):
+            for e in s.get("endpoints") or []:
+                target = running._sub(e, "targetRef", "name") if running._sub(e, "targetRef", "kind") == "Pod" else None
+                refs = self.review.of_pod(ns, str(target)) if target else set()
+                out += [self.by_ref[r] for r in refs if r in self.by_ref]
+                out += [self.by_ip[a] for a in e.get("addresses") or [] if a in self.by_ip]
+        return list({w.ref: w for w in out}.values())
 
 
-def _selector(site: Any) -> Obj | None:
-    """What selects the Pods of a workload, as it may be written into a policy."""
-    kind, spec = site.obj.get("kind"), site.obj.get("spec")
-    spec = spec if isinstance(spec, dict) else {}
-    held = spec.get("selector")
-    if kind == "Pod" or kind in _TEMPLATED:
-        # A Pod that a controller nobody exported made: what differs from Pod to Pod selects only this one.
-        labels = {k: v for k, v in site.template.labels().items() if k not in network.CONTROLLER_LABELS}
-        held = {"matchLabels": labels}
-    elif isinstance(held, dict) and held and not {"matchLabels", "matchExpressions"} & set(held):
-        held = {"matchLabels": held}  # a ReplicationController's or a DeploymentConfig's
-    return observed._copy_selector(held) or None
+def _strings(value: Any) -> dict[str, str]:
+    return {str(k): str(v) for k, v in value.items()} if isinstance(value, dict) else {}
+
+
+def _common(w: _Workload) -> Obj | None:
+    """What selects the Pods of an owner that says no selector: the labels that all of them have, but for those that
+    differ from Pod to Pod or from one release to the next."""
+    shared = set.intersection(*(set(x.items()) for x in w.labels)) if w.labels else set()
+    alone = w.kind == "Pod"
+    labels = {k: v for k, v in shared if k not in network.CONTROLLER_LABELS and (alone or not _PASSING.search(k))}
+    return observed._copy_selector({"matchLabels": labels}) or None
+
+
+def _selected(w: _Workload, labels: dict[str, str]) -> bool:
+    return w.selector is not None and netpol.selector_matches(w.selector, labels)
 
 
 # --------------------------------------------------------------------------------------------- what was watched
 
 
-def _watched_nodes(world: _World, logs: list[observed.FlowLog], window: tuple[datetime, datetime]) -> list[str]:
-    """Why not every node was watched for the whole window; [] when each one was. Then it does not matter where a Pod
-    ran that is gone by now."""
-    start, end = window
-    why: list[str] = []
-    nodes = {str(running._sub(d, "metadata", "name")): d for d in world.docs if d.get("kind") == "Node"}
-    if not nodes:
-        return ["the files hold no Node, so whether each one was watched is not known"]
-    records: dict[str, list[observed.Record]] = defaultdict(list)
-    for log in logs:
-        for r in log.records:
-            records[r.node.rpartition("/")[2]].append(r)
-    if strange := sorted(set(records) - set(nodes)):
-        why.append(f"the flows are also of {running._some(strange)}, which is no Node in the files (any more)")
-    lost = [x for log in logs for x in log.lost if x.reaches(start, end)]
-    for name, node in sorted(nodes.items()):
-        held = records.get(name, [])
-        made = observed.when(running._sub(node, "metadata", "creationTimestamp"))
-        times = [r.when for r in held if r.when is not None and r.verdict == "FORWARDED"]
-        if not (times and max(times) >= end and (min(times) <= start or (made is not None and made > start))):
-            why.append(f"node {name} has no forwarded record on both sides of the window")
-        if any(not x.node or x.node.rpartition("/")[2] == name for x in lost):
-            why.append(f"node {name}: the flow source dropped events in the window")
-        if shared := observed._anchors(held, set(), set()):
-            why.append(f"node {name}: every record from it has {shared[0]}, as after a filter")
-    return why
-
-
 @dataclass
 class _Flows:
-    subjects: dict[tuple[str, str], set[str]]  # a Pod that a forwarded record is about -> the nodes that say so
-    named: set[str]  # the workloads that any record names
-    gone: dict[str, set[str]]  # a workload -> its Pods that the files do not hold
+    in_window: set[str] = field(default_factory=set)  # the workloads that a record of the window names
+    first: dict[str, datetime] = field(default_factory=dict)  # when a record named each first
+    gone: set[str] = field(default_factory=set)  # those with Pods that the files do not hold
+    orphans: dict[str, set[str]] = field(default_factory=lambda: defaultdict(set))  # a namespace -> Pods of nothing
+    nameless: dict[str, int] = field(default_factory=lambda: defaultdict(int))
+    nodes: dict[str, str] = field(default_factory=dict)  # each node -> why it was not watched, or ""
+    all_: list[str] = field(default_factory=list)  # why nothing was watched
+    joined: list[str] = field(default_factory=list)  # why a node may be missing
 
 
-def _read(world: _World, logs: list[observed.FlowLog]) -> _Flows:
-    """Put each connection to the workload at its own end."""
-    review, subjects, named, gone = world.review, defaultdict(set), set(), defaultdict(set)
-    held: dict[Any, observed.Seen] = {}
+def _nodes(world: _World, logs: list[observed.FlowLog], window: tuple[datetime, datetime], out: _Flows) -> None:
+    """Why each node was not watched for the whole window, and "" for each one that was."""
+    start, end = window
+    nodes = {str(running._sub(d, "metadata", "name")): d for d in world.docs if d.get("kind") == "Node"}
+    if not nodes:
+        out.joined.append("the files hold no Node, so whether each one was watched is not known")
+    records: dict[str, list[observed.Record]] = defaultdict(list)
+    clusters = set()
+    for log in logs:
+        for r in log.records:
+            cluster, _, name = r.node.rpartition("/")
+            clusters.add(cluster)
+            records[name].append(r)
+    if len(clusters) > 1:
+        out.all_.append(f"the flows are of several clusters ({running._some(sorted(clusters))})")
+    lost = [x for log in logs for x in log.lost if x.reaches(start, end)]
+    if strange := sorted({*records, *(x.node.rpartition("/")[2] for x in lost if x.node)} - set(nodes)):
+        out.joined.append(f"the flows are also of {running._some(strange)}, which is no Node in the files (any more)")
+    for name, node in nodes.items():
+        limits.check_time("asking what each node shows of the window", evidence=True)
+        made = observed.when(running._sub(node, "metadata", "creationTimestamp"))
+        since = max(start, made + GAP) if made is not None else start
+        own = {k for k, p in world.pods.items() if running._sub(p, "spec", "nodeName") == name
+               and running._sub(p, "spec", "hostNetwork") is not True}  # fmt: skip
+        out.nodes[name] = _watched(records.get(name, []), since, end, own)
+        if any(not x.node or x.node.rpartition("/")[2] == name for x in lost):
+            out.nodes[name] = "the flow source dropped events in the window"
+
+
+def _watched(held: list[observed.Record], start: datetime, end: datetime, own: set[tuple[str, str]]) -> str:
+    if start >= end:
+        return ""  # it came when the window was over
+    for way in observed.DIRECTIONS:
+        times = sorted(r.when for r in held if r.when is not None and r.verdict == "FORWARDED" and r.direction == way)
+        if not times or times[0] > start or times[-1] < end:
+            return f"it shows no forwarded {way} record on both sides of the window"
+        for a, b in itertools.pairwise(times):
+            if b - a > GAP and b > start and a < end:
+                return f"it shows no {way} record from {a:%Y-%m-%d %H:%M} to {b:%Y-%m-%d %H:%M} UTC"
+    # What all of its Pods have in common, its records have too.
+    spaces = {ns for ns, _ in own}
+    one = (spaces if len(spaces) == 1 else set(), own if len(own) == 1 else set())
+    shared = observed._anchors(held, *one)
+    return f"every record from it has {shared[0]}, as after a filter" if shared else ""
+
+
+def _unwatched(w: _Workload, flows: _Flows, window: tuple[datetime, datetime]) -> list[str]:
+    """Why what this workload does was not seen for the whole window; [] when it was."""
+    if flows.all_:
+        return flows.all_
+    seen = w.ref in flows.in_window
+    if not seen and (w.kind in _TEMPLATED or not w.pods):
+        return ["no Pod of it ran in the window"]
+    born = [observed.when(running._sub(p, "metadata", "creationTimestamp")) for p in w.pods]
+    if w.kind not in _TEMPLATED:
+        known = [t for t in (*born, flows.first.get(w.ref)) if t is not None]
+        if not known or min(known) > window[0] + GAP:
+            return ["nothing shows a Pod of it at the start of the window"]
+    bad = [*(f"node {n}: {why}" for n, why in sorted(flows.nodes.items()) if why), *flows.joined]
+    if not bad:
+        return []
+    if w.ref in flows.gone or None in born or any(t is not None and t > window[0] for t in born):
+        return [f"where a Pod of it ran that is gone is not known, and not every node was watched: {bad[0]}"]
+    for p in w.pods:
+        node = str(running._sub(p, "spec", "nodeName"))
+        if flows.nodes.get(node, "it is not in the files"):
+            return [f"its node {node} was not watched: {flows.nodes.get(node, 'it is not in the files')}"]
+    return []
+
+
+def _read(world: _World, logs: list[observed.FlowLog], window: tuple[datetime, datetime]) -> _Flows:
+    """Put each connection to the workloads at both ends of it. ``traffic_direction`` does not say whose end a record is
+    about: Cilium 1.19 writes egress for the way there at the client's node and at the server's, and ingress for the
+    way back."""
+    review, out = world.review, _Flows()
+    names: dict[observed.End, list[_Workload]] = {}
+    there: dict[Any, None] = {}
+    back: dict[Any, None] = {}
     for n, r in enumerate(rec for log in logs for rec in log.records):
         if not n % 4096:
             limits.check_time("placing the observed flows", evidence=True)
-        ends = [review.of_pod(e.ns, e.pod) for e in (r.src, r.dst)]
-        named |= ends[0] | ends[1]
-        for e, refs in zip((r.src, r.dst), ends, strict=True):
-            if (e.ns, e.pod) not in review.w._pods:
-                for ref in refs:
-                    gone[ref].add(f"{e.ns}/{e.pod}")
-        if r.direction not in observed.DIRECTIONS:
-            for ref in ends[0] | ends[1]:
-                if (w := world.by_ref.get(ref)) is not None:
-                    for side in w.sides.values():
-                        side.why.append("the flows hold a record of it without a direction")
+        for e in (r.src, r.dst):
+            key = (e.ns, e.pod)
+            if e not in names:
+                found = [world.by_ref[x] for x in sorted(review.of_pod(*key)) if x in world.by_ref] if e.pod else []
+                names[e] = list({w.ref: w for w in found}.values())
+                if e.pod and key not in world.pods:
+                    out.gone |= {w.ref for w in found}
+                    if not found:
+                        out.orphans[e.ns].add(e.pod)
+            if e.ns and not e.pod and not any(x.startswith("reserved:") for x in e.labels):
+                out.nameless[e.ns] += 1
+            for w in names[e]:
+                if (at := r.when) is not None:
+                    out.first[w.ref] = min(out.first.get(w.ref, at), at)
+                    if window[0] <= at <= window[1]:
+                        out.in_window.add(w.ref)
+        # What a policy dropped does not work today, and a trace point is no connection. What the dataplane dropped for
+        # a reason of its own was meant to pass.
+        if r.verdict in observed._NOT_A_VERDICT or (r.verdict == "DROPPED" and r.drop in observed.POLICY_DROPS):
             continue
-        subject, other = (r.src, r.dst) if r.direction == "egress" else (r.dst, r.src)
-        if r.verdict == "FORWARDED" and subject.pod:
-            subjects[subject.ns, subject.pod].add(r.node)
-        # What was dropped does not work today, and a trace point is no connection.
-        if r.reply or r.verdict == "DROPPED" or r.verdict in observed._NOT_A_VERDICT or r.direction not in world.ways:
+        if r.reply:
+            back[r.dst, r.src, r.proto, r.sport] = None
+        else:
+            there[r.src, r.dst, r.proto, r.port] = None
+    held: set[Any] = set()
+    pairs = {(c.ns, c.pod or c.ip, s.ns, s.pod or s.ip) for c, s, _, _ in there}
+    for client, server, proto, port in there:
+        _place(world, names, held, client, server, proto, port)
+    for client, server, proto, port in back:
+        if (client.ns, client.pod or client.ip, server.ns, server.pod or server.ip) in pairs:
+            continue  # the way there was seen, and it names the port of the Pod
+        # An answer may carry the port of the Service instead.
+        behind = {number for w in names[server] for (ns, name), s in world.services.items() if ns == w.ns
+                  for p in running._sub(s, "spec", "ports") or [] if running._sub(p, "port") == port
+                  and w in world.behind(ns, name) for _, number in _ports(world, ns, name, w, port)[0]}  # fmt: skip
+        for number in sorted({port, *behind} - {None}) or [None]:
+            _place(world, names, held, client, server, proto, number)
+    return out
+
+
+def _place(
+    world: _World, names: dict[observed.End, list[_Workload]], held: set[Any], client: observed.End,
+    server: observed.End, proto: str, port: int | None,
+) -> None:  # fmt: skip
+    for way, me, other in (("egress", client, server), ("ingress", server, client)):
+        if way not in world.ways or not names[me]:
             continue
-        peer = review.peer(other, r.direction)
-        if peer.kind == "own-node":
-            continue
-        for ref in ends[0 if r.direction == "egress" else 1]:
-            key = (ref, r.direction, peer, r.proto, r.port)
-            if key in held or ref not in world.by_ref:
-                continue
-            held[key] = observed.Seen(peer, r.proto, r.port)
-            world.by_ref[ref].sides[r.direction].seen.append(held[key])
-    return _Flows(subjects, named, gone)
+        peer = world.review.peer(other, way)
+        for w in names[me]:
+            if way == "ingress" and not other.pod and other.ip.startswith(("169.254.", "fe80:")):
+                peer = observed.Peer("workload", w.refs[0], w.ns, other.ip)  # itself, by way of its Service
+            if (key := (w.ref, way, peer, proto, port)) not in held:
+                held.add(key)
+                w.sides[way].seen.append(observed.Seen(peer, proto, port))
 
 
 # ------------------------------------------------------------------------------------------------- what is needed
-
-
-def _peer(world: _World, w: _Workload, s: observed.Seen) -> tuple[Obj | None, str]:
-    """The peer of a rule for what was seen, and in what it is wider than that."""
-    p = s.peer
-    if p.kind == "workload":
-        other = world.by_ref.get(p.ref)
-        if other is not None and other.on_host:
-            return None, f"{s.shown}: it is on the host's network, so the port is kept for everybody"
-        if other is not None and other.selector is not None:
-            return _of(w, other.ns, other.selector), ""
-        return _of(w, p.ns, {}), f"{s.shown}: its Pods cannot be selected by a label, so their namespace is kept"
-    if p.kind == "external":
-        net = observed._net(p.ip)
-        return {"ipBlock": {"cidr": "::/0" if net is not None and net.version == 6 else "0.0.0.0/0"}}, ""
-    if p.ns and p.ns in world.review.namespaces:
-        return _of(w, p.ns, {}), f"{s.shown}: its namespace is kept"
-    return None, f"{s.shown}: no selector names it, so the port is kept for everybody"
 
 
 def _of(w: _Workload, ns: str, selector: Obj) -> Obj:
@@ -264,44 +395,113 @@ def _of(w: _Workload, ns: str, selector: Obj) -> Obj:
     return {**where, "podSelector": selector}
 
 
+def _peers(world: _World, w: _Workload, s: observed.Seen) -> tuple[list[Obj | None], str]:
+    """The peers of a rule for what was seen, and in what it is wider than that."""
+    p = s.peer
+    if p.kind == "workload" and (other := world.by_ref.get(p.ref)) is not None:
+        if other.on_host:
+            return [None], f"{s.shown}: it is on the host's network, so the port is kept for everybody"
+        if other.selector is not None:
+            return [_of(w, other.ns, other.selector)], ""
+        return [_of(w, other.ns, {})], f"{s.shown}: its Pods cannot be selected by a label, so their namespace is kept"
+    if p.kind == "external":
+        return list(_OUTSIDE), ""
+    if p.ns and p.ns in world.review.namespaces:
+        return [_of(w, p.ns, {})], f"{s.shown}: its namespace is kept"
+    return [None], f"{s.shown}: no selector names it, so the port is kept for everybody"
+
+
+#: Every address outside, of both families: a client that has both may take the other one next time
+_OUTSIDE: tuple[Obj, ...] = ({"ipBlock": {"cidr": "0.0.0.0/0"}}, {"ipBlock": {"cidr": "::/0"}})
+
+
 def _seen(world: _World, w: _Workload, way: str) -> None:
     side = w.sides[way]
+    probes = _probes(w)
     for s in side.seen:
+        if s.peer.kind == "own-node" and s.port in probes:
+            continue
         if s.proto not in observed.PROTOCOLS or s.port is None:
             side.why.append(f"{s.shown} was seen, and a NetworkPolicy cannot name it")
             continue
-        peer, wide = _peer(world, w, s)
-        side.allow(peer, (s.proto, s.port))
+        peers, wide = _peers(world, w, s)
+        for peer in peers:
+            side.allow(peer, (s.proto, s.port))
+            if way == "egress" and s.port in network.DNS_PORTS:  # an answer that is too long is asked again over TCP
+                side.allow(peer, ("TCP", s.port), ("UDP", s.port))
         if wide:
             side.wide.append(wide)
-        if way == "egress" and s.port in network.DNS_PORTS:  # an answer that is too long is asked again over TCP
-            side.allow(peer, ("TCP", s.port), ("UDP", s.port))
     if way == "egress" and not any(s.port in network.DNS_PORTS for s in side.seen):
         side.allow(None, *((proto, port) for proto in ("TCP", "UDP") for port in network.DNS_PORTS))
-        side.kept.append("DNS to anywhere (ports 53 and 5353)")
-    if w.site.obj.get("kind") == "StatefulSet" and w.selector is not None:
+        side.kept.append("DNS to anywhere (ports 53 and 5353), which it was not seen asking")
+    if w.kind == "StatefulSet" and w.selector is not None:
         side.allow({"podSelector": w.selector}, None)
         side.kept.append("everything among its own Pods, which may need it only on a failover")
 
 
-def _fronts(world: _World) -> Iterator[tuple[str, str, int | None, str]]:
+def _boxes(w: _Workload) -> list[Obj]:
+    """Every container of its template and of its Pods, those that run only at the start among them."""
+    return [c for spec in w.specs for k in ("containers", "initContainers") for c in spec.get(k) or []
+            if isinstance(c, dict)]  # fmt: skip
+
+
+def _named(w: _Workload) -> dict[tuple[str, str], int]:
+    """The ports by name. Where a name is there twice Kubernetes takes the first."""
+    out: dict[tuple[str, str], int] = {}
+    for c in _boxes(w):
+        for p in c.get("ports") or []:
+            if p.get("name") and isinstance(p.get("containerPort"), int):
+                out.setdefault((str(p["name"]), str(p.get("protocol") or "TCP").upper()), p["containerPort"])
+    return out
+
+
+def _number(w: _Workload, port: Any, proto: str = "TCP") -> int | None:
+    if isinstance(port, str) and not (port.isascii() and port.isdigit()):
+        port = _named(w).get((port, proto))
+    number = int(port) if port is not None else 0
+    return number if 0 < number < 65536 else None
+
+
+def _probes(w: _Workload) -> set[int | None]:
+    """The ports that the kubelet asks."""
+    out: set[int | None] = set()
+    for c in _boxes(w):
+        for at in ("livenessProbe", "readinessProbe", "startupProbe", "postStart", "preStop"):
+            probe = c.get(at) or running._sub(c, "lifecycle", at) or {}
+            out |= {_number(w, running._sub(probe, k, "port")) for k in ("httpGet", "tcpSocket", "grpc")}
+    return out - {None}
+
+
+def _fronts(world: _World) -> Iterator[tuple[str, str, Any, str]]:
     """(namespace, Service, its port or None for every one, who asks) for each Service that somebody asks whom no
     Pod selector names."""
     for d in world.docs:
-        kind, name = str(d.get("kind")), str(running._sub(d, "metadata", "name"))
-        if kind == "Service" and (
-            running._sub(d, "spec", "type") in ("LoadBalancer", "NodePort") or running._sub(d, "spec", "externalIPs")
-        ):
-            yield ap._ns(d), name, None, f"{running._sub(d, 'spec', 'type')} Service {name}"
+        kind, name = str(d.get("kind")), ap._name(d)
+        if kind == "Service":
+            way = running._sub(d, "spec", "type")
+            if way in ("LoadBalancer", "NodePort") or running._sub(d, "spec", "externalIPs"):
+                yield ap._ns(d), name, None, f"{way if way in ('LoadBalancer', 'NodePort') else 'external'} Service"
         elif kind in _WEBHOOKS:
             for hook in d.get("webhooks") or []:
-                if isinstance(at := running._sub(hook, "clientConfig", "service"), dict):
-                    yield str(at.get("namespace")), str(at.get("name")), at.get("port") or 443, f"webhook {name}"
-        elif kind == "APIService" and isinstance(at := running._sub(d, "spec", "service"), dict):
-            yield str(at.get("namespace")), str(at.get("name")), at.get("port") or 443, f"aggregated API {name}"
+                yield from _client(running._sub(hook, "clientConfig"), f"webhook {name}")
+        elif kind == "CustomResourceDefinition":
+            yield from _client(
+                running._sub(d, "spec", "conversion", "webhook", "clientConfig"), f"conversion of {name}"
+            )
+        elif kind == "APIService":
+            yield from _client(d.get("spec"), f"aggregated API {name}")
         elif kind in _ROUTES:
             for ns, service in _backends(d.get("spec"), ap._ns(d)):
                 yield ns, service, None, f"{kind} {ap._ns(d)}/{name}"
+
+
+def _client(config: Any, who: str) -> Iterator[tuple[str, str, Any, str]]:
+    at, url = running._sub(config, "service"), running._sub(config, "url")
+    if isinstance(at, dict):
+        yield str(at.get("namespace")), str(at.get("name")), at.get("port") or 443, who
+    elif isinstance(url, str) and (m := _URL.match(url)) and ".svc" in m[2]:
+        name, _, rest = m[2].partition(".")
+        yield rest.partition(".")[0], name, int(m[3] or 443), who
 
 
 def _backends(at: Any, ns: str) -> Iterator[tuple[str, str]]:
@@ -322,61 +522,120 @@ def _backends(at: Any, ns: str) -> Iterator[tuple[str, str]]:
                 yield from _backends(held, ns)
 
 
-def _ports(service: Obj, w: _Workload, only: int | None = None) -> tuple[list[Port], list[str]]:
-    """The ports of the Pod behind a Service, and those that cannot be told."""
-    out, lost = [], []
-    for p in running._sub(service, "spec", "ports") or []:
-        if not isinstance(p, dict) or (only is not None and p.get("port") != only):
-            continue
-        number = paths._number(p, w.spec)
-        if number is None:
-            lost.append(f"port {p.get('port')} of Service {ap._name(service)} names a port that its Pods do not name")
-        else:
-            out.append((str(p.get("protocol") or "TCP").upper(), number))
+def _ports(world: _World, ns: str, name: str, w: _Workload, only: Any = None) -> tuple[list[Port], list[str]]:
+    """The ports of the Pods behind a Service, and those that cannot be told."""
+    out: list[Port] = []
+    lost: list[str] = []
+    service = world.services.get((ns, name))
+    asked = [p for p in running._sub(service, "spec", "ports") or [] if isinstance(p, dict)
+             and (only is None or p.get("port") == only)]  # fmt: skip
+    for p in asked:
+        proto = str(p.get("protocol") or "TCP").upper()
+        slices = [x.get("port") for s in world.slices.get((ns, name), []) for x in s.get("ports") or []
+                  if (x.get("name") or "") == (p.get("name") or "")]  # fmt: skip
+        given = {_number(w, p.get("targetPort") or p.get("port"), proto), *slices}
+        numbers = sorted(n for n in given if isinstance(n, int))
+        if not numbers:
+            lost.append(f"port {p.get('port')} of Service {name} names a port that its Pods do not name")
+        out += [(proto, n) for n in numbers]
+    if not asked and (only is not None or running._sub(service, "spec", "clusterIP") != "None"):
+        lost.append(f"Service {name} has no port {only if only is not None else 'at all'}")
     return out, lost
 
 
-def _declared(world: _World) -> None:
+def _declared(world: _World, left: running._Report) -> None:
     """What a manifest says somebody will ask, whether anybody did or not."""
-    services = {(ap._ns(s), ap._name(s)): s for s in world.services}
     if "ingress" in world.ways:
         for ns, name, only, who in _fronts(world):
-            service = services.get((ns, name))
-            for w in world.behind(service) if service is not None else []:
+            behind = world.behind(ns, name)
+            where = f"{who} {name}" if who.endswith("Service") else f"{who}, Service {name}"
+            if not behind and ns in world.spaces:
+                left.open("nothing in the files answers for it, so what it needs is not kept", f"{where} in {ns}",
+                          f"front={ns}/{name}")  # fmt: skip
+            for w in behind:
                 side = w.sides["ingress"]
-                ports, lost = _ports(service or {}, w, only)
+                ports, lost = _ports(world, ns, name, w, only)
                 side.why += lost
                 side.allow(None, *ports)
-                side.kept += [f"{proto} {port} for everybody: {who}" for proto, port in ports]
-    texts = {w.ref: _text(w.spec) for w in world.all}
-    for (ns, name), service in services.items():
+                side.kept += [f"{proto} {port} for everybody: {where}" for proto, port in ports]
+        for w in world.all:
+            for c in _boxes(w):
+                for p in c.get("ports") or []:
+                    if p.get("hostPort") and not w.on_host:
+                        proto = str(p.get("protocol") or "TCP").upper()
+                        w.sides["ingress"].allow(None, (proto, p["containerPort"]))
+                        w.sides["ingress"].kept.append(f"{proto} {p['containerPort']} for everybody: its hostPort")
+    _by_name(world)
+
+
+def _by_name(world: _World) -> None:
+    """Keep the way to each Service that the configuration of a workload names."""
+    texts = {w.ref: _texts(w) for w in world.all}
+    short: dict[tuple[str, str], tuple[str, str]] = {k: k for k in world.services}
+    for key, s in world.services.items():
+        leads = str(running._sub(s, "spec", "externalName") or "").split(".")
+        if running._sub(s, "spec", "type") == "ExternalName" and len(leads) > 2 and leads[2] == "svc":
+            short[key] = (leads[1], leads[0])
+    for (ns, name), at in short.items():
         limits.check_time("looking for the Services that manifests name")
-        behind = world.behind(service)
+        behind = world.behind(*at)
+        ip = str(running._sub(world.services[ns, name], "spec", "clusterIP") or "")
         for caller in world.all if behind else []:
-            if name not in texts[caller.ref]:
-                continue
-            where = paths._mentions(caller.spec, name, ns, caller.ns == ns)
+            where = next((what for what, value in texts[caller.ref] if (name in value or (ip and ip in value))
+                          and _says(value, name, ns, caller.ns == ns, ip)), None)  # fmt: skip
             if where is None:
                 continue
             for w in behind:
-                ports, _ = _ports(service, w)
+                ports: list[Port | None] = [*_ports(world, *at, w)[0]]
+                if running._sub(world.services.get(at), "spec", "clusterIP") == "None" or not ports:
+                    ports = [None]  # a headless Service leads to the Pod itself, on whatever port the client names
                 for way, me, other in (("ingress", w, caller), ("egress", caller, w)):
-                    if way not in world.ways:
-                        continue
-                    peer = None if other.on_host else _of(me, other.ns, other.selector or {})
-                    side = me.sides[way]
-                    known = side.rules.get(observed.sanitize_key(peer), (None, set()))[1]
-                    side.allow(peer, *ports)
-                    side.kept += [f"{proto} {port} {_SIDE[way]} {other.ref}: {caller.ref} names Service {ns}/{name} "
-                                  f"in {where}" for proto, port in ports if (proto, port) not in known]  # fmt: skip
+                    if way in world.ways and me is not other:
+                        me.sides[way].allow(None if other.on_host else _of(me, other.ns, other.selector or {}), *ports)
+                        shown = ", ".join(f"{p[0]} {p[1]}" if p else "every port" for p in ports)
+                        me.sides[way].kept.append(
+                            f"{shown} {_SIDE[way]} {other.ref}: {caller.ref} names Service {ns}/{name} in {where}"
+                        )
+    if "egress" in world.ways:
+        for w in world.all:
+            for what, value in texts[w.ref]:
+                for port in _outside(value, world):
+                    for peer in _OUTSIDE:
+                        w.sides["egress"].allow(peer, ("TCP", port))
+                    w.sides["egress"].kept.append(f"TCP {port} to any address outside: {what} names one")
 
 
-def _text(spec: Obj) -> str:
+def _texts(w: _Workload) -> list[tuple[str, str]]:
     out = []
-    for box in paths._boxes(spec):
-        out += [str(e.get("value")) for e in box.get("env") or [] if isinstance(e, dict)]
-        out += [str(x) for k in ("command", "args") for x in box.get(k) or []]
-    return "\n".join(out)
+    for c in _boxes(w):
+        out += [(f"variable {str(e.get('name'))[:60]}", e["value"]) for e in c.get("env") or []
+                if isinstance(e.get("value"), str)]  # fmt: skip
+        out += [(k, x) for k in ("command", "args") for x in c.get(k) or [] if isinstance(x, str)]
+    return list(dict.fromkeys(out))
+
+
+def _says(value: str, name: str, ns: str, same: bool, ip: str) -> bool:
+    """Whether a value names a Service: its full name, with a Pod's before it or not, or the short one in its own
+    namespace. One too many keeps a way that nobody uses, and one too few cuts one."""
+    if ip not in ("", "None") and re.search(rf"(?<![\w.]){re.escape(ip)}(?![\w.]*\d)", value):
+        return True
+    before = r"(?:^|(?<=[\s,;=@\"'(\[{|.])|(?<=//))"
+    full = rf"{before}{re.escape(name)}\.{re.escape(ns)}(?![\w-])"
+    alone = rf"{before}{re.escape(name)}(?=$|[\s:/,;\"')\]}}|?])"
+    return bool(re.search(full, value) or (same and re.search(alone, value)))
+
+
+def _outside(value: str, world: _World) -> set[int]:
+    """The ports of addresses outside the cluster that a value names."""
+    found = [(m[2], int(m[3]) if m[3] else _SCHEMES.get(m[1].lower(), 0)) for m in _URL.finditer(value)]
+    found += [(m[1], int(m[2])) for m in _HOST.finditer(value)]
+    out = set()
+    for host, port in found:
+        parts = host.lower().rstrip(".").split(".")
+        inside = len(parts) < 2 or "svc" in parts or parts[-1] == "local" or parts[1] in world.review.namespaces
+        if not inside and 0 < port < 65536 and host != "127.0.0.1":
+            out.add(port)
+    return out
 
 
 # ------------------------------------------------------------------------------------------------- the files
@@ -384,18 +643,14 @@ def _text(spec: Obj) -> str:
 
 def _policy(w: _Workload, way: str) -> Obj:
     side = w.sides[way]
-    kind, _, rest = w.ref.partition("/")
-    about = {"kube-noob.io/for": w.ref}
+    about = {MARK: "open" if side.why else "keep", "kube-noob.io/for": w.ref}
     if side.why:
         about["kube-noob.io/left-open"] = "; ".join(dict.fromkeys(side.why))[:500]
     return {
         "apiVersion": "networking.k8s.io/v1",
         "kind": "NetworkPolicy",
-        "metadata": {
-            "name": tripwires._policy_name(f"{'open' if side.why else 'keep'}-{way}", kind, rest.partition("/")[2]),
-            "namespace": w.ns,
-            "annotations": about,
-        },
+        # The same name whether it is open or not, so that a later run replaces it.
+        "metadata": {"name": tripwires._policy_name(way, w.kind, w.name), "namespace": w.ns, "annotations": about},
         "spec": {"podSelector": w.selector, "policyTypes": [_TYPE[way]], way: [{}] if side.why else side.spec(way)},
     }
 
@@ -404,58 +659,108 @@ def _deny(ns: str, ways: Sequence[str]) -> Obj:
     return {
         "apiVersion": "networking.k8s.io/v1",
         "kind": "NetworkPolicy",
-        "metadata": {"name": f"{NAME}-{'-'.join(ways)}", "namespace": ns},
+        "metadata": {"name": NAME, "namespace": ns, "annotations": {MARK: "deny"}},
         "spec": {"podSelector": {}, "policyTypes": [_TYPE[w] for w in ways]},
     }
 
 
-def _denied(world: _World, ns: str, way: str) -> bool:
-    """Whether a policy of today already holds every Pod of the namespace in this direction."""
-    return any(p["metadata"]["namespace"] == ns and not p["spec"].get("podSelector")
-               and _TYPE[way] in netpol.policy_types(p["spec"]) for p in world.review.inv.policies)  # fmt: skip
+def _today(world: _World, ns: str, way: str) -> list[Obj]:
+    return [p for p in world.review.inv.policies
+            if p["metadata"]["namespace"] == ns and _TYPE[way] in netpol.policy_types(p["spec"])]  # fmt: skip
 
 
-def _check(world: _World, written: list[Obj]) -> None:
-    """Ask the evaluator, with the files among the policies, about every connection that was seen."""
+def _hold(world: _World, ns: str, members: list[_Workload]) -> None:
+    """Whom a policy of today holds already, and whether one more could open or cut something."""
+    for way in world.ways:
+        today = _today(world, ns, way)
+        for w in members:
+            by = [any(netpol.selector_matches(p["spec"].get("podSelector"), x) for p in today) for x in w.labels]
+            w.sides[way].held = any(by)
+            if any(by) and False in by and not w.on_host:
+                world.waits[ns].append(f"a policy of today holds some of the Pods of {w.ref} for {way}, by a label "
+                                       "that the others or its template do not have")  # fmt: skip
+        for w in members:
+            for v in members:
+                if v is not w and not w.on_host and not w.sides[way].held and v.sides[way].held and not v.on_host \
+                        and any(_selected(w, x) for x in v.labels):  # fmt: skip
+                    world.waits[ns].append(f"the labels of {w.ref} also select {v.ref}, which a policy of today holds "
+                                           f"for {way}, and one more would open it")  # fmt: skip
+
+
+def _ordered(world: _World, ns: str, members: list[_Workload]) -> list[_Workload]:
+    """Each workload before those whose policy also selects its Pods: a Pod that is selected has to have what it needs
+    from then on."""
+    before = {w.ref: {v.ref for v in members if v is not w and any(_selected(w, x) for x in v.labels)} for w in members}
+    out: list[_Workload] = []
+    left = sorted(members, key=lambda w: w.ref)
+    while left:
+        done = {w.ref for w in out}
+        ready = [w for w in left if before[w.ref] <= done]
+        if not ready:
+            world.waits[ns].append(f"{left[0].ref} and {left[1].ref} have labels that select each other's Pods, so "
+                                   "neither can be closed before the other")  # fmt: skip
+            return members
+        out += ready
+        left = [w for w in left if w not in ready]
+    return out
+
+
+def _check(world: _World, written: list[Obj], logs: list[observed.FlowLog]) -> None:
+    """Ask the evaluator, with the files among the policies, about every connection that was seen: once by the rules
+    of each side, and once from the records themselves, of the Pods as they run."""
     review = observed._Review([*world.docs, *written], world.cni)
     spaces = {p["metadata"]["namespace"] for p in written}
     for w in world.asked:
-        me = review.endpoint(w.ref)
+        me = review.endpoint(w.refs[0])
         if w.ns not in spaces or w.on_host or me is None:
             continue
         selecting = observed._selecting(review, w.ns, me)
         for way, side in w.sides.items():
-            if side.held:
-                continue
             _, grid = observed._grid(selecting, way)
-            for s in side.seen:
+            for s in side.seen if not side.held else []:
+                limits.check_time("asking about every connection again")
+                if s.peer.kind == "own-node" or s.port is None:
+                    continue
                 far = observed._far(review, s.peer)
-                for cell in grid:
-                    anybody = cell.default or (cell.peer is None and cell.port is None)
-                    if anybody or (far is None and cell.peer is None and _names(cell.port, s)):
-                        break
-                    if far is not None and observed._matches(review, cell, w.ns, me, far, s):
-                        break
-                else:
-                    if far is None and s.peer.ns:
-                        continue  # a Pod that is gone, of a namespace that is kept
+                if far is None and s.peer.ns:
+                    continue  # a Pod that is gone, of a namespace that is kept
+                if not any(_through(review, cell, w.ns, me, far, s) for cell in grid):
                     raise KubeNoobError(f"the files would cut {way} {s.shown} of {w.ref}, which was seen: not written")
+    asked: set[Any] = set()
+    for r in (rec for log in logs for rec in log.records):
+        client, server, port = r.src, r.dst, r.port
+        key = (client.ns, client.pod, server.ns, server.pod, r.proto, port)
+        pods = [(e.ns, "pod", e.pod) for e in (client, server)]
+        if key in asked or r.reply or r.verdict != "FORWARDED" or port is None or r.proto not in observed.PROTOCOLS \
+                or not {client.ns, server.ns} & spaces or any(p not in review.inv.workloads for p in pods):  # fmt: skip
+            continue
+        asked.add(key)
+        limits.check_time("asking about every connection again")
+        ends = [f"{e.ns}/pod/{e.pod}" for e in (client, server)]
+        was, now = (netpol.check_reachability(inv, ends[0], ends[1], port, r.proto, suggest=False)["verdict"]
+                    for inv in (world.review.inv, review.inv))  # fmt: skip
+        if now == "denied" and was != "denied" and client != server:
+            raise KubeNoobError(f"the files would cut {ends[0]} from {ends[1]} at {r.proto} {port}, which was seen: "
+                                "not written")  # fmt: skip
 
 
-def _names(port: Any, s: observed.Seen) -> bool:
-    return isinstance(port, dict) and (port.get("protocol", "TCP"), port.get("port")) == (s.proto, s.port)
+def _through(review: Any, cell: observed.Cell, ns: str, me: netpol.Endpoint, far: Any, s: observed.Seen) -> bool:
+    if cell.default or (cell.peer is None and cell.port is None):
+        return True
+    if far is not None:
+        return observed._matches(review, cell, ns, me, far, s)
+    port = cell.port
+    return (
+        cell.peer is None and isinstance(port, dict) and (port.get("protocol"), port.get("port")) == (s.proto, s.port)
+    )
 
 
-def _file(number: int, of: int, ns: str, policies: list[Obj], says: list[str]) -> str:
-    comment = tripwires._comment
-    out = comment("\n".join([
-        f"Step {number} of {of}: default-deny for namespace {ns}. Written by kube-noob policy default-deny, applied by "
-        "nobody.", *says,
-    ]))  # fmt: skip
+def _file(title: str, policies: list[Obj], says: list[str]) -> str:
+    out = tripwires._comment("\n".join([title, *says]))
     for p in policies:
         out += "---\n" + yaml.dump(p, Dumper=tripwires._PolicyDumper, sort_keys=False, width=4096)
     if [d for d in sanitize.safe_load_all_bounded(out) if d is not None] != policies:
-        raise KubeNoobError(f"the file for namespace {ns} does not read back as it was made: not written")
+        raise KubeNoobError("a file does not read back as it was made: not written")
     return out
 
 
@@ -470,51 +775,27 @@ def report(
     egress: bool = False,
     namespaces: Sequence[str] = (),
     cni: str | None = None,
+    complete: bool = False,
     accepted: Iterable[str] = (),
 ) -> tuple[Obj, dict[str, str]]:
-    """The steps, and the file of each by its name."""
-    left = running._Report()
-    docs = [o for o in running._objects(files, left) if isinstance(o.get("metadata"), dict)]
+    """The steps, and the files by their names."""
     when = (runtime.parse_time(window[0]), runtime.parse_time(window[1]))
     if when[0] >= when[1]:
         raise ConfigError("the window's start is not before its end")
-    ways = ("ingress", "egress") if egress else ("ingress",)
-    world = _World(docs, cni, ways, namespaces)
-    flows = _read(world, logs)
-    unread = sum(log.unread for log in logs)
-    all_ = ["the flows are not said to be unfiltered (--flows-unfiltered)"] if not unfiltered else []
-    if unread or not logs:
-        all_.append(f"{unread} lines of the flows could not be read" if logs else "no flows are given")
-    nodes = _watched_nodes(world, logs, when)
-    live = {ref for ref, _ in world.review.named if world.review.placed.keys.get(ref)}
+    left = running._Report()
     try:
-        _declared(world)
-        for w in world.asked:
-            for way, side in w.sides.items():
-                selecting = observed._selecting(world.review, w.ns, w.me)
-                side.held = bool(observed._grid(selecting, way)[0])
-                _seen(world, w, way)
-                side.why = [*_unwatched(world, w, logs, when, flows, unfiltered, all_, nodes, live),
-                            *side.why]  # fmt: skip
-    except (AttributeError, TypeError) as exc:
-        raise ConfigError(
-            f"a workload or a Service has a field that is not of its type ({type(exc).__name__})"
-        ) from exc
-
-    for w in world.all:
-        if w.ref not in live and w.ref not in flows.named and running._sub(w.site.obj, "spec", "suspend") is not True:
-            left.open("no Pod of it ran in the window, so whom it asks is not known: it is let through only where its "
-                      "manifest names a Service", w.ref, f"quiet={w.ref}")  # fmt: skip
-    steps, texts, notes = _steps(world, left)
+        docs = [o for o in running._objects(files, left) if isinstance(o.get("metadata"), dict)]
+        ways = ("ingress", "egress") if egress else ("ingress",)
+        steps, texts, notes = _answer(docs, logs, when, ways, unfiltered, namespaces, cni, complete, left)
+    except (AttributeError, TypeError, ValueError, KeyError, RecursionError) as exc:
+        if isinstance(exc, ConfigError):
+            raise
+        raise ConfigError(f"an object has a field that is not of its type ({type(exc).__name__})") from exc
     known = {key for _, key in left.unsettled if key}
     asked = {str(a) for a in accepted}
     for x in sorted(asked - known):
         left.open(f"nothing here is accepted as {x}: give it exactly as the report prints it", "-")
     open_ = {k: who for k, who in left.unsettled.items() if k[1] not in asked & known}
-    if world.skipped:
-        notes.append(
-            f"{running._some(world.skipped)} hold the cluster itself and are left out; name one with -n to ask"
-        )
 
     from kube_noob.sanitize import visible
 
@@ -535,87 +816,140 @@ def report(
     }, texts  # fmt: skip
 
 
-def _unwatched(
-    world: _World, w: _Workload, logs: list[observed.FlowLog], when: tuple[datetime, datetime],
-    flows: _Flows, unfiltered: bool, all_: list[str], nodes: list[str], live: set[str],
-) -> list[str]:  # fmt: skip
-    """Why what this workload does was not seen for the whole window; [] when it was."""
-    if all_:
-        return all_
-    if w.ref not in live and w.ref not in flows.named:
-        return ["no Pod of it ran in the window"]
-    if not nodes:
-        made = observed.when(running._sub(w.site.obj, "metadata", "creationTimestamp"))
-        if made is None or made > when[0]:
-            return ["it is younger than the window, or does not say how old it is"]
-        return []
-    own = observed._witness(
-        world.review, w.ref, logs, when, flows.subjects, sorted(flows.gone.get(w.ref, ())), unfiltered
-    )[0]
-    return [f"it was not watched for the whole window: {own[0]}", nodes[0]] if own else []
-
-
-def _steps(world: _World, left: running._Report) -> tuple[list[Obj], dict[str, str], list[str]]:
-    rows: list[tuple[Any, str, list[str], list[_Workload]]] = []
+def _answer(
+    docs: list[Obj], logs: list[observed.FlowLog], when: tuple[datetime, datetime], ways: Sequence[str],
+    unfiltered: bool, namespaces: Sequence[str], cni: str | None, complete: bool, left: running._Report,
+) -> tuple[list[Obj], dict[str, str], list[str]]:  # fmt: skip
     notes: list[str] = []
+    ours = [d for d in docs if d.get("kind") == "NetworkPolicy" and running._sub(d, "metadata", "annotations", MARK)]
+    if ours:
+        notes.append(f"{len(ours)} policies of an earlier run are there. They are written anew, and count for nothing")
+        docs = [d for d in docs if not any(d is x for x in ours)]
+    kinds = {str(d.get("kind")) for d in docs}
+    if not complete:
+        absent = [k for k in _NEEDED if k not in kinds]
+        what = f" They hold no {', '.join(absent)}, nor say whether there is one." if absent else ""
+        left.open(f"do the files hold every object of every kind that is asked for here (--complete)?{what}", "-",
+                  "complete")  # fmt: skip
+    world = _World(docs, cni, ways, namespaces)
+    flows = _read(world, logs, when)
+    unread = sum(log.unread for log in logs)
+    if not unfiltered:
+        flows.all_.append("the flows are not said to be unfiltered (--flows-unfiltered)")
+    if unread or not logs:
+        flows.all_.append(f"{unread} lines of the flows could not be read" if logs else "no flows are given")
+    _nodes(world, logs, when, flows)
+    _declared(world, left)
+    for w in world.asked:
+        why = _unwatched(w, flows, when)
+        for way, side in w.sides.items():
+            _seen(world, w, way)
+            side.why = [*why, *side.why]
+    for ns in world.spaces:
+        for pod in sorted(flows.orphans.get(ns, ())):
+            left.open("it ran in the window, and nothing in the files makes it again: what starts like it would be "
+                      "closed", f"Pod {ns}/{pod}", f"gone={ns}")  # fmt: skip
+        if flows.nameless.get(ns):
+            left.open(f"{flows.nameless[ns]} records are about it and name no Pod", ns, f"nameless={ns}")
+    for w in world.all:
+        if not w.pods and w.ref not in flows.in_window and not _suspended(world, w):
+            left.open("no Pod of it ran in the window, so whom it asks is not known: it is let through only where its "
+                      "manifest names a Service", w.ref, f"quiet={w.ref}")  # fmt: skip
+    if world.skipped:
+        notes.append(f"{running._some(world.skipped)}: these hold the cluster itself and are left out; name one with "
+                     "-n to ask about it")  # fmt: skip
+    steps, texts = _steps(world, logs, left, notes)
+    return steps, texts, list(dict.fromkeys(notes))
+
+
+def _suspended(world: _World, w: _Workload) -> bool:
+    return any(running._sub(world.review.sites[r].obj, "spec", "suspend") is True for r in w.refs)
+
+
+def _steps(
+    world: _World, logs: list[observed.FlowLog], left: running._Report, notes: list[str]
+) -> tuple[list[Obj], dict[str, str]]:
+    rows: list[tuple[Any, str, list[str], list[_Workload]]] = []
     taken = {(ap._ns(d), ap._name(d)) for d in world.docs if d.get("kind") == "NetworkPolicy"}
     for ns in world.spaces:
         members = [w for w in world.asked if w.ns == ns]
-        ways = [way for way in world.ways if not _denied(world, ns, way)]
-        waits = list(dict.fromkeys(world.refused.get(ns, [])))
-        waits += [f"{w.ref}: its Pods have no label of their own to select them by" for w in members
-                  if w.selector is None and not w.on_host and any(not w.sides[x].held for x in ways)]  # fmt: skip
+        ways = []
+        for way in world.ways:
+            whole = [p for p in _today(world, ns, way) if not _narrow(p["spec"].get("podSelector"))]
+            if any(not p["spec"].get(way) for p in whole):
+                notes.append(f"every Pod of {ns} is held by a default-deny for {way} already")
+                continue
+            if whole:
+                world.waits[ns].append(f"the policy {whole[0]['metadata']['name']} lets somebody in or out for every "
+                                       f"Pod of it, so a default-deny for {way} would not close that")  # fmt: skip
+            ways.append(way)
         if not ways:
-            notes.append(f"every Pod of {ns} is held by a default-deny already")
             continue
-        if waits:
+        _hold(world, ns, members)
+        world.waits[ns] += [f"{w.ref}: its Pods have no label to select them by that the next one will have too"
+                            for w in members if w.selector is None and not w.on_host]  # fmt: skip
+        inside = [w for w in members if not w.on_host]
+        notes += [f"{w.ref} is on the host's network, which no NetworkPolicy holds" for w in members if w.on_host]
+        inside = _ordered(world, ns, inside) if not world.waits[ns] else inside
+        names = {tripwires._policy_name(way, w.kind, w.name) for w in inside for way in ways} | {NAME}
+        if clash := sorted(n for n in names if (ns, n) in taken):
+            world.waits[ns].append(f"it holds a policy named {clash[0]} that is not of this command")
+        if waits := list(dict.fromkeys(world.waits[ns])):
             left.open(f"{ns} has to wait: {waits[0]}" + (f" (and {len(waits) - 1} more)" if waits[1:] else ""), ns,
                       f"waits={ns}")  # fmt: skip
             continue
         # The one that fewest others ask comes first: what goes wrong there is felt least, and it is good practice.
         callers = {s.peer.ref or s.peer.ip or s.peer.ns for w in members for s in w.sides.get("ingress", _Side()).seen
-                   if s.peer.ns != ns}  # fmt: skip
+                   if s.peer.ns != ns and s.peer.kind != "own-node"}  # fmt: skip
         front = any("for everybody" in k for w in members for side in w.sides.values() for k in side.kept)
-        rows.append(((front, len(callers), len(members), ns), ns, ways, members))
-    steps, texts, written = [], {}, []
-    for n, (_, ns, ways, members) in enumerate(sorted(rows, key=lambda r: r[0]), 1):
-        policies, closes, says = [], [], []
-        opened, kept, wide = [], [], []
-        for w in members:
-            for way in ways:
+        rows.append(((front, len(callers), len(members), ns), ns, ways, inside))
+    steps: list[Obj] = []
+    texts: dict[str, str] = {}
+    written: list[Obj] = []
+    for n, (_, ns, ways, inside) in enumerate(sorted(rows, key=lambda r: r[0]), 1):
+        policies, says = [], []
+        told: dict[str, list[str]] = {"closes": [], "leftOpen": [], "keptDeclared": [], "keptWider": []}
+        for way in ways:
+            for w in inside:
                 side = w.sides[way]
-                if w.on_host:
-                    notes.append(f"{w.ref} is on the host's network, which no NetworkPolicy holds")
-                elif not side.held:
-                    policies.append(_policy(w, way))
-                    if side.why:
-                        why = list(dict.fromkeys(side.why))
-                        opened.append(f"{way} of {w.ref}: {why[0]}")
-                        left.open(f"left open, because {'; '.join(why)}", f"{way} of {w.ref}", f"open={way}:{w.ref}")
-                    else:
-                        closes.append(f"{way} of {w.ref}")
-                        kept += [f"{w.ref}: {k}" for k in dict.fromkeys(side.kept)]
-                        wide += [f"{w.ref}: {k}" for k in dict.fromkeys(side.wide)]
+                if side.held:
+                    continue
+                policies.append(_policy(w, way))
+                if side.why:
+                    why = list(dict.fromkeys(side.why))
+                    told["leftOpen"].append(f"{way} of {w.ref}: {why[0]}")
+                    left.open(f"left open, because {'; '.join(why)}", f"{way} of {w.ref}", f"open={way}:{w.ref}")
+                else:
+                    told["closes"].append(f"{way} of {w.ref}")
+                    told["keptDeclared"] += [f"{w.ref}: {k}" for k in dict.fromkeys(side.kept)]
+                    told["keptWider"] += [f"{w.ref}: {k}" for k in dict.fromkeys(side.wide)]
         policies.append(_deny(ns, ways))
-        clash = sorted(p["metadata"]["name"] for p in policies if (ns, p["metadata"]["name"]) in taken)
-        if clash:
-            left.open(f"{ns} has to wait: it holds a policy named {clash[0]} already", ns, f"waits={ns}")
-            continue
+        for key, title in _TITLES.items():
+            says += [f"{title}:", *(f"  {x}" for x in told[key])] if told[key] else []
         name = f"{n:02d}-{ns}.yaml"
-        told = {"Closed but for what is below": closes, "Left open, and why": opened,
-                "Kept though nobody was seen using it": kept, "Kept wider than it was seen": wide}  # fmt: skip
-        for title, some in told.items():
-            says += [f"{title}:", *(f"  {x}" for x in some)] if some else []
-        texts[name] = _file(n, len(rows), ns, policies, says)
+        who = "Written by kube-noob policy default-deny, applied by nobody."
+        texts[name] = _file(f"Step {n} of {len(rows)}: default-deny for namespace {ns}. {who}", policies, says)
+        texts[f"undo/{name}"] = _file(
+            f"The undo of step {n}, for kubectl delete -f: the default-deny goes first, and each policy before those "
+            "that a Pod of it still needs. Not for kubectl apply.", policies[::-1], [])  # fmt: skip
         written += policies
-        steps.append({
-            "step": n, "namespace": ns, "file": name, "closes": closes, "leftOpen": opened, "keptUnseen": kept,
-            "keptWider": wide, "apply": f"kubectl apply -f {name}", "undo": f"kubectl delete -f {name}",
-            "watch": f"hubble observe --namespace {ns} --verdict DROPPED --follow",
-        })  # fmt: skip
+        steps.append({"step": n, "namespace": ns, "file": name, "undo": f"undo/{name}", **told,
+                      "watch": f"hubble observe --namespace {ns} --verdict DROPPED --follow"})  # fmt: skip
     if written:
-        _check(world, written)
-    return steps, texts, list(dict.fromkeys(notes))
+        _check(world, written, logs)
+    return steps, texts
+
+
+def _narrow(selector: Any) -> bool:
+    return isinstance(selector, dict) and bool(selector.get("matchLabels") or selector.get("matchExpressions"))
+
+
+_TITLES = {
+    "closes": "closed but for what is below",
+    "leftOpen": "left open",
+    "keptDeclared": "kept because it is declared, whether it was seen or not",
+    "keptWider": "kept wider than it was seen",
+}
 
 
 def exit_code(r: Obj) -> int:
@@ -626,14 +960,14 @@ def text(r: Obj, where: str = "") -> str:
     lines = [f"kube-noob policy default-deny: {r['verdict']} ({', '.join(r['directions'])})"]
     for s in r["steps"]:
         lines.append(f"step {s['step']}: {s['namespace']} ({len(s['closes'])} closed, {len(s['leftOpen'])} left open)")
-        for title, key in (("left open", "leftOpen"), ("kept though nobody was seen using it", "keptUnseen"),
-                           ("kept wider than it was seen", "keptWider")):  # fmt: skip
-            lines += [f"  {title}: {x}" for x in s[key][:10]]
+        for key in ("leftOpen", "keptDeclared", "keptWider"):
+            lines += [f"  {_TITLES[key]}: {x}" for x in s[key][:10]]
             if len(s[key]) > 10:
-                lines.append(f"  {title}: and {len(s[key]) - 10} more, in the file")
+                lines.append(f"  {_TITLES[key]}: and {len(s[key]) - 10} more, in the file")
         if where:
-            at = f"{where.rstrip('/')}/{s['file']}"
-            lines += [f"  apply: kubectl apply -f {at}", f"  watch: {s['watch']}", f"  undo:  kubectl delete -f {at}"]
+            apply, undo = (shlex.quote(f"{where.rstrip('/')}/{s[k]}") for k in ("file", "undo"))
+            lines += [f"  apply: kubectl apply -f {apply}", f"  watch: {s['watch']}",
+                      f"  undo:  kubectl delete --ignore-not-found -f {undo}"]  # fmt: skip
     for title, rows in (
         ("not determined", r["notDetermined"]),
         ("not determined, accepted with --accept and not counted", r["acceptedUndetermined"]),
@@ -643,7 +977,7 @@ def text(r: Obj, where: str = "") -> str:
         for x in rows:
             lines.append(f"  - {running._some(x['containers']) + ': ' if x['containers'] else ''}{x['what']}")
             if title == "not determined" and "acceptAs" in x:
-                lines.append(f"    looked into and fine? --accept '{x['acceptAs']}'")
+                lines.append(f"    looked into and fine? --accept {shlex.quote(x['acceptAs'])}")
     lines += [f"worth knowing: {n}" for n in r["notes"]]
     if r["steps"] and not where:
         lines.append("write the files with -o DIR; nothing is applied")

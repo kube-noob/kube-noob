@@ -3924,16 +3924,18 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         help="Switch on default-deny NetworkPolicies one namespace after the other, and cut nothing that is needed",
         description="Reads what is there and what Hubble saw, and writes one file for each namespace: a policy for "
         "each workload that keeps what it needs, and the default-deny. Kept is each connection that was seen, and what "
-        "a manifest declares although nobody was seen using it: the ports of LoadBalancer and NodePort Services, of "
-        "Ingresses and routes, of webhooks and aggregated APIs, and the Services that another workload's configuration "
-        "names. A workload whose traffic was not watched for the whole window is left open by name, so the namespace "
+        "a manifest declares, seen or not: the ports of LoadBalancer and NodePort Services, of Ingresses and routes, "
+        "of webhooks and aggregated APIs, and the Services that another workload's configuration names. A "
+        "workload whose traffic was not watched for the whole window is left open by name, so the namespace "
         "can be closed around it. The files are read back and asked about every connection that was seen before they "
         "are written. Nothing is applied. Exit codes: 0 every step closes everything, or nothing is left to do, 5 "
         "something is left open or not known, 2 a usage error, 4 refused. Example: kubectl get nodes,namespaces,pods,"
-        "deployments,statefulsets,daemonsets,replicasets,jobs,cronjobs,services,networkpolicies,ingresses,"
-        "validatingwebhookconfigurations,mutatingwebhookconfigurations,apiservices -A -o yaml > export.yaml && "
-        "kube-noob policy default-deny -f export.yaml --flows flows.json --flows-unfiltered --window-start "
-        "2026-12-01T00:00:00Z --window-end 2026-12-08T00:00:00Z -o steps/",
+        "deployments,statefulsets,daemonsets,replicasets,jobs,cronjobs,services,endpointslices,networkpolicies,"
+        "ingresses,validatingwebhookconfigurations,mutatingwebhookconfigurations,apiservices,customresourcedefinitions "
+        "-A -o yaml > export.yaml && kube-noob policy default-deny -f export.yaml --complete --flows flows.json "
+        "--flows-unfiltered --window-start 2026-12-01T00:00:00Z --window-end 2026-12-08T00:00:00Z -o steps/. Add the "
+        "routes of your cluster (routes.route.openshift.io, httproutes.gateway.networking.k8s.io) and its own "
+        "workloads (deploymentconfigs, rollouts)",
     )
     pdd.add_argument("-f", "--file", action="append", required=True, help="the export: YAML, a directory or -")
     pdd.add_argument(
@@ -3963,6 +3965,11 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
     )
     pdd.add_argument(
         "--egress", action="store_true", help="close what goes out as well; first see the incoming side work"
+    )
+    pdd.add_argument(
+        "--complete",
+        action="store_true",
+        help="the files hold every object of the kinds in the example, so a kind that is not in them does not exist",
     )
     pdd.add_argument(
         "--cni", default=None, help="the network plugin as NAME or NAME:VERSION, where admin policies exist"
@@ -7783,10 +7790,18 @@ def _policy_default_deny(a: argparse.Namespace, fmt: str) -> int:
             with Path(f).open("rb") as handle:
                 logs.append(observed.read(f, handle))
         report, files = isolate.report(
-            read, logs, (a.window_start, a.window_end), a.flows_unfiltered, a.egress, a.only_namespaces, a.cni, a.accept
+            read,
+            logs,
+            (a.window_start, a.window_end),
+            a.flows_unfiltered,
+            a.egress,
+            a.only_namespaces,
+            a.cni,
+            a.complete,
+            a.accept,
         )
     if target is not None and files:
-        target.mkdir(parents=True, exist_ok=True)
+        (target / "undo").mkdir(parents=True, exist_ok=True)
         for name, body in files.items():
             (target / name).write_text(body, encoding="utf-8")
     where = str(target) if target is not None and files else ""

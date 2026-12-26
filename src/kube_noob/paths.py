@@ -544,7 +544,8 @@ def _declared(spec: Obj) -> list[Port]:
 
 def _names_of_ports(spec: Obj) -> dict[tuple[str, str], int]:
     ports = [p for c in _boxes(spec) for p in c.get("ports") or [] if p.get("name") and p.get("containerPort")]
-    return {(str(p["name"]), str(p.get("protocol") or "TCP").upper()): p["containerPort"] for p in ports}
+    # Of two ports with one name Kubernetes takes the first.
+    return {(str(p["name"]), str(p.get("protocol") or "TCP").upper()): p["containerPort"] for p in reversed(ports)}
 
 
 def _number(port: Obj, spec: Obj) -> int | None:

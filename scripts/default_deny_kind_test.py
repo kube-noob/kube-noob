@@ -34,8 +34,8 @@ IMAGE = "registry.k8s.io/e2e-test-images/agnhost:2.47"
 CHART, CHART_VERSION = "https://helm.cilium.io/", "1.19.3"
 DOCKER, KIND, KUBECTL, HELM = (shutil.which(x) or x for x in ("docker", "kind", "kubectl", "helm"))
 KINDS = "nodes,namespaces,pods,deployments.apps,statefulsets.apps,daemonsets.apps,replicasets.apps,jobs.batch,"
-KINDS += "cronjobs.batch,services,networkpolicies.networking.k8s.io,ingresses.networking.k8s.io,"
-KINDS += "validatingwebhookconfigurations,mutatingwebhookconfigurations,apiservices"
+KINDS += "cronjobs.batch,services,endpointslices,networkpolicies.networking.k8s.io,ingresses.networking.k8s.io,"
+KINDS += "validatingwebhookconfigurations,mutatingwebhookconfigurations,apiservices,customresourcedefinitions"
 OUTSIDE = 9099
 NODES = f"""kind: Cluster
 apiVersion: kind.x-k8s.io/v1alpha4
@@ -219,20 +219,22 @@ def main() -> int:
         watched = flows(home)
         (home / "export.json").write_text(run(KUBECTL, "get", KINDS, "-A", "-o", "json"), encoding="utf-8")
         words = [sys.executable, "-m", "kube_noob.cli", "policy", "default-deny", "-f", str(home / "export.json"),
-                 *watched, "--flows-unfiltered", "--window-start", start, "--window-end", end, "--egress"]  # fmt: skip
+                 *watched, "--flows-unfiltered", "--window-start", start, "--window-end", end, "--egress",
+                 "--complete", "-n", "web", "-n", "shop"]  # fmt: skip
         steps = home / "steps"
         p = subprocess.run([*words, "-o", str(steps)], capture_output=True, text=True, check=False, timeout=300)
         print(p.stdout, p.stderr, flush=True)
         r = json.loads(subprocess.run([*words, "--format", "json"], capture_output=True, text=True, check=False).stdout)
         expect("two steps, for web and shop", {s["namespace"] for s in r["steps"]} == {"web", "shop"}, r["steps"])
-        expect("nothing is left open", not [x for s in r["steps"] for x in s["leftOpen"]], r["notDetermined"])
-        kept = " ".join(x for s in r["steps"] for x in s["keptUnseen"])
+        still = [x for s in r["steps"] for x in s["leftOpen"] if "CronJob/shop/yearly" not in x]
+        expect("only what never ran is left open", not still, r["notDetermined"])
+        kept = " ".join(x for s in r["steps"] for x in s["keptDeclared"])
         expect("what nobody used is kept by name", "names Service shop/db" in kept and "NodePort" in kept, kept)
-        for path in sorted(steps.iterdir()):
+        for path in sorted(steps.glob("*.yaml")):
             print(path.read_text(encoding="utf-8"), flush=True)
 
         needed = [*USED, *DECLARED]
-        for path in sorted(steps.iterdir()):
+        for path in sorted(steps.glob("*.yaml")):
             print(run(KUBECTL, "apply", "-f", str(path)), flush=True)
             time.sleep(8)
             expect(f"after {path.name} what is needed works", not (bad := cut(needed)), bad)
@@ -250,8 +252,9 @@ def main() -> int:
                                capture_output=True, text=True, check=False)  # fmt: skip
             expect(f"new Pods of {ns} get ready", p.returncode == 0, p.stderr)
         expect("and what is needed works for them", not (bad := cut(needed)), bad)
-        for path in sorted(steps.iterdir()):
-            run(KUBECTL, "delete", "-f", str(path))
+        for path in sorted(steps.glob("*.yaml")):
+            run(KUBECTL, "delete", "-f", str(steps / "undo" / path.name))
+            expect(f"while {path.name} is undone what is needed works", not (bad := cut(needed)), bad)
         time.sleep(8)
         expect("without the steps all of it is open", not (bad := cut(CLOSED)), bad)
     finally:

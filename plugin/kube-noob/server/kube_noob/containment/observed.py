@@ -121,6 +121,7 @@ class Record:
     at: str
     when: datetime | None
     node: str
+    sport: int | None = None  # the port of the source, which is the server's in a reply
 
 
 @dataclass(frozen=True)
@@ -192,6 +193,12 @@ def _l4(value: Any) -> tuple[str, int | None]:
     return "", None
 
 
+def _source_port(value: Any) -> int | None:
+    held = next((b for b in value.values() if isinstance(b, dict)), {}) if isinstance(value, dict) else {}
+    port = held.get("source_port")
+    return port if isinstance(port, int) and not isinstance(port, bool) and 0 < port < 65536 else None
+
+
 def _record(body: dict[str, Any]) -> Record | Lost | bool | None:
     """A flow, a loss record, None for a record that is no connection (zero events lost), False for a line that is
     not a Hubble record this reader knows."""
@@ -222,6 +229,7 @@ def _record(body: dict[str, Any]) -> Record | Lost | bool | None:
         at=at,
         when=when(at),
         node=node or _text(flow.get("node_name")),
+        sport=_source_port(flow.get("l4")),
     )
 
 
