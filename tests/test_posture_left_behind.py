@@ -660,6 +660,18 @@ def test_what_a_pod_that_he_was_in_holds() -> None:
     assert r["findings"] == [] and r["verdict"] == "not-determined"
 
 
+def test_another_image_has_the_secrets_that_were_there() -> None:
+    """The patch names none, and somebody who makes the Deployment again does not take the password back."""
+    image = {"spec": {"template": {"spec": {"containers": [{"name": "c", "image": "evil/x"}]}}}}
+    log = [ev(5, "patch", "deployments.apps", "shop", "web", code=200, requestObject=image),
+           ev(20, "delete", "deployments.apps", "shop", "web", who="alice", code=200),
+           ev(21, "create", "deployments.apps", "shop", "web", who="alice")]  # fmt: skip
+    web = thing("Deployment", "shop", "web", 21, "apps/v1")
+    web["spec"] = {"template": {"spec": {"containers": [], "volumes": [{"secret": {"secretName": "db-login"}}]}}}
+    r = told(log, [*FULL, web])
+    assert r["verdict"] == "not-determined" and "deployments.apps shop/web (Secret db-login)" in str(r["notDetermined"])
+
+
 def test_the_work_of_an_operator_that_he_was_in() -> None:
     robot = {"who": "system:serviceaccount:argo:argo", "pod": "argo-0"}
     enter = ev(1, "create", "pods/exec", "argo", "argo-0", code=101)
@@ -675,6 +687,21 @@ def test_the_work_of_an_operator_that_he_was_in() -> None:
            ev(3, "delete", "configmaps", "argo", "work", code=200, **robot)]  # fmt: skip
     r = told(log, FULL)
     assert r["findings"] == [] and r["removedByHim"] == []
+    # Another pod that he was in takes a guard away, and that is missing.
+    policy = "networkpolicies.networking.k8s.io"
+    other = {"who": "system:serviceaccount:shop:web", "pod": "web-0"}
+    log = [enter, ev(2, "create", "pods/exec", "shop", "web-0", code=101),
+           ev(3, "create", policy, "shop", "n", **robot),
+           ev(4, "delete", policy, "shop", "n", code=200, **other)]  # fmt: skip
+    assert "is still missing" in str(told(log, [*FULL, thing("NetworkPolicy", "x", "x", 0, "networking.k8s.io/v1")]))
+    # A pod that the operator made, and that he was in as well
+    log = [enter, ev(2, "create", "pods", "shop", "step-1", **robot),
+           ev(3, "create", "pods/exec", "shop", "step-1", code=101)]  # fmt: skip
+    step = thing("Pod", "shop", "step-1", 2)
+    step["spec"] = {"containers": [], "volumes": [{"secret": {"secretName": "s3-key"}}]}
+    r = told(log, [*FULL, step])
+    assert "pods shop/step-1 still runs, and he was inside" in str(r["findings"])
+    assert "shop/step-1 (Secret s3-key)" in str(r["notDetermined"])
 
 
 def test_a_name_that_was_given_is_one_name() -> None:
@@ -983,7 +1010,9 @@ def test_what_the_pods_got() -> None:
     path = [{"op": "add", "path": "/spec/template/spec/volumes/-", "value": {}}]
     for verb, kind, body, there_ in (
         ("create", "pods", None, True), ("create", "pods", {"spec": {"containers": []}}, False),
-        ("create", "deployments.apps", {"spec": {}}, True), ("patch", "deployments.apps", spec, False),
+        ("create", "deployments.apps", {"spec": {}}, True), ("patch", "deployments.apps", spec, True),
+        ("update", "deployments.apps", spec, False), ("create", "deployments.apps", spec, False),
+        ("patch", "pods/ephemeralcontainers", {"spec": {"ephemeralContainers": []}}, True),
         ("patch", "deployments.apps", {"spec": {"replicas": 1}}, False), ("patch", "deployments.apps", path, True),
         ("patch", "deployments.apps", {"spec": {"template": {"metadata": {}}}}, True),
         ("patch", "deployments.apps", [{"path": "/spec/replicas"}], False),

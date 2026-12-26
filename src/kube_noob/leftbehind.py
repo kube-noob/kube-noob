@@ -225,7 +225,7 @@ class Trail:
     #: does not show. Each with the last time
     lost: dict[str, tuple[str, datetime | None]] = field(default_factory=dict)
     others: dict[str, datetime | None] = field(default_factory=dict)
-    unseen: dict[str, datetime | None] = field(default_factory=dict)
+    unseen: dict[str, tuple[Key, datetime | None]] = field(default_factory=dict)
     elsewhere: dict[str, set[int]] = field(default_factory=lambda: defaultdict(set))
     log: accounts._Log | None = None
     since: datetime | None = None
@@ -378,10 +378,12 @@ def _spec(body: Any) -> Obj:
     return {}
 
 
-def _unseen(body: Any, made: bool) -> bool:
-    """Whether the log leaves out what the pods of something got."""
+def _unseen(body: Any, whole: bool) -> bool:
+    """Whether the log leaves out what the pods of something got. A patch with another image runs his program with all
+    the Secrets that the workload had, and names none."""
     if isinstance(body, dict):
-        return not _spec(body) and (made or _at(body, "spec", "template") is not None)
+        parts = [_at(body, "spec", k) for k in ("template", "jobTemplate", "ephemeralContainers")]
+        return not _spec(body) if whole else any(x is not None for x in parts)
     if isinstance(body, list):  # a JSON patch
         paths = [str(x.get("path")) for x in _dicts(body)]
         return any((not p or p.startswith("/spec")) and p != "/spec/replicas" for p in paths)
@@ -761,8 +763,13 @@ class _Reader:
         elif e.resource in _SENDS:
             self.lose(f"sends={_label(key)}", f"{login} {how}, with which the API server can send what others ask it "
                       "for to somewhere else or change it: that is not in this log", when)  # fmt: skip
-        if (of == ("", "pods") or _GROUPS.get(e.resource) == e.group) and e.sub != "scale" and _unseen(body, made):
-            t.unseen[f"{_kind(key)} {at}"] = _later(t.unseen.get(f"{_kind(key)} {at}"), when)
+        if (
+            (of == ("", "pods") or _GROUPS.get(e.resource) == e.group)
+            and e.sub != "scale"
+            and _unseen(body, made or e.verb == "update")
+        ):
+            at_, known = f"{_kind(key)} {at}", t.unseen.get(f"{_kind(key)} {at}")
+            t.unseen[at_] = key, _later(known[1] if known else None, when)
         spec = _spec(body)
         for secret in sorted(_uses(spec)):
             self.deed(t.read, (e.ns, secret), when, login, sure)
@@ -785,7 +792,7 @@ def _settle(t: Trail) -> None:
         own = maybe = over = False  # whether it is what he made, or may be, and whether what he made is being removed
         for o in ops:
             if o.what == "removed":
-                own = own or (maybe and not o.sure)  # a pod that he was in made it and removes it: its own work
+                own = own or (maybe and now is not None and now.by == o.login)  # the own work of a pod that he was in
                 before = there or not o.unsure  # what was removed was there, whatever the log has of how it came
                 if o.login is not None and before and not own and not over and (
                     key not in t.removed or t.removed[key].back
@@ -1052,6 +1059,7 @@ _LIMITS = [
     "It follows what the audit log holds, and needs the log of every API server. What he did on a node, in a database "
     "or in a cloud is not in it, and neither is what he did outside the cluster with a Secret.",
     "It names the Secrets that he read, and not ConfigMaps or logs, which can hold a password too.",
+    "What a pod that he was in made and took away again is taken for its own work.",
     "The clocks of the API servers have to agree within two seconds.",
     "A log counts as whole when no hour of it is empty, and an export as fresh within ten minutes of its end.",
     "It takes a login that he got for his from then on, until somebody else makes its object again. One that somebody "
@@ -1257,17 +1265,22 @@ class _Report:
             return False
         return not (owners - {str(_at(root, "metadata", "uid"))}) & self.now.uids
 
+    def holds(self, key: Key) -> str:
+        """The Secrets and the node that something has by the export."""
+        spec = _spec(self.now.find(key)) if self.now else {}
+        node = _takes_node(spec)
+        has = [*(f"Secret {s}" for s in sorted(_uses(spec))), *([node] if node else [])]
+        return f" ({_some(has)})" if has else ""
+
     def entered(self) -> None:
         still, held = {}, {}
         for (ns, name), x in sorted(self.t.entered.items(), key=lambda kv: (_said(kv[1].when), kv[0])):
             key = ("", "pods", ns, name)
             own = self.t.things.get(key)
-            if own is not None and own.made and not own.gone:
+            if own is not None and own.made and own.sure and not own.gone:
                 continue  # it is his, and told as that
             there, born = (self.now.find(key), self.now.born(key)) if self.now else (None, None)
-            spec = _spec(there)
-            has = [*(f"Secret {s}" for s in sorted(_uses(spec))), *([_takes_node(spec)] if _takes_node(spec) else [])]
-            held[f"{ns}/{name}" + (f" ({_some(has)})" if has else "")] = x.last
+            held[f"{ns}/{name}{self.holds(key)}"] = x.last
             if there is not None and not (born and x.last and born > x.last + _SLACK):
                 self.findings.append({
                     "id": "still-inside", "severity": "medium", "objects": [_label(key)],
@@ -1357,7 +1370,7 @@ class _Report:
         for k, (what, last) in sorted(t.lost.items()):
             self.open(f"lost={_digest(k, last)}", what)
         if t.unseen:
-            names = sorted(t.unseen)
+            names = [f"{label}{self.holds(key)}" for label, (key, _) in sorted(t.unseen.items())]
             self.open(f"unseen={_digest(sorted(t.unseen.items()))}", "the log does not hold what the pods of these got"
                       f", such as Secrets or their node: {_some(names)}", names)  # fmt: skip
         reads = {f"{ns or 'every namespace'}/{name or '*'}": x.last for (ns, name), x in t.read.items()}
