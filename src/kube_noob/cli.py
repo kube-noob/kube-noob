@@ -4532,6 +4532,29 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         help="one that is meant to be so, exactly as the report prints it: shown and not counted; repeat",
     )
 
+    pug = posub.add_parser(
+        "unguarded",
+        help="Which attack paths no guard of the cluster stops",
+        description="posture scan lists the ways from outside to a node or to rights in the API. This asks the guards "
+        "in the files about each: Pod Security, ValidatingAdmissionPolicies and Kyverno's rules. It writes the "
+        "requests that somebody on the path would make next, such as a privileged pod in each namespace the account "
+        "may write to, and says which guard refuses it, which only reports it, and what nobody stops. A webhook whose "
+        "rules are not in the files is not determined. Offline: it reads files only. Exit codes: 0 every way is refused "
+        "or there is none, 1 a way is open or only reported, 2 a usage error, 4 refused, such as more than 20,000 "
+        "objects, 5 not determined. Example: kubectl get namespaces,pods,deployments,statefulsets,daemonsets,jobs,"
+        "cronjobs,services,ingresses,serviceaccounts,roles,clusterroles,rolebindings,clusterrolebindings,nodes,"
+        "validatingadmissionpolicies,validatingadmissionpolicybindings,validatingwebhookconfigurations -A -o yaml "
+        "> export.yaml && kube-noob posture unguarded -f export.yaml",
+    )
+    pug.add_argument("-f", "--file", action="append", required=True, help="exported objects: file, directory or '-'")
+    pug.add_argument(
+        "--accept",
+        action="append",
+        default=[],
+        metavar="ID",
+        help="one that is meant to be so, exactly as the report prints it: shown and not counted; repeat",
+    )
+
     psc = posub.add_parser(
         "seccomp",
         help="What a seccomp profile lets through, as containerd and CRI-O read it",
@@ -10006,6 +10029,19 @@ def _posture_tokens(a: argparse.Namespace, fmt: str) -> int:
     return tokens.exit_code(report)
 
 
+def _posture_unguarded(a: argparse.Namespace, fmt: str) -> int:
+    """`kube-noob posture unguarded` (G678)."""
+    from kube_noob import unguarded
+    from kube_noob.attack_paths import refuse_if_no_objects
+    from kube_noob.yamlio import load_documents
+
+    files = [(name, load_documents(text)) for name, text in _yaml_files(a.file)]
+    refuse_if_no_objects([d for _, docs in files for d in docs])
+    report = unguarded.report(files, a.accept)
+    _tprint(unguarded.text(report)) if a.format == "text" else _emit(report, fmt)
+    return unguarded.exit_code(report)
+
+
 def _posture_applied(a: argparse.Namespace, fmt: str) -> int:
     """`kube-noob posture applied` (G634)."""
     from kube_noob import applied
@@ -10101,6 +10137,7 @@ def _posture(a: argparse.Namespace, s: Settings, fmt: str) -> int:
         "images": _posture_images,
         "accounts": _posture_accounts,
         "tokens": _posture_tokens,
+        "unguarded": _posture_unguarded,
         "seccomp": _posture_seccomp,
     }
     if run := whole.get(a.posture_cmd):
