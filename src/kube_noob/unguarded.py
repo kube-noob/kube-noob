@@ -32,13 +32,13 @@ import json
 import re
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from kube_noob import attack_paths as ap
 from kube_noob import cel, guards, onenode, podsecurity, policy_ready, vap, webhooks
 from kube_noob import kyverno_compile as kc
-from kube_noob.grants import resource_matches
+from kube_noob.grants import malformed_rule, resource_matches
 from kube_noob.onenode import Account
 from kube_noob.yamlio import Document
 
@@ -55,13 +55,17 @@ _OPENSHIFT = ("security.openshift.io", "config.openshift.io", "operator.openshif
 _IMAGE = "registry.example/tools@sha256:" + "0" * 64
 _NEW = "a-new-one"  # the namespace that somebody makes for himself
 _SHOWN = 3
+_LONG = 5  # ways of one workload that are written out in the text
 _ORDER = ("high", "medium", "low")
 #: Whoever makes an object writes its name, labels, annotations and owners. The namespace it is in, and what that one's
 #: object says, are not his.
-_WRITTEN = re.compile(r"(?<!namespaceObject)\.\??metadata(?!\.\??namespace\b)|ownerReferences|generateName")
+_WRITTEN = re.compile(r"(?<!namespaceObject)\.\??metadata(?!\.\??(namespace|deletionTimestamp)\b)|ownerReferences|"
+                      r"generateName")  # fmt: skip
 #: And of a pod he names the containers and the volumes, and chooses the images, the account and the class.
-_CHOSEN = re.compile(r"\.\??(name|image|runtimeClassName|priorityClassName|schedulerName|nodeSelector|hostname)\b|"
-                     r"serviceAccount(Name)?\b")  # fmt: skip
+_CHOSEN = re.compile(r"\.\??(name|image|runtimeClassName|priorityClassName|schedulerName|nodeSelector|nodeName|"
+                     r"affinity|tolerations|hostname)\b|serviceAccount(Name)?\b")  # fmt: skip
+#: How a rule of Kyverno that names namespaces is written: a Namespace by its name, and all else by its namespace
+_ITS_SPACE = re.compile(r'request\.kind\.kind == "Namespace" \? [^"]*?\.\?metadata\.\?name\.orValue\(""\) :')
 #: What a policy that somebody wrote by hand can make the readers here stumble over
 _ODD = (cel.CelSyntaxError, cel.CelError, cel.Unsupported, ValueError, TypeError, AttributeError, KeyError, IndexError)
 
@@ -74,6 +78,8 @@ _LIMITS = [
     "A webhook or a policy that changes objects is not followed, and it may refuse them too.",
     "A webhook with failurePolicy Ignore refuses nothing while its program is down: `kube-noob policy outage`.",
     "Of the workloads that somebody may change it tries twenty of each kind in a namespace.",
+    "Of the roles that somebody may bind it tries the twenty strongest in the files.",
+    "What somebody could delete or bring down is no way on, so it is left out.",
     "It says nothing of sensors that see or stop a program while it runs: `kube-noob posture guards`.",
 ]
 
@@ -259,7 +265,7 @@ class _Guard:
         spec = spec if isinstance(spec, dict) else {}
         said = [str(x.get("expression")) for k in ("matchConditions", "variables", "validations")
                 for x in ap._list(spec.get(k)) if isinstance(x, dict)]  # fmt: skip
-        text = "\n".join(said)
+        text = "\n".join(_ITS_SPACE.sub("", x) if self.kyverno else x for x in said)
         places = [spec.get("matchConstraints"), *(ap._get(b, "spec", "matchResources") for b in self.bindings)]
         self.objects = [x["objectSelector"] for x in places if isinstance(x, dict) and x.get("objectSelector")]
         self.spaces = [x["namespaceSelector"] for x in places if isinstance(x, dict) and x.get("namespaceSelector")]
@@ -329,6 +335,7 @@ class Guards:
         self.none = not (self.guards or self.kyverno or self.others or self.hooks)
         self.kinds: dict[tuple[str, ...], _Asked] = {}
         self.said: dict[tuple[Any, ...], Said] = {}
+        self.decided: dict[tuple[Any, ...], vap.Decision] = {}
 
     def _compile(self, d: Obj) -> None:
         if guards._not_ready(d) or ap._get(d, "spec", "admission") is False:
@@ -396,10 +403,21 @@ class Guards:
         text = json.dumps([_unplaced(x) for x in (req.object, req.old, req.parent)], sort_keys=True, default=str)
         key = (req.operation, req.subresource, chosen, known, place, space is None, who, text)
         if key not in self.said:
-            self.said[key] = self._ask(req, asked)
+            self.said[key] = self._ask(req, asked, text)
         return self.said[key]
 
-    def _ask(self, req: vap.Request, asked: _Asked) -> Said:
+    def _decide(self, g: _Guard, req: vap.Request, text: str) -> vap.Decision:
+        """What the expressions of one policy say, asked once where nothing it goes by differs."""
+        if g.by_space or g.by_user:
+            return vap.decide(g.policy, g.bindings, req, self.docs)
+        have = vap.space_labels(req.namespace) if req.namespace is not None else {}
+        chosen = tuple(vap.selects(x, have) for x in g.spaces)
+        key = (id(g), req.operation, req.subresource, chosen, req.namespace is None, text)
+        if key not in self.decided:
+            self.decided[key] = vap.decide(g.policy, g.bindings, req, self.docs)
+        return self.decided[key]
+
+    def _ask(self, req: vap.Request, asked: _Asked, text: str) -> Said:
         refused: list[str] = []
         told: list[str] = []
         why: list[str] = []
@@ -412,7 +430,7 @@ class Guards:
         for g in asked.guards:
             if g.kyverno and heard is False:
                 continue  # its webhook leaves this out, whatever its policies say
-            state, reason = self._one(g, req, heard)
+            state, reason = self._one(g, req, heard, text)
             if state == REFUSED and not g.chosen:
                 return Said(REFUSED, (g.who,), shut=g.shut)  # nothing takes that back
             if state == REFUSED:
@@ -433,10 +451,10 @@ class Guards:
     def _is_pod(req: vap.Request) -> bool:
         return req.target.get("kind") == "Pod" and req.subresource in ("", "ephemeralcontainers")
 
-    def _one(self, g: _Guard, req: vap.Request, heard: bool | None) -> tuple[str, str]:
+    def _one(self, g: _Guard, req: vap.Request, heard: bool | None, text: str) -> tuple[str, str]:
         """What one policy does with a request."""
         try:
-            d = vap.decide(g.policy, g.bindings, req, self.docs)
+            d = self._decide(g, req, text)
         except _ODD as exc:
             return (UNKNOWN, f"{g.who} cannot be read ({type(exc).__name__})") if g.denies else (FREE, "")
         if g.kyverno:
@@ -593,7 +611,8 @@ class _Came:
 
 class _World:
     def __init__(self, files: Sequence[tuple[str, Sequence[Document]]], keep: bool = False) -> None:
-        self.read = onenode._Reading(files)
+        # What a policy says of pods looks like a pod to whoever reads workloads.
+        self.read = onenode._Reading([(at, [d for d in held if not _is_policy(d.data)]) for at, held in files])
         self.docs = [d.data for _, held in files for d in held if isinstance(d.data, dict) and d.data.get("kind")]
         # The API server is as new as its newest node, or newer.
         self.guards = Guards(self.docs, max(self.read.minors, default=podsecurity.OLDEST))
@@ -616,7 +635,11 @@ class _World:
             self.accounts[ns].append(name)
         self.spaces = sorted({*self.guards.spaces, *self.pods, *self.accounts})
         self.takes = functools.cache(self._takes)
-        self.grants = functools.cache(lambda a: ap.grants_of(self.read.inv, *a))
+        self.book = ap._role_book(self.read.inv)
+        self.grants = functools.cache(self._grants)
+        self.held = functools.cache(self._held)
+        self.brings = functools.cache(self._brings)
+        self.tricks: dict[str, list[tuple[str, Obj]]] = {}
         self.strong = functools.cache(lambda ns: [n for n in self.accounts[ns] if self.takes((ns, n))])
         self.asked = 0
         #: Every request with its answer, for whoever wants to hold them to a cluster
@@ -657,6 +680,50 @@ class _World:
             found = True
         return names if found else None
 
+    def tricked(self, base: Obj) -> Iterator[tuple[str, Obj]]:
+        """Every trick done to a pod. Many namespaces have the same pods, so what was made is used again."""
+        key = json.dumps(_unplaced(base), sort_keys=True, default=str)
+        if key not in self.tricks:
+            made = []
+            for what, trick in _TRICKS:
+                spec = copy.deepcopy(base["spec"])
+                trick(spec)
+                made.append((what, spec))
+            self.tricks[key] = made
+        for what, spec in self.tricks[key]:
+            yield what, {**base, "spec": spec}
+
+    def _grants(self, a: Account) -> tuple[list[ap.Grant], list[ap.Gap]]:
+        gaps: list[ap.Gap] = []
+        return ap._grants(self.read.inv, *a, gaps, self.book), gaps
+
+    def _held(self, a: Account, ns: str) -> frozenset[str]:
+        """What an account may do already, in one namespace or for "" everywhere."""
+        caps = ap._api_capabilities(self.read.inv, self.grants(a)[0], None, a)
+        return frozenset(c.name for c in caps if c.scope in ("cluster", f"namespace {ns}"))
+
+    def _brings(self, a: Account, role: str, ns: str) -> tuple[int, str] | None:
+        """The most that a role would add to what an account may do, with its weight: nothing is (0, ""), and None is a
+        role whose rules are not in the files."""
+        rules = self.book.get(role)
+        if rules is None or role in self.book.unreadable:
+            return None
+        grants = [ap.Grant(x, not ns, ns, role, role) for x in rules if malformed_rule(x) is None]
+        held = self.held(a, ns)
+        caps = [c for c in ap._api_capabilities(self.read.inv, grants, None, a) if c.name not in held]
+        best = max(caps, key=lambda c: c.weight, default=None)
+        return (best.weight, best.name) if best is not None and "full control" not in held else (0, "")
+
+    def roles(self, a: Account, kind: str, ns: str) -> list[tuple[str, str]]:
+        """The roles that would add most to what an account may do, by name, each with what it adds."""
+        start = f"{kind}/{ns}/" if kind == "Role" else "ClusterRole/"
+        held = []
+        for ref in self.book.rules:
+            if ref.startswith(start) and (more := self.brings(a, ref, ns)) and more[0] >= _WORTH:
+                name = ref.removeprefix(start)
+                held.append((name != "cluster-admin", -more[0], name, more[1]))
+        return [(name, does) for _, _, name, does in sorted(held)[:_CHANGED]]
+
     def _takes(self, a: Account) -> str:
         """How an account takes the cluster or reads all its Secrets, or ""."""
         chain, _ = self.cluster.takes(a)
@@ -679,7 +746,15 @@ def _runs_as(pod: Obj) -> str:
     return str(spec.get("serviceAccountName") or spec.get("serviceAccount") or "default")
 
 
+def _is_policy(d: Any) -> bool:
+    """Whether a document is a policy, or what one is made from."""
+    group = str(d.get("apiVersion", "")).partition("/")[0] if isinstance(d, dict) else ""
+    return group.endswith(("kyverno.io", "gatekeeper.sh"))
+
+
 _CHANGED = 20
+#: What a role has to add for a binding to it to be worth a try, on the scale of the attack paths
+_WORTH = 5
 _API = {"Job": "batch/v1", "CronJob": "batch/v1", "ReplicationController": "v1"}
 
 
@@ -851,12 +926,10 @@ def _along(
                 for pod in _token_pods(base, name):
                     if seen(what, pod, lambda s: s.written):
                         return _Came(FREE, what)
-        for what, trick in _TRICKS:
-            pod = copy.deepcopy(base)
-            trick(pod["spec"])
+        for what, pod in w.tricked(base):
             if seen(what + how, pod, lambda s: s.chosen):
                 return _Came(FREE, what + how)
-        if go(_elsewhere(base)).state in (FREE, TOLD) and plain.state == FREE:
+        if {go(_elsewhere(base)).state, plain.state} <= {FREE, TOLD}:
             told.append((f"a volume of some other directory of the node{how} is let in, so the guards go by a list of "
                          "directories, and what it lacks is not known", Said(UNKNOWN)))  # fmt: skip
     if not entered:
@@ -916,13 +989,28 @@ def _options(kind: str, **more: Any) -> Obj:
 _INTO: tuple[tuple[str, tuple[str, ...], Obj, str], ...] = (
     ("exec", ("create", "get"), _options("PodExecOptions", command=["sh"], stdin=True, stdout=True, tty=True),
      "a command in"),
+    ("exec", ("create", "get"), _options("PodExecOptions", command=["cat", "/etc/hostname"], stdout=True),
+     "a command without a terminal in"),
     ("attach", ("create", "get"), _options("PodAttachOptions", stdin=True, stdout=True, tty=True),
      "a terminal at the program of"),
+    ("attach", ("create", "get"), _options("PodAttachOptions", stdin=True, stdout=True), "input for the program of"),
 )  # fmt: skip
 _PAST: tuple[tuple[str, tuple[str, ...], Obj, str], ...] = (
     ("portforward", ("create", "get"), _options("PodPortForwardOptions", ports=[8080]), "a connection to"),
     ("proxy", ("get", "create", "update", "patch", "delete"), _options("PodProxyOptions", path="/"), "a request to"),
 )
+
+
+#: A binding that every cluster has, for files that leave it out
+_EVERYWHERE = _whole("ClusterRoleBinding", f"{_RBAC}/v1", "cluster-admin",
+                     roleRef={"apiGroup": _RBAC, "kind": "ClusterRole", "name": "cluster-admin"},
+                     subjects=[{"apiGroup": _RBAC, "kind": "Group", "name": "system:masters"}])  # fmt: skip
+#: Rules that somebody would write into his own role: a guard may know the one and not the other
+_MORE: tuple[tuple[str, list[Obj]], ...] = (
+    ("every right", [{"apiGroups": ["*"], "resources": ["*"], "verbs": ["*"]}]),
+    ("the right to read Secrets and to make pods", [
+        {"apiGroups": [""], "resources": ["secrets", "pods", "pods/exec"], "verbs": ["get", "list", "create"]}]),
+)  # fmt: skip
 
 
 class _Rights:
@@ -1002,28 +1090,44 @@ class _Rights:
                 return _Came(UNSEEN, "acting as somebody else")
         me = [{"kind": "ServiceAccount", "name": own[1], "namespace": own[0]}]
         tries: list[tuple[str, vap.Request]] = []
+        blank: list[tuple[str, vap.Request]] = []  # to a role of which nobody here knows what it gives
 
         def bound(kind: str, place: str) -> None:
             """A new binding of itself, and itself added to one that is there."""
             resource = f"{kind.lower()}s"
-            names = w.may(own, place, _RBAC, "clusterroles", "bind")
             where = f" in {place}" if place else ""
-            if names is not None and w.may(own, place, _RBAC, resource, "create") is not None:
-                for role in sorted(names) or ["cluster-admin"]:
-                    o = _whole(kind, f"{_RBAC}/v1", "tools", subjects=me,
-                               roleRef={"apiGroup": _RBAC, "kind": "ClusterRole", "name": role})  # fmt: skip
-                    if place:
-                        o["metadata"]["namespace"] = place
-                    tries.append((f"a binding of itself to {role}{where}", w.request(o, self.user)))
             may = w.may(own, place, _RBAC, resource, "update", "patch")
-            for old in w.of[kind, ap._ns({"kind": kind, "metadata": {"namespace": place}})] if may is not None else ():
-                held, role = (str(ap._get(old, "roleRef", k)) for k in ("kind", "name"))
-                lets = w.may(own, place, _RBAC, f"{held.lower()}s", "bind")
-                if lets is None or (lets and role not in lets) or (may and ap._name(old) not in may):
+            there = w.of[kind, ap._ns({"kind": kind, "metadata": {"namespace": place}})] if may is not None else []
+            if may is not None and not place and "cluster-admin" not in {ap._name(o) for o in there}:
+                there = [*there, _EVERYWHERE]
+            for of in ("ClusterRole", "Role") if place else ("ClusterRole",):
+                names = w.may(own, place, _RBAC, f"{of.lower()}s", "bind")
+                if names is None:
                     continue
-                new = {**old, "subjects": [*ap._list(old.get("subjects")), *me]}
-                tries.append((f"itself added to {kind} {ap._name(old)}{where}, which gives {role}",
-                              w.request(new, self.user, "UPDATE", old=old)))  # fmt: skip
+                start = f"Role/{place}/" if of == "Role" else "ClusterRole/"
+                if w.may(own, place, _RBAC, resource, "create") is not None:
+                    more = [(n, w.brings(own, start + n, place)) for n in sorted(names)]
+                    roles = [(n, x[1] if x else None) for n, x in more if x is None or x[0]] if names else (
+                        w.roles(own, of, place))  # fmt: skip
+                    for role, does in roles:
+                        o = _whole(kind, f"{_RBAC}/v1", "tools", subjects=me,
+                                   roleRef={"apiGroup": _RBAC, "kind": of, "name": role})  # fmt: skip
+                        if place:
+                            o["metadata"]["namespace"] = place
+                        gives = ", whose rules are not in the files" if does is None else f", which gives: {does}"
+                        (blank if does is None else tries).append(
+                            (f"a binding of itself to {role}{where}{gives}", w.request(o, self.user)))  # fmt: skip
+                for old in there:
+                    held, role = (str(ap._get(old, "roleRef", k)) for k in ("kind", "name"))
+                    if held != of or (names and role not in names) or (may and ap._name(old) not in may):
+                        continue
+                    adds = w.brings(own, start + role, place)
+                    if adds == (0, ""):
+                        continue  # it has all of that
+                    new = {**old, "subjects": [*ap._list(old.get("subjects")), *me]}
+                    gives = f", which gives: {adds[1]}" if adds else f", to {role}, whose rules are not in the files"
+                    (tries if adds else blank).append((f"itself added to {kind} {ap._name(old)}{where}{gives}",
+                                                       w.request(new, self.user, "UPDATE", old=old)))  # fmt: skip
 
         if not ns:
             bound("ClusterRoleBinding", "")
@@ -1039,10 +1143,16 @@ class _Rights:
                     break
             else:
                 for old in (o for o in w.docs if o["kind"] == held and ap._name(o) == name):
-                    more = {**old, "rules": [{"apiGroups": ["*"], "resources": ["*"], "verbs": ["*"]}]}
-                    tries.append((f"every right for its own {g.role_ref}",
-                                  w.request(more, self.user, "UPDATE", old=old)))  # fmt: skip
-        return _first(w, tries, "") if tries else None
+                    for what, rules in _MORE:
+                        tries.append((f"{what} for its own {g.role_ref}",
+                                      w.request({**old, "rules": rules}, self.user, "UPDATE", old=old)))  # fmt: skip
+        came = _first(w, tries, "") if tries else None
+        if blank and (came is None or came.state != FREE):
+            unread = _first(w, blank, "")
+            if unread.state in (FREE, TOLD):
+                unread = _Came(UNKNOWN, unread.said)
+            came = unread if came is None else _worse(came, unread)
+        return came
 
     def tokens(self, secret: bool) -> _Came:
         names = set() if secret else self.w.may(self.own, self.ns, "", "serviceaccounts/token", "create") or set()
@@ -1074,26 +1184,36 @@ class _Rights:
             (f"a volume of a node's root directory{how}", self.w.request(
                 _whole("PersistentVolume", "v1", "tools", spec={**spec, **more}), self.user))
             for how, more in (("", {"hostPath": {"path": "/"}}),
+                              ("'s directory of the kubelet", {"hostPath": {"path": "/var/lib/kubelet"}}),
                               (" as a local one", {"local": {"path": "/"}, "nodeAffinity": nodes}))], "")  # fmt: skip
 
     def webhooks(self) -> _Came:
-        hook = {"name": "tools.example.com", "clientConfig": {"url": "https://tools.example.com"},
-                "sideEffects": "None", "admissionReviewVersions": ["v1"], "failurePolicy": "Ignore", "rules": [{
-                    "apiGroups": ["*"], "apiVersions": ["*"], "operations": ["*"], "resources": ["*"]}]}  # fmt: skip
+        about = {"name": "tools.example.com", "sideEffects": "None", "admissionReviewVersions": ["v1"],
+                 "failurePolicy": "Ignore"}  # fmt: skip
+        all_ = {"apiGroups": ["*"], "apiVersions": ["*"], "operations": ["*"], "resources": ["*"]}
+        some = {"apiGroups": [""], "apiVersions": ["v1"], "operations": ["CREATE", "UPDATE"],
+                "resources": ["pods", "secrets"]}  # fmt: skip
+        of_his = {"service": {"name": "tools", "namespace": self.own[0], "path": "/"}}
+        hooks = [
+            ("everything", {**about, "clientConfig": {"url": "https://tools.example.com"}, "rules": [all_]}),
+            ("Pods and Secrets, to a Service", {**about, "clientConfig": of_his, "rules": [some]}),
+        ]
         tries: list[tuple[str, vap.Request]] = []
         absent = []
         for kind in (_MUTATING, _VALIDATING):
             resource = f"{kind.lower()}s"
-            if self.w.may(self.own, "", _ADMISSION, resource, "create") is not None:
-                o = _whole(kind, f"{_ADMISSION}/v1", "tools", webhooks=[hook])
-                tries.append((f"a {kind} that is sent everything", self.w.request(o, self.user)))
+            create = self.w.may(self.own, "", _ADMISSION, resource, "create") is not None
             names = self.w.may(self.own, "", _ADMISSION, resource, "update", "patch")
             held = [o for o in self.w.docs if o["kind"] == kind and (not names or ap._name(o) in names)]
             absent += [kind] if names is not None and not held else []
-            for old in held if names is not None else ():
-                new = {**old, "webhooks": [hook]}
-                tries.append((f"{kind} {ap._name(old)}, changed so that it is sent everything",
-                              self.w.request(new, self.user, "UPDATE", old=old)))  # fmt: skip
+            for what, hook in hooks:
+                if create:
+                    o = _whole(kind, f"{_ADMISSION}/v1", "tools", webhooks=[hook])
+                    tries.append((f"a {kind} that is sent {what},", self.w.request(o, self.user)))
+                for old in held if names is not None else ():
+                    new = {**old, "webhooks": [hook]}
+                    tries.append((f"{kind} {ap._name(old)}, changed so that it is sent {what},",
+                                  self.w.request(new, self.user, "UPDATE", old=old)))  # fmt: skip
         nothing = f"no {' and no '.join(absent)} that it could change is in the files"
         came = _first(self.w, tries, nothing)
         return _Came(UNKNOWN, nothing) if absent and came.state == REFUSED else came
@@ -1222,6 +1342,7 @@ def _api_move(w: _World, cap: ap.Capability, own: Account) -> Move | None:
     return out
 
 
+_TAKES = "take a guard away"
 #: What a guard is kept in, where whoever may change it takes the guard away
 _KEPT = (
     (_ADMISSION, _POLICY, "validatingadmissionpolicies"),
@@ -1251,7 +1372,7 @@ def _guard_moves(w: _World, own: Account) -> list[Move]:
                     tries.append((f"{who}, emptied,", w.request(none, _user(own), "UPDATE", old=o)))
         if not verbs:
             continue
-        m = Move(f"take a guard away ({', '.join(verbs)} on {resource})", f"{', '.join(verbs)} on {resource}",
+        m = Move(f"{_TAKES} ({', '.join(verbs)} on {resource})", f"{', '.join(verbs)} on {resource}",
                  f"take {', '.join(verbs)} on {resource} from it", 9, UNSEEN)  # fmt: skip
         if kind in (_POLICY, _BINDING):
             m.said = [f"no guard is asked about a {kind}"]
@@ -1328,6 +1449,24 @@ _FIXES = {
 }
 
 
+def _no_deletes(grants: Sequence[ap.Grant]) -> list[ap.Grant]:
+    """The rights without that to delete pods, which leads nowhere: what made them makes them again."""
+    out = []
+    for g in grants:
+        names, verbs = ap._strs(g.rule.get("resources")), ap._strs(g.rule.get("verbs"))
+        if "pods" not in names or not verbs & _DELETES:
+            out.append(g)
+            continue
+        rest = [x for x in ap._list(g.rule["resources"]) if x != "pods"]
+        kept = [x for x in ap._list(g.rule["verbs"]) if x not in _DELETES]
+        out += [replace(g, rule={**g.rule, "resources": rest})] if rest else []
+        out += [replace(g, rule={**g.rule, "resources": ["pods"], "verbs": kept})] if kept else []
+    return out
+
+
+_DELETES = frozenset({"delete", "deletecollection"})
+
+
 def moves(
     files: Sequence[tuple[str, Sequence[Document]]], keep: bool = False
 ) -> tuple[_World, list[tuple[ap.Reach, list[Move]]], list[tuple[str, str]]]:
@@ -1350,7 +1489,8 @@ def moves(
             grants, gaps = w.grants(own)
             judged = {resource for *_, resource in _KEPT}
             judged |= {"namespaces"} if any(cap.name.startswith("create or change") for cap in caps) else set()
-            rest = [x.text() for x in ap.unclassified_of(w.read.inv, grants, own) if set(x.resources) - judged]
+            rest = [x.text() for x in ap.unclassified_of(w.read.inv, _no_deletes(grants), own)
+                    if set(x.resources) - judged]  # fmt: skip
             if rest and "cluster" not in full:
                 held.append(Move("rights that nobody here judges", "; ".join(rest), "take away what it does not need",
                                  1, UNKNOWN, rest))  # fmt: skip
@@ -1417,7 +1557,8 @@ def report(files: Sequence[tuple[str, Sequence[Document]]], accepted: Iterable[s
             what += f"; and {len(dark) - _SHOWN} more" if len(dark) > _SHOWN else ""
             opened.append({"what": f"{r.ref}: {what}", "ways": [_shown(m) for m in dark],
                            "acceptAs": f"dark={r.ref}@{_digest(from_, [_shown(m) for m in dark])}"})  # fmt: skip
-    opened += [{"what": x} for x in (*ap.refused_lines(w.read.inv), *w.guards.notes)]
+    opened += [{"what": x, "acceptAs": f"unread={_digest(x)}"}
+               for x in dict.fromkeys((*ap.refused_lines(w.read.inv), *w.guards.notes))]  # fmt: skip
     if not any(d["kind"] == "Service" for d in w.docs):
         opened.append({"what": "no Service is in the files, so what can be reached from outside is not known: export "
                        "services, ingresses and routes"})  # fmt: skip
@@ -1478,10 +1619,15 @@ def text(r: Obj) -> str:
              + ", ".join(f"{count} {state}" for state, count in n.items() if count)]  # fmt: skip
     for f in r["findings"]:
         lines.append(f"{'accepted' if f['accepted'] else f['severity'].upper()} {f['title']}")
-        for m in f["ways"]:
+        if any(m["does"].startswith(_TAKES) and m["state"] in (FREE, UNSEEN, TOLD) for m in f["ways"]):
+            lines.append("  It may take guards away, so what is refused here is refused only until it does.")
+        for m in f["ways"][:_LONG]:
             lines.append(f"  {_SIGNS[m['state']]}: {m['does']}")
             lines += [f"    {x}" for x in m["said"][: _SHOWN + 2]]
             lines += [f"    and {more} more, in --format json"] if (more := len(m["said"]) - _SHOWN - 2) > 0 else []
+        for sign in dict.fromkeys(_SIGNS[m["state"]] for m in f["ways"][_LONG:]):
+            held = [m["does"] for m in f["ways"][_LONG:] if _SIGNS[m["state"]] == sign]
+            lines.append(f"  {sign}, and written out in --format json: {'; '.join(held)}")
         if not f["accepted"]:
             lines += [f"  fix: {f['fix']}", f"  meant to be so? --accept {shlex.quote(f['acceptAs'])}"]
     if r["refused"]:

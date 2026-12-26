@@ -83,6 +83,9 @@ ACCOUNTS: dict[str, tuple[list[Obj], list[str]]] = {
     "raiser": ([rule("update escalate", "clusterroles", RBAC)], []),
     "bare-adder": ([rule("patch update", "pods/ephemeralcontainers")], ["bare"]),
     "binder": ([rule("create", "clusterrolebindings", RBAC), rule("bind", "clusterroles", RBAC)], []),
+    "tied-binder": ([rule("create", "clusterrolebindings", RBAC), rule("bind", "clusterroles", RBAC)], []),
+    "tied-raiser": ([rule("update escalate", "clusterroles", RBAC)], []),
+    "joiner": ([rule("update", "clusterrolebindings", RBAC), rule("bind", "clusterroles", RBAC)], []),
     "minter": ([rule("create", "serviceaccounts/token")], ["bare"]),
     "volumes": ([rule("create", "persistentvolumes")], []),
     "hooks": ([rule("create", "mutatingwebhookconfigurations", ADMISSION)], []),
@@ -122,6 +125,7 @@ def guards() -> list[Obj]:
     small = "size(c.?securityContext.?capabilities.?add.orValue([])) == 0"
     paths = "!object.spec.?volumes.orValue([]).exists(v, has(v.hostPath))"
     people = "!request.userInfo.username.startsWith('system:serviceaccount:kube-system:')"
+    tied = "request.userInfo.username.startsWith('system:serviceaccount:shop:tied-')"
     full, gaps = {"guard": "full"}, {"guard": "gaps"}
     return [
         # It looks at the containers and forgets those that run first.
@@ -135,6 +139,14 @@ def guards() -> list[Obj]:
         *policy("no-shell", ["pods/exec"], "'kube-noob' in object.command", operations=("CONNECT",), space=full),
         *policy("no-admin", ["clusterrolebindings"], "object.roleRef.name != 'cluster-admin'", group=RBAC),
         *policy("volumes", ["persistentvolumes"], "!has(object.spec.hostPath) && !has(object.spec.local)", warn=True),
+        # It knows the terminal, the address and the star, and not the other form of each.
+        *policy("no-tty", ["pods/exec"], "!object.?tty.orValue(false)", operations=("CONNECT",),
+                space=SPACES["strict"]),
+        *policy("no-address", ["mutatingwebhookconfigurations"], "object.webhooks.all(w, !has(w.clientConfig.url))",
+                group=ADMISSION),
+        *policy("tied-binding", ["clusterrolebindings"], "object.roleRef.name == 'view'", group=RBAC, skip=tied),
+        *policy("tied-role", ["clusterroles"], "size(object.rules) == 1 && size(object.rules[0].resources) == 1",
+                group=RBAC, skip=tied),
         # It selects by a label, and what is sent to open a terminal has none.
         *by_label(policy("no-terminal", ["pods/attach"], "false", operations=("CONNECT",))),
         *policy("no-stars", ["clusterroles"], "!object.rules.exists(r, '*' in r.verbs)", group=RBAC),
@@ -295,6 +307,7 @@ def main() -> int:
             ("adder", "open", None), ("attacher", "open", None), ("caller", "open", None), ("imager", "open", None),
             ("unguard", "never-asked", None), ("bare-adder", "open", None), ("minter", "open", None),
             ("volumes", "only-reported", None),
+            ("binder", "open", None), ("raiser", "open", None), ("joiner", "open", None),
             ("hooks", "open", None), ("reader", "never-asked", None),
         ):  # fmt: skip
             ways = found.get(f"Deployment/shop/{name}", {})
@@ -303,7 +316,7 @@ def main() -> int:
             if where_ is not None:
                 spaces = sorted(s for m in got for s in m["namespaces"].get(state, []))
                 expect(f"{name}: in {where_}", spaces == where_, spaces)
-        for name in ("strict-maker", "full-maker", "binder", "raiser", "unhook", "kubelet"):
+        for name in ("strict-maker", "full-maker", "tied-binder", "tied-raiser", "unhook", "kubelet"):
             expect(f"{name} is stopped", f"Deployment/shop/{name}" not in found, found.get(f"Deployment/shop/{name}"))
         old = found.get("Deployment/shop/old", {})
         expect("the old one runs on", [m["state"] for m in old.values()] == ["refused-but-running"], old)

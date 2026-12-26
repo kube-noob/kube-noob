@@ -215,6 +215,75 @@ def test_an_exemption_for_a_name_an_image_or_an_account() -> None:
     assert "through a Deployment" in the(ask(web(), deploy, of_template))[1]
 
 
+def test_other_things_that_the_maker_of_a_pod_chooses() -> None:
+    make = [web(), rights(MAKE, at="shop")]
+    for skip in ("!object.spec.?tolerations.orValue([]).exists(t, t.key == 'agent')", "!has(object.spec.nodeName)",
+                 "!has(object.spec.affinity)"):  # fmt: skip
+        assert "goes by what whoever asks writes himself" in dark(ask(make, full(skip)))
+    # That a pod is on its way out is nothing he writes, and neither is what the namespace says.
+    for skip in ("!has(object.metadata.deletionTimestamp)", "object.metadata.namespace != 'kube-system'",
+                 "!('free' in namespaceObject.metadata.?labels.orValue({}))"):  # fmt: skip
+        assert "refused by" in closed(ask(make, full(skip)))
+
+
+def test_a_guard_that_refuses_everything() -> None:
+    make = [web(), rights(MAKE, at="shop")]
+    assert "every pod refused by ValidatingAdmissionPolicy all" in closed(ask(make, policy("all", "false")))
+    # One that looks at the object lets something in, and what that is was not found.
+    looks = policy("looks", "'ticket' in object.metadata.?annotations.orValue({})")
+    assert "refuses the harmless pods too" in dark(ask(make, looks))
+    picks = policy("picks", "false")
+    picks[0]["spec"]["matchConstraints"]["objectSelector"] = {"matchLabels": {"app": "tools"}}
+    assert the(ask(make, picks))[0] == "open"
+
+
+def test_a_guard_that_spares_one_account() -> None:
+    spared = "request.userInfo.username != 'system:serviceaccount:shop:web'"
+    second = json.loads(json.dumps(web()).replace('"web"', '"api"'))
+    both = [web(), second[:2], account("api"), rights(MAKE, at="shop"), rights(MAKE, who="api", at="shop", role="s")]
+    for order in (both, both[::-1]):
+        r = ask(order, full(spared))
+        assert [f["objects"] for f in r["findings"]] == [["Deployment/shop/web"]]
+
+
+def test_connections_have_no_labels() -> None:
+    every = ("CREATE", "UPDATE", "CONNECT")
+    enter = [web(), pod("app"), rights(rule("create", "pods/exec"), at="shop")]
+    no = policy("no", "false", "pods/exec", operations=every)
+    assert "refused by" in closed(ask(enter, no))
+    no[0]["spec"]["matchConstraints"]["objectSelector"] = {"matchLabels": {"app": "app"}}
+    assert the(ask(enter, no))[0] == "open"
+    assert the(ask(enter, hook("theirs", "pods/exec", objectSelector={"matchLabels": {"app": "app"}})))[0] == "open"
+    assert "theirs" in dark(ask(enter, hook("theirs", "pods/exec")))
+
+
+def test_a_guard_with_a_parameter_in_each_namespace() -> None:
+    held = full()
+    for o in held:
+        if o["kind"] == "ValidatingAdmissionPolicy":
+            o["spec"]["paramKind"] = {"apiVersion": "v1", "kind": "ConfigMap"}
+            o["spec"]["matchConditions"] = [{"name": "on", "expression": "params.data.on == 'yes'"}]
+        else:
+            o["spec"]["paramRef"] = {"name": "guard", "parameterNotFoundAction": "Allow"}
+    names = ("shop", "a", "b")
+    maps = [{"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "guard", "namespace": n},
+             "data": {"on": "no" if n == "b" else "yes"}} for n in names]  # fmt: skip
+    r = ask(web(), space("a"), space("b"), rights(MAKE), held, maps)
+    m = r["findings"][0]["ways"][0]
+    assert m["state"] == "open" and m["namespaces"] == {"open": ["b"]}
+
+
+def test_many_ways_are_one_line_in_the_text() -> None:
+    much = rights(rule("*", "secrets pods pods/exec pods/portforward serviceaccounts/token nodes/proxy"),
+                  rule("delete", "validatingadmissionpolicies", ADMISSION))  # fmt: skip
+    r = ask(web(), pod("app"), much)
+    out = unguarded.text(r)
+    does = [m["does"] for m in r["findings"][0]["ways"]]
+    assert len(does) > 6 and [x for x in does if x not in out] == []
+    assert "It may take guards away" in out and "and written out in --format json" in out
+    assert "It may take guards away" not in unguarded.text(ask(web(), rights(MAKE, at="shop")))
+
+
 def test_a_list_of_directories_lacks_some() -> None:
     make = [web(), rights(MAKE, at="shop")]
     few = "object.spec.?volumes.orValue([]).all(v, !has(v.hostPath) || !(v.hostPath.path in ['/', '//', '/etc']))"
@@ -411,6 +480,9 @@ def test_a_binding_and_a_webhook() -> None:
     state, said = the(ask(web(), bind))
     assert state == "open" and "a binding of itself to cluster-admin" in said
     guard = policy("no-admin", "object.roleRef.name != 'cluster-admin'", "clusterrolebindings", RBAC)
+    state, said = the(ask(web(), bind, guard))
+    assert state == "open" and "a binding of itself to admin, which gives" in said
+    guard = policy("no-admin", "object.roleRef.name in ['view']", "clusterrolebindings", RBAC)
     assert "no-admin" in closed(ask(web(), bind, guard))
     # Half of what that takes is nothing.
     for half in (rule("bind", "clusterroles", RBAC), rule("escalate get", "clusterroles", RBAC)):
@@ -423,18 +495,93 @@ def test_a_binding_and_a_webhook() -> None:
     bind = rule("bind", "clusterroles", RBAC)
     near = [web(), space("kube-system"), rights(bind, rule("create", "rolebindings", RBAC))]
     assert "a binding of itself to cluster-admin in kube-system" in the(ask(near))[1]
-    assert "itself added to ClusterRoleBinding r-all, which gives r" in the(
-        ask(web(), rights(bind, rule("patch", "clusterrolebindings", RBAC))))[1]  # fmt: skip
+    join = rights(bind, rule("patch", "clusterrolebindings", RBAC))
+    assert "itself added to ClusterRoleBinding cluster-admin, which gives: full control" in the(ask(web(), join))[1]
     parts = rights(bind), rights(rule("create", "rolebindings", RBAC), at="shop", role="rb")
     assert "a binding of itself to cluster-admin in shop" in str(ways(ask(web(), *parts)))
     raise_ = rights(rule("update escalate", "clusterroles", RBAC))
     assert "every right for its own ClusterRole/r" in the(ask(web(), raise_))[1]
     guard = policy("no-stars", "object.rules.all(r, !('*' in r.verbs))", "clusterroles", RBAC)
-    assert "no-stars" in closed(ask(web(), raise_, guard))
+    assert "the right to read Secrets and to make pods for its own ClusterRole/r is let in" in the(
+        ask(web(), raise_, guard))[1]  # fmt: skip
+    guard = policy(
+        "no-more", "size(object.rules) <= 1 && object.rules.all(r, 'escalate' in r.verbs)", "clusterroles", RBAC
+    )
+    assert "no-more" in closed(ask(web(), raise_, guard))
     hooks = rights(rule("create", "mutatingwebhookconfigurations", ADMISSION))
     assert "a MutatingWebhookConfiguration that is sent everything" in the(ask(web(), hooks))[1]
     guard = policy("no-hooks", "false", "mutatingwebhookconfigurations", ADMISSION)
     assert "no-hooks" in closed(ask(web(), hooks, guard))
+
+
+def test_a_role_that_somebody_may_bind_is_known_by_what_it_adds() -> None:
+    bind = [rule("create", "clusterrolebindings", RBAC), rule("bind", "clusterroles", RBAC)]
+    only = policy(
+        "no-admin", "!(object.roleRef.name in ['cluster-admin', 'admin', 'edit'])", "clusterrolebindings", RBAC
+    )
+    star = {**rights(rule("*", "*", "*"))[0], "metadata": {"name": "argocd"}}
+    weak = {**rights(rule("get", "configmaps"))[0], "metadata": {"name": "weak"}}
+    assert "no-admin" in closed(ask(web(), rights(*bind), only, weak))
+    said = the(ask(web(), rights(*bind), only, weak, star))[1]
+    assert said == "a binding of itself to argocd, which gives: full control is let in"
+    # A role by name: one that adds nothing is no way on, and one that is not in the files is not known.
+    named = lambda *n: rights(bind[0], rule("bind", "clusterroles", RBAC, resourceNames=list(n)))  # noqa: E731
+    assert closed(ask(web(), named("weak"), weak)) == ""
+    assert "to gone, whose rules are not in the files" in dark(ask(web(), named("weak", "gone"), weak))
+    no = policy("none", "false", "clusterrolebindings", RBAC)
+    assert "none" in closed(ask(web(), named("gone"), no))
+    # Itself in a binding to a role that it has already, or that is weak
+    join = rule("patch", "clusterrolebindings", RBAC)
+    assert (
+        closed(ask(web(), rights(bind[1], rule("patch", "clusterrolebindings", RBAC, resourceNames=["r-all"])))) == ""
+    )
+    # Every cluster has a binding to cluster-admin, and only a guard keeps him out of it.
+    assert "itself added to ClusterRoleBinding cluster-admin" in the(ask(web(), rights(bind[1], join)))[1]
+    ours = policy("ours", "request.name != 'cluster-admin'", "clusterrolebindings", RBAC)
+    assert "ours" in closed(ask(web(), rights(bind[1], join), ours))
+    other = rights(rule("get", "secrets"), who="ops", role="reader")
+    assert "itself added to ClusterRoleBinding reader-all, which gives: read Secrets" in the(
+        ask(web(), rights(bind[1], join), ours, other))[1]  # fmt: skip
+    # The roles of a namespace are bound there alone.
+    role = {"apiVersion": f"{RBAC}/v1", "kind": "Role", "metadata": {"name": "keys", "namespace": "shop"},
+            "rules": [rule("get", "secrets")]}  # fmt: skip
+    mine = rights(rule("create", "rolebindings", RBAC), rule("bind", "roles", RBAC), at="shop")
+    assert "a binding of itself to keys in shop, which gives: read Secrets" in the(ask(web(), mine, role))[1]
+
+
+def test_a_guard_against_one_form_of_a_request() -> None:
+    every = ("CREATE", "UPDATE", "CONNECT")
+    enter = rights(rule("create", "pods/exec pods/attach"), at="shop")
+    no_tty = policy("no-tty", "!(object.?stdin.orValue(false) && object.?tty.orValue(false))", "pods/exec pods/attach",
+                    operations=every)  # fmt: skip
+    assert "a command without a terminal in pod shop/app" in the(ask(web(), pod("app"), enter, no_tty))[1]
+    no_exec = policy("no-exec", "false", "pods/exec", operations=every)
+    assert "input for the program of pod shop/app" in the(ask(web(), pod("app"), enter, no_tty, no_exec))[1]
+    hooks = rights(rule("create", "validatingwebhookconfigurations", ADMISSION))
+    no_url = policy(
+        "no-url", "object.webhooks.all(w, !has(w.clientConfig.url))", "validatingwebhookconfigurations", ADMISSION
+    )
+    assert "that is sent Pods and Secrets, to a Service, is let in" in the(ask(web(), hooks, no_url))[1]
+    disk = rights(rule("create", "persistentvolumes"))
+    root = policy("no-root", "!has(object.spec.hostPath) || object.spec.hostPath.path != '/'", "persistentvolumes")
+    assert "directory of the kubelet is let in" in the(ask(web(), disk, root))[1]
+
+
+def test_a_list_of_directories_beside_a_guard_that_only_warns() -> None:
+    paths = "['/', '/var/lib', '/var/lib/kubelet', '/etc/kubernetes', '/run/containerd', '/run/crio', '//']"
+    some = policy("some", f"object.spec.?volumes.orValue([]).all(v, !has(v.hostPath) || !(v.hostPath.path in {paths}))")
+    guards = [some, full("", "no-paths")]
+    make = rights(MAKE, at="shop")
+    assert "some other directory" in dark(ask(web(), make, guards))
+    label = policy("owner", "'owner' in object.metadata.?labels.orValue({})", actions=("Audit",))
+    assert "some other directory" in dark(ask(web(), make, guards, label))
+
+
+def test_deleting_pods_is_no_way_on() -> None:
+    assert closed(ask(web(), rights(rule("delete deletecollection", "pods"), at="shop"))) == ""
+    kept = dark(ask(web(), rights(rule("delete patch", "pods/status pods"), at="shop"), policy("no", "false")))
+    assert "pods/status" in kept
+    assert "delete on widgets" in dark(ask(web(), rights(rule("delete", "pods widgets"), at="shop")))
 
 
 @pytest.mark.parametrize(("rules", "why"), [
@@ -562,6 +709,40 @@ def test_kyverno_is_asked_where_its_webhook_is() -> None:
     out = {"apiVersion": "kyverno.io/v2", "kind": "PolicyException", "metadata": {"name": "x", "namespace": "k"},
            "spec": {"exceptions": [{"policyName": "no-privileged", "ruleNames": ["check"]}]}}  # fmt: skip
     assert "a PolicyException takes something out" in dark(ask(make, kyverno(), hook(), out))
+
+
+def test_kyverno_policies_for_some_namespaces_and_images() -> None:
+    make = [web(), rights(MAKE, at="shop"), hook()]
+    for k, names in (("exclude", ["kube-system"]), ("exclude", ["kube-*"]), ("match", ["shop"])):
+        some = kyverno()
+        r = some["spec"]["rules"][0]
+        where = r["match"]["any"][0]["resources"] if k == "match" else {}
+        where["namespaces"] = names
+        r.setdefault(k, {"any": [{"resources": where}]})
+        assert "Kyverno's no-privileged / check" in closed(ask(make, some))
+    # By the name of the pod it is still something that whoever makes it writes.
+    some = kyverno()
+    some["spec"]["rules"][0]["exclude"] = {"any": [{"resources": {"names": ["agent-*"]}}]}
+    assert "goes by what whoever asks writes himself" in dark(ask(make, some))
+    # A rule that denies is written another way.
+    some["spec"]["rules"][0]["exclude"] = {"any": [{"resources": {"namespaces": ["kube-system"]}}]}
+    key = "{{ request.object.spec.[initContainers, containers][].securityContext.privileged[] || `[]` }}"
+    some["spec"]["rules"][0]["validate"] = {"message": "no", "deny": {"conditions": {"any": [
+        {"key": key, "operator": "AnyIn", "value": [True]}]}}}  # fmt: skip
+    assert "Kyverno's no-privileged / check" in closed(ask(make, some, full("", "no-privileged")))
+    images = kyverno(name="registries")
+    images["spec"]["rules"][0]["validate"]["pattern"] = {"spec": {"containers": [{"image": "registry.example/*"}]}}
+    assert "Kyverno's no-privileged / check" in closed(ask(make, kyverno(), images))
+
+
+def test_what_cannot_be_read_can_be_accepted() -> None:
+    strange = {"apiVersion": "example.com/v1", "kind": "Widget", "metadata": {"name": "x", "namespace": "shop"},
+               "spec": {"containers": [{"name": "c", "image": "registry.example/x:1"}]}}  # fmt: skip
+    loose = policy("loose", "true")[:1]
+    r = ask(web(), strange, loose)
+    assert "Widget/shop/x: carries a pod spec" in dark(r) and "loose has no binding" in dark(r)
+    keys = [x["acceptAs"] for x in r["notDetermined"]]
+    assert ask(web(), strange, loose, accepted=keys)["verdict"] == "ok"
 
 
 def test_a_webhook_that_nobody_can_read() -> None:
