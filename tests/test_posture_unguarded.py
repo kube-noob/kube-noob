@@ -453,8 +453,8 @@ def test_an_account_that_leads_on_where_the_first_one_does_not() -> None:
     relabel = other("relabel", rule("patch", "namespaces"), MAKE)
     assert "runs as shop/relabel, which leads on" in the(ask(strict, make, relabel))[1]
     labels = other("labels", rule("patch", "namespaces"))
-    said = the(ask(strict, make, labels))[1]
-    assert "runs as shop/labels, which leads on by itself (change the labels of the namespace" in said
+    said = str(ways(ask(strict, make, labels)))
+    assert "in shop: a pod with full privileges, once shop/labels has changed its labels, is let in" in said
     assert "refused by" in closed(ask(web(), make, full(), labels))  # which go by no label
     away = other("away", MAKE, at="kube-system")
     assert "runs as shop/away, which leads on" in the(ask(strict, space("kube-system"), make, away))[1]
@@ -471,16 +471,40 @@ def test_an_account_that_leads_on_where_the_first_one_does_not() -> None:
     # Two that only together get past the guards
     both = [space("kube-system", enforce="baseline"), space("prod", enforce="baseline"), strict]
     said = str(ways(ask(both, rights(MAKE), other("maker", rule("create", "namespaces")))))
-    assert "in a namespace that shop/maker, as which it may run a pod, makes, is let in" in said
+    assert "in a-new-one: a pod with full privileges, once shop/maker has made it, is let in" in said
     paint = other("paint", rule("patch", "namespaces"), at="prod")
     said = str(ways(ask(both, make, rights(MAKE, at="prod", role="p"), paint)))
-    assert "once shop/paint, as which it may run a pod, has changed the labels of the namespace, is let in" in said
+    assert "in prod: a pod with full privileges, once shop/paint has changed its labels, is let in" in said
+    # The other way round, and three of them
+    deploy = other("deploy", MAKE, at="prod")
+    said = str(ways(ask(both, make, rights(rule("patch", "namespaces"), at="prod", role="p"), deploy)))
+    assert "in prod: a pod with full privileges, once it has changed its labels, made as shop/deploy, is let in" in said
+    said = str(ways(ask(both, make, deploy, paint)))
+    assert "once shop/paint has changed its labels, made as shop/deploy, is let in" in said
+    # One that he reaches by way of another one
+    far = [other("deploy", MAKE, at="prod"), account("last", "prod"), rights(
+        rule("patch", "namespaces"), who="last", of="prod", at="shop", role="last")]  # fmt: skip
+    assert "in shop: a pod with full privileges, once prod/last has changed its labels" in str(
+        ways(ask(both, make, far))
+    )
+    # A policy that keeps the pods of the one away from it
+    keep = policy("keep", "object.spec.?serviceAccountName.orValue('') != 'labels'")
+    assert "refused by" in closed(
+        ask(
+            strict,
+            make,
+            labels,
+            keep,
+            policy("own", "'x' in object.metadata.?labels.orValue({})", "namespaces", actions=("Audit",)),
+        )
+    )
     # A webhook that nobody can read makes nothing safer.
     odd = other("odd", rule("*", "applications", "argoproj.io"))
     assert "runs as shop/odd" in dark(ask(strict, make, odd, hook("vault")))
     lab = [other("lab", rule("patch", "namespaces")), policy("told", "false", "namespaces", actions=("Audit",))]
-    assert the(ask(strict, make, lab))[0] == "only-reported"
-    assert "runs as shop/lab" in dark(ask(strict, make, lab, hook("vault")))
+    told = ask(strict, make, lab)
+    assert told["ways"]["only-reported"] == 1 and told["findings"][0]["id"] == "only-reported"
+    assert "once shop/lab has changed its labels" in dark(ask(strict, make, lab, hook("vault")))
     # Only reported, and not known
     warned = space("w", warn="baseline")
     assert the(ask(strict, warned, make, other("w", MAKE, at="w")))[0] == "only-reported"
@@ -525,6 +549,69 @@ def test_a_guard_that_refuses_a_request_for_something_else() -> None:
     assert "goes by what whoever asks writes himself" in dark(ask(web(), account("a"), ask_, short))
     names = policy("names", "!(request.name in ['web', 'a', 'default'])", "serviceaccounts/token")
     assert "refused by" in closed(ask(web(), account("a"), ask_, names))
+
+
+def test_a_namespace_that_only_other_objects_name() -> None:
+    strict = [o if o["kind"] != "Namespace" else space("shop", enforce="baseline") for o in web()]
+    old = {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "x", "namespace": "legacy"}}
+    assert "in legacy" in dark(ask(strict, rights(MAKE), old))
+
+
+def test_a_right_over_a_namespace_that_is_not_in_the_files() -> None:
+    for name in ("shop", "gone"):
+        r = ask(web(), rights(rule("patch", "namespaces", resourceNames=[name])))
+        assert "rights that nobody here judges" in dark(r)
+    both = [
+        rights(rule("patch", "namespaces", resourceNames=["shop"]), MAKE, at="shop"),
+        space("b", enforce="baseline"),
+    ]
+    assert "refused by" in closed(ask(web(), both, full()))
+
+
+def test_a_harmless_object_that_is_refused_for_a_label() -> None:
+    strict = [o if o["kind"] != "Namespace" else space("shop", enforce="baseline") for o in web()]
+    team = policy("team", "'team' in object.metadata.?labels.orValue({})", "deployments", "apps")
+    deploy = rights(rule("create", "deployments", "apps"), at="shop")
+    assert "Pod Security (enforce baseline)" in closed(ask(strict, deploy, team))
+    assert "refuses the harmless pods too" in dark(ask(web(), deploy, team))
+
+
+def test_a_guard_that_goes_by_the_token() -> None:
+    his = "request.userInfo.extra['authentication.kubernetes.io/pod-name'][0]"
+    mine = policy("own", f"request.name == {his}", "pods/exec", operations=("CONNECT",))
+    enter = [web(), pod("app"), rights(rule("create", "pods/exec"), at="shop")]
+    assert "userInfo.extra" in dark(ask(enter, mine))
+
+
+def test_less_guarded_or_less_known_is_never_fine() -> None:
+    """Whatever a cluster is, one more right, one guard fewer, a namespace left out or a webhook that nobody can read
+    make no "ok" of an answer that was none."""
+    connects = ("CREATE", "UPDATE", "CONNECT")
+    may = [MAKE, rule("create patch", "pods"), rule("patch", "pods"), rule("create", "deployments", "apps"),
+           rule("patch", "deployments", "apps"), rule("create", "namespaces"), rule("patch", "namespaces"),
+           rule("create", "pods/exec"), rule("create", "serviceaccounts/token"), rule("get", "secrets"),
+           rule("create", "persistentvolumes")]  # fmt: skip
+    team = "'team' in object.metadata.?labels.orValue({})"
+    rules = [("false", "pods/exec", ""), (team, "deployments", "apps"), (team, "namespaces", ""),
+             ("false", "serviceaccounts/token", ""),
+             ("!has(object.spec.hostPath) && !has(object.spec.local)", "persistentvolumes", ""),
+             ("object.spec.containers.all(c, c.image.startsWith('registry.example/'))", "pods", ""),
+             ("object.spec.serviceAccountName != 'a'", "pods", "")]  # fmt: skip
+    for seed in range(12):
+        dice = random.Random(seed)
+        names = [space(n, enforce="baseline") for n in ("n0", "n1")]
+        items = [[o for o in web() if o["kind"] != "Namespace"], account("a"), account("b", "n0")]
+        items += [pod("app")] if dice.random() < 0.5 else []
+        for i, (who, ns) in enumerate([("web", "shop"), ("web", "shop"), ("a", "shop"), ("b", "n0")]):
+            items.append(rights(dice.choice(may), who=who, of=ns, at=dice.choice(["", ns, "n1"]), role=f"r{i}"))
+        guards = [policy(f"p{i}", *dice.choice(rules), operations=connects) for i in range(3)]
+        names.append(space("shop", enforce="baseline"))
+        if ask(items, names, guards)["verdict"] == "ok":
+            continue
+        extra = rights(dice.choice(may), who=dice.choice("ab"), role="more")
+        less = [[items, names, guards[1:]], [items, names[1:], guards]]
+        for more in (*less, [items, names, guards, hook("vault", "pods")], [items, names, guards, extra]):
+            assert ask(more)["verdict"] != "ok", seed
 
 
 def test_two_different_namespaces_of_one_name() -> None:

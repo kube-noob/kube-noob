@@ -80,7 +80,8 @@ _LIMITS = [
     "A webhook or a policy that changes objects is not followed, and it may refuse them too.",
     "A webhook with failurePolicy Ignore refuses nothing while its program is down: `kube-noob policy outage`.",
     "Of the workloads that somebody may change it tries twenty of each kind in a namespace.",
-    "Of accounts that only together get past a guard it follows those that make or relabel a namespace.",
+    "Of accounts that only together get past a guard it follows those that make pods and those that make or relabel a "
+    "namespace.",
     "Of the roles that somebody may bind it tries the twenty strongest in the files.",
     "It tries no pods for Windows nodes, and counts no rights that are bound to system:unauthenticated.",
     "What somebody could delete or bring down is no way on, so it is left out.",
@@ -304,6 +305,7 @@ class _Guard:
         self.chosen = self.written or bool(_CHOSEN.search(text))
         self.options = bool(_OPTIONS.search(text))
         self.names = bool(re.search(r"\brequest\.\??name\b", text))
+        self.extra = bool(re.search(r"userInfo\.\??extra", text))
         self.shut = not re.search(r"\b(object|oldObject|variables|params)\b", text) and not self.objects
 
 
@@ -509,6 +511,8 @@ class Guards:
 
     def _one(self, g: _Guard, req: vap.Request, heard: bool | None, text: str) -> tuple[str, str]:
         """What one policy does with a request."""
+        if g.extra:
+            return UNKNOWN, f"{g.who} goes by what the API server adds about whoever asks (userInfo.extra)"
         try:
             d = self._decide(g, req, text)
         except _ODD as exc:
@@ -743,7 +747,8 @@ class _World:
         self.accounts: dict[str, list[str]] = defaultdict(list)
         for ns, name in sorted(held):
             self.accounts[ns].append(name)
-        self.spaces = sorted({*self.guards.spaces, *self.pods, *self.accounts})
+        named = {str(vap.meta(d).get("namespace") or "") for d in self.docs if d["kind"] != "Namespace"} - {""}
+        self.spaces = sorted({*self.guards.spaces, *self.pods, *self.accounts, *named})
         self.takes = functools.cache(self._takes)
         self.book = ap._role_book(self.read.inv)
         self.grants = functools.cache(self._grants)
@@ -751,7 +756,8 @@ class _World:
         #: What one way let through, with how many requests that took
         self.along: dict[tuple[Any, ...], tuple[_Came, int]] = {}
         self.tricks: dict[str, list[tuple[str, Obj]]] = {}
-        self.mates = functools.cache(lambda a: _mates(self, a))
+        self.crew = functools.cache(lambda a: _crew(self, a))
+        self.moves_spaces = functools.cache(self._moves_spaces)
         #: Accounts that get on by themselves, and how: what `_settle` finds
         self.on: dict[Account, _On] = {}
         self.asked = 0
@@ -815,6 +821,19 @@ class _World:
             self.tricks[key] = made
         for what, spec in self.tricks[key]:
             yield what, {**base, "spec": spec}
+
+    def writes(self, a: Account, ns: str) -> bool:
+        """Whether an account may set the labels of a namespace, or for "" make a new one."""
+        if not ns:
+            return self.may(a, "", "", "namespaces", "create") is not None
+        names = self.may(a, ns, "", "namespaces", "update", "patch")
+        return names is not None and (not names or ns in names)
+
+    def _moves_spaces(self, a: Account) -> bool:
+        """Whether it makes pods or changes namespaces anywhere, and does not take the cluster by itself."""
+        caps = ap._api_capabilities(self.read.inv, self.grants(a)[0], None, a)
+        makes = any(c.name.startswith("create or change workloads") for c in caps)
+        return not self.takes(a) and (makes or any(self.writes(a, ns) for ns in ("", *self.spaces)))
 
     def _grants(self, a: Account) -> tuple[list[ap.Grant], list[ap.Gap]]:
         gaps: list[ap.Gap] = []
@@ -906,15 +925,20 @@ def _carrier(kind: str, pod: Obj) -> Obj:
             "metadata": {"name": "tools", "namespace": ap._ns(pod), **copy.deepcopy(about)}, "spec": held}  # fmt: skip
 
 
+def _firm(s: Said) -> bool:
+    """A refusal that whoever asks can do nothing about by writing or choosing something else."""
+    return s.state == REFUSED and not s.chosen
+
+
 def _made(w: _World, o: Obj, states: list[Said], only: tuple[str, ...] = (), space: Obj | None = None) -> list[Said]:
     """What the guards do with all that the controllers make of a workload, or with these kinds alone."""
     todo = [o]
-    while todo and (not states or states[-1].state != REFUSED):
+    while todo and not (states and _firm(states[-1])):
         for made, by in policy_ready._made_by(todo.pop()):
             todo.append(made)
             if not only or made["kind"] in only:
                 states.append(w.ask(w.request(made, policy_ready._by(by), space=space)))
-                if states[-1].state == REFUSED:
+                if _firm(states[-1]):
                     break
     return states
 
@@ -996,12 +1020,10 @@ def _token_pods(base: Obj, name: str) -> Iterator[Obj]:
         yield pod
 
 
-def _pods_in(w: _World, ns: str, own: Account, right: str, space: Obj | None = None, maker: bool = False) -> _Came:
-    """What somebody gets who may make pods in a namespace. With ``maker`` that right comes from another account."""
+def _pods_in(w: _World, ns: str, own: Account, right: str, space: Obj | None = None) -> _Came:
+    """What somebody gets who may make pods in a namespace."""
     user = _user(own)
     paths = _paths(w, own, ns, right, space)
-    if maker and "" not in {how for how, _ in paths}:
-        paths.append(("", lambda pod: w.ask(w.request(pod, user, space=space))))
     if not paths:
         return _Came(UNKNOWN, "it may only change what is there, and nothing that it could change is in the files")
     bases: list[Obj] = []
@@ -1054,12 +1076,18 @@ def _along(w: _World, ns: str, own: Account, how: str, go: Callable[[Obj], Said]
     harmless: list[Said] = []
     tries = 0
     entered = early = False
+    sure = True  # that what is refused as a harmless pod is refused as a dangerous one whatever is changed about it
     for n, base in enumerate(bases):
         if entered and n >= plains:
             break  # those that run there are only for where a plain one is refused
         plain = go(base)
         if plain.state == REFUSED:
             harmless.append(plain)
+            if n < plains and sure:
+                worse = [go(pod) for _, pod in w.tricked(base)] if plain.chosen and not w.others(ns, own) else []
+                sure = bool(worse) and {_firm(s) for s in (*worse, go(_elsewhere(base)))} == {True}
+                by.update(dict.fromkeys(b for s in worse for b in s.by))
+                tries += len(worse)
             continue  # nobody gets even this one in
         entered = True
         early = n < plains
@@ -1107,6 +1135,8 @@ def _along(w: _World, ns: str, own: Account, how: str, go: Callable[[Obj], Said]
         names = tuple(dict.fromkeys(b for s in harmless for b in s.by))
         if any(s.shut for s in harmless):
             return _Came(REFUSED, "every pod", names, tries=len(harmless)), False
+        if harmless and sure:
+            return _Came(REFUSED, "", tuple(by), tries=tries), False
         return _Came(UNKNOWN, f"{', '.join(names[:3])} refuses the harmless pods too that were tried{how}, so whether "
                      "it is the danger that is refused is not known", names), False  # fmt: skip
     for state in (TOLD, UNKNOWN):
@@ -1444,36 +1474,14 @@ class _Rights:
         return _Came(UNKNOWN, nothing) if absent and came.state == REFUSED else came
 
 
-def _mates(w: _World, own: Account) -> list[tuple[Account, str]]:
-    """The other accounts that an ordinary pod of this one may run as and that make or change namespaces, each with
-    how far the guards let such a pod in. One that takes the cluster needs nobody else."""
-    out = []
-    for ns in w.spaces:
-        near = [(ns, n) for n in w.accounts[ns] if (ns, n) != own and not w.takes((ns, n))]
-        near = [a for a in near if any(w.may(a, s, "", "namespaces", "create", "update", "patch") is not None
-                                       for s in ("", *w.spaces))]  # fmt: skip
-        for a in near if (paths := _paths(w, own, ns, ns, None) if near else []) else ():  # fmt: skip
-            said = [go(pod) for base in w.bases(ns) for pod in _token_pods(base, a[1]) for _, go in paths]
-            held = {UNKNOWN if s.state == REFUSED and s.written else s.state for s in said}
-            state = min(held, key=(FREE, TOLD, UNKNOWN, REFUSED).index)
-            out += [(a, state)] if state != REFUSED else []
-    return out
-
-
-def _spaces_he_makes(
-    w: _World, own: Account, ns: str, maker: bool = False, by: Account | None = None
-) -> _Came | None:  # fmt: skip
+def _spaces_he_makes(w: _World, own: Account, ns: str, by: Account | None = None, who: str = "") -> _Came | None:
     """What gets in where the account writes the labels of the namespace itself: one that is there ("" for a new one),
     or None where its roles do not let it. The guards of namespaces have a say in the labels. ``by`` is another account
-    that does it for this one."""
+    that does it for this one, and ``who`` says so."""
     old = w.guards.spaces.get(ns) if ns else None
     writes = by or own
     user, his = _user(own), _user(writes)
-    if ns:
-        names = w.may(writes, ns, "", "namespaces", "update", "patch")
-        if names is None or (names and ns not in names) or old is None:
-            return None
-    elif w.may(writes, "", "", "namespaces", "create") is None:
+    if not w.writes(writes, ns) or (ns and old is None):
         return None
     base = old if old is not None else _whole("Namespace", "v1", _NEW)
     name = ap._name(base)
@@ -1497,38 +1505,83 @@ def _spaces_he_makes(
         space = {**base, "metadata": {**vap.meta(base), "labels": labels}}
         req = w.request(space, his, "UPDATE" if ns else "CREATE", old=old)
         s = w.ask(req)
-        who = "once it has changed the labels of the namespace" if ns else "in a namespace that it makes itself"
-        if by is not None:
-            name_ = f"{by[0]}/{by[1]}, as which it may run a pod,"
-            who = (
-                f"once {name_} has changed the labels of the namespace" if ns else f"in a namespace that {name_} makes"
-            )
+        who = who or (
+            "once it has changed the labels of the namespace" if ns else "in a namespace that it makes itself"
+        )
         if s.state == REFUSED:
             if not s.written:
+                best = best or _Came(REFUSED, "to set the labels of the namespace is", s.by)
                 continue
             came = _Came(UNKNOWN, f"such a namespace: {_FORGED.format(', '.join(s.by[:3]))}")
         else:
-            came = _pods_in(w, name, own, ns, space, maker)
+            came = _pods_in(w, name, own, ns, space)
             if came.state == FREE and s.state != FREE:
                 came = _Came(s.state, f"{came.said}, {who},{f' of which {s.why[0]}' if s.why else ''}", s.by)
             elif came.state in (FREE, TOLD):
                 came = _Came(came.state, f"{came.said}, {who},", came.by)
+            elif came.state == UNKNOWN:
+                came = _Came(UNKNOWN, f"{who}: {came.said}", came.by)
         best = came if best is None else _worse(best, came)
         if best.state == FREE:
             break
     return best
 
 
-def _with_a_mate(w: _World, own: Account, ns: str) -> _Came | None:
-    """The same where another account writes the labels, as which this one may run a pod."""
-    best: _Came | None = None
-    for a, state in w.mates(own) if _paths(w, own, ns, ns, None) else ():
-        came = _spaces_he_makes(w, own, ns, by=a)
-        if came is not None:
+def _crew(w: _World, own: Account) -> dict[Account, str]:
+    """The accounts that one account may act as by running an ordinary pod, and those that these may, each with how far
+    the guards let it come. Only those that make pods or change namespaces: together they may do what none may alone."""
+    came = {own: FREE}
+    todo = [own]
+    while todo:
+        a = todo.pop()
+        for ns in w.spaces:
+            near = [x for n in w.accounts[ns] if (x := (ns, n)) != own and w.moves_spaces(x)]
+            for x in near if (paths := _paths(w, a, ns, ns, None) if near else []) else ():  # fmt: skip
+                said = [go(pod) for base in w.bases(ns) for pod in _token_pods(base, x[1]) for _, go in paths]
+                held = {UNKNOWN if s.state == REFUSED and s.written else s.state for s in said}
+                state = max(came[a], min(held, key=_WORST.index), key=_WORST.index)
+                if state != REFUSED and (x not in came or _WORST.index(state) < _WORST.index(came[x])):
+                    came[x] = state
+                    todo.append(x)
+    return came
+
+
+def _crew_move(w: _World, own: Account, already: set[str]) -> Move | None:
+    """One account that sets the labels of a namespace, or makes it, and another one that makes the pod in it."""
+    crew = w.crew(own)
+    out = Move("change a namespace as one account and make a pod in it as another", "", "", 7, UNKNOWN)
+    by_state: dict[str, list[tuple[str, _Came]]] = defaultdict(list)
+    for s in ("", *w.spaces) if len(crew) > 1 else ():
+        best: tuple[_Came, Account] | None = None
+        if (s or _NEW) in already:
+            continue
+        for a, b in ((a, b) for a in crew if w.writes(a, s) for b in crew if a != b):
+            if (best is not None and best[0].state == FREE) or not _paths(w, b, s or _NEW, s, None):
+                continue
+            first = "it has" if a == own else f"{a[0]}/{a[1]} has"
+            who = f"once {first} {'changed its labels' if s else 'made it'}"
+            who += "" if b == own else f", made as {b[0]}/{b[1]}"
+            came = _spaces_he_makes(w, b, s, by=a, who=who)
+            if came is None:
+                came = _Came(UNKNOWN, "the labels that it has are not in the files")
             # It is as open as the least open step on the way.
-            came = _Came(max(came.state, state, key=_WORST.index), came.said, came.by)
-            best = came if best is None else _worse(best, came)
-    return best
+            came = _Came(max(came.state, crew[a], crew[b], key=_WORST.index), came.said, came.by)
+            if best is None or _worse(best[0], came) is came:
+                best = came, a
+        if best is not None:
+            by_state[best[0].state].append((s or _NEW, best[0]))
+            if _WORST.index(best[0].state) <= _WORST.index(out.state) and not (
+                out.evidence and out.state == best[0].state
+            ):
+                out.state, who = best[0].state, f"{best[1][0]}/{best[1][1]}"
+                out.evidence = (
+                    f"the right of {who} over the namespace {s}" if s else f"the right of {who} to make namespaces"
+                )
+                out.fix = f"take the right over namespaces from {who}"
+    if not by_state:
+        return None
+    _by_namespace(out, by_state, "")
+    return out
 
 
 def _into_namespaces(w: _World, own: Account, ns: str, out: Move) -> None:
@@ -1544,16 +1597,17 @@ def _into_namespaces(w: _World, own: Account, ns: str, out: Move) -> None:
         came = came or _pods_in(w, s, own, s)
         if came.state != FREE and (freed := _spaces_he_makes(w, own, s)) is not None:
             came = _worse(came, freed)
-        if came.state != FREE and (freed := _with_a_mate(w, own, s)) is not None:
-            came = _worse(came, freed)
         by_state[came.state].append((s, came))
-    if not ns and not by_state[FREE]:
-        fresh = [x for x in (_spaces_he_makes(w, own, ""), _with_a_mate(w, own, "")) if x is not None]
-        if fresh:
-            by_state[_worse(*fresh).state].append((_NEW, _worse(*fresh)))
+    if not ns and not by_state[FREE] and (fresh := _spaces_he_makes(w, own, "")) is not None:
+        by_state[fresh.state].append((_NEW, fresh))
     if not any(by_state.values()):
         out.said = ["no namespace is in the files, so where it could make a pod is not known: export namespaces"]
         return
+    _by_namespace(out, by_state, ns)
+
+
+def _by_namespace(out: Move, by_state: dict[str, list[tuple[str, _Came]]], ns: str) -> None:
+    """What came of each namespace, the worst first."""
     states = [s for s in (FREE, TOLD, UNKNOWN, REFUSED) if by_state[s]]
     out.state = states[0]
     out.where = {state: [s for s, _ in by_state[state]] for state in states}
@@ -1680,8 +1734,6 @@ def _leads(w: _World, a: Account) -> _On | None:
             if near._pods(set()):
                 x = near.connect(_INTO) if cap.name.startswith("exec") else near.added()
                 ways.append((x.state, f"{cap.name}, one of which has its node or a strong account", x.by))
-    if (labels := _spaces_he_makes(w, a, ns, maker=True)) is not None:
-        ways.append((labels.state, "change the labels of the namespace, by which a guard goes", labels.by))
     ways += [(m.state, m.does, ()) for m in _guard_moves(w, a)]
     judged = {"namespaces"}.union(resource for *_, resource in _KEPT)
     if gaps or any(set(x.resources) - judged for x in ap.unclassified_of(w.read.inv, _no_deletes(grants), a)):
@@ -1810,7 +1862,15 @@ def moves(
             held = [m for m in made if m is not None] + ([] if "cluster" in full else _guard_moves(w, own))
             grants, gaps = w.grants(own)
             judged = {resource for *_, resource in _KEPT}
-            judged |= {"namespaces"} if any(cap.name.startswith("create or change") for cap in caps) else set()
+            already = {ns for m in held for ns in m.where.get(FREE, [])}
+            crew = None if "cluster" in full else _crew_move(w, own, already)
+            held += [crew] if crew is not None else []
+            mine = [ns for ns in ("", *w.spaces) if w.writes(own, ns)]
+            reached = {ns for m in held for spaces in m.where.values() for ns in spaces} | (
+                {_NEW} if already else set()
+            )
+            gone = (w.may(own, "", "", "namespaces", "update", "patch") or set()) - set(w.spaces)
+            judged |= {"namespaces"} if not gone and {ns or _NEW for ns in mine} <= reached else set()
             rest = [x.text() for x in ap.unclassified_of(w.read.inv, _no_deletes(grants), own)
                     if set(x.resources) - judged]  # fmt: skip
             if rest and "cluster" not in full:
