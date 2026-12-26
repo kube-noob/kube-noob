@@ -122,14 +122,18 @@ logsource: {product: kubernetes, service: audit}
 detection:
   change:
     verb: [create, update, patch]
-    objectRef.resource: [pods, deployments, daemonsets, statefulsets, replicasets, replicationcontrollers, jobs]
+    objectRef.resource: [pods, deployments, daemonsets, statefulsets, replicasets, replicationcontrollers, jobs, cronjobs]
   pod:
     requestObject.spec.containers.securityContext.privileged: true
   first:
     requestObject.spec.initContainers.securityContext.privileged: true
   template:
     requestObject.spec.template.spec.containers.securityContext.privileged: true
-  condition: change and (pod or first or template)
+  template-first:
+    requestObject.spec.template.spec.initContainers.securityContext.privileged: true
+  cron:
+    requestObject.spec.jobTemplate.spec.template.spec.containers.securityContext.privileged: true
+  condition: change and (pod or first or template or template-first or cron)
 level: high
 tags: [attack.privilege_escalation, attack.t1611, attack.t1610]
 ---
@@ -140,12 +144,14 @@ logsource: {product: kubernetes, service: audit}
 detection:
   change:
     verb: [create, update, patch]
-    objectRef.resource: [pods, deployments, daemonsets, statefulsets, replicasets, replicationcontrollers, jobs]
+    objectRef.resource: [pods, deployments, daemonsets, statefulsets, replicasets, replicationcontrollers, jobs, cronjobs]
   pod:
     requestObject.spec.volumes.hostPath.path: [/, /etc, /etc/*, /root*, /var/lib/kubelet*, /var/run*, /run*]
   template:
     requestObject.spec.template.spec.volumes.hostPath.path: [/, /etc, /etc/*, /root*, /var/lib/kubelet*, /var/run*, /run*]
-  condition: change and (pod or template)
+  cron:
+    requestObject.spec.jobTemplate.spec.template.spec.volumes.hostPath.path: [/, /etc, /etc/*, /root*, /var/lib/kubelet*, /var/run*, /run*]
+  condition: change and (pod or template or cron)
 level: high
 tags: [attack.privilege_escalation, attack.t1611]
 ---

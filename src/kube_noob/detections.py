@@ -67,15 +67,17 @@ class Unread(Exception):
 
 class _Line:
     """An audit event, and what a rule asks it. An audit policy keeps the objects of some requests and not of others, so
-    where an object may have been there and was not kept, what a rule asks of it is not known. ``whole`` takes the event
-    for all there is."""
+    where an object may have been there and was not kept, what a rule asks of it is not known. The API server also takes
+    the objects out of an event that is too large, and says so. ``whole`` takes the event for all there is."""
 
     def __init__(self, event: Obj, whole: bool = False) -> None:
         self.event = event
-        level, verb = event.get("level"), str(event.get("verb"))
+        level, notes = event.get("level"), event.get("annotations")
+        self.cut = isinstance(notes, dict) and str(notes.get("audit.k8s.io/truncated")).lower() == "true"
+        asked = level in ("Request", "RequestResponse") and not self.cut
         self.lost = set() if whole else {
-            k for k, kept in (("requestObject", level in ("Request", "RequestResponse") or verb in _READS),
-                              ("responseObject", level == "RequestResponse"))
+            k for k, kept in (("requestObject", asked or str(event.get("verb")) in _READS),
+                              ("responseObject", level == "RequestResponse" and not self.cut))
             if not kept and event.get(k) is None}  # fmt: skip
 
     @cached_property
@@ -268,10 +270,12 @@ def _one(value: Any, how: set[str]) -> Callable[[Any], bool]:
     raise Unread(f"a value of the kind {type(value).__name__}")
 
 
-def _place(name: str) -> str:
-    """Why no audit event has a field, or "" where one may."""
+def _place(name: str, added: Iterable[str] = ()) -> str:
+    """Why no audit event has a field, or "" where one may. ``added`` is what the log at hand has besides."""
     first, _, rest = name.partition(".")
     if first not in FIELDS:
+        if first in added:
+            return ""
         near = next((k for k in FIELDS if k.lower() == first.lower()), "")
         return f"no audit event has a field {name}" + (f": it is called {near}" if near else "")
     below = FIELDS[first]
@@ -284,10 +288,11 @@ _STEP = re.compile(r"[\[{][^\]}]*[\]}]")
 
 
 class _Names:
-    """What a product calls the fields, and where they are in the event. ``skip`` is a field that is not asked about."""
+    """What a product calls the fields, and where they are in the event. ``skip`` is a field that is not asked about,
+    and ``added`` are fields that whoever ships the log put beside those of the event."""
 
-    def __init__(self, given: Mapping[str, str], skip: str = "") -> None:
-        self.given, self.skip = given, skip
+    def __init__(self, given: Mapping[str, str], skip: str = "", added: Iterable[str] = ()) -> None:
+        self.given, self.skip, self.added = given, skip, frozenset(added)
         self.used: set[str] = set()
 
     def of(self, name: str) -> str:
@@ -330,7 +335,7 @@ def _field(key: str, values: Any, names: _Names) -> _Part:
     name = names.of(name)
     if name == names.skip:
         return _Part(lambda x: True)
-    gone = _place(name)
+    gone = _place(name, names.added)
     if "exists" in how:
         if not isinstance(values, bool):
             raise Unread(f"{key} takes true or false")
@@ -342,7 +347,8 @@ def _field(key: str, values: Any, names: _Names) -> _Part:
         if v is None:
             parts.append(_not(_asks(name, gone, lambda x: bool(x.values(name)))))
         elif "fieldref" in how:
-            parts.append(_reference(name, names.of(str(v)), how, gone))
+            other = names.of(str(v))
+            parts.append(_reference(name, other, how, gone or _place(other, names.added)))
         else:
             why = gone
             if not why and name in _NUMBERS and isinstance(v, str) and not how and not re.fullmatch(r"[\d*?]+", v):
@@ -370,7 +376,6 @@ def _reference(name: str, other: str, how: set[str], gone: str) -> _Part:
             return any(a.endswith(b) for a, b in pairs)
         return any(a == b for a, b in pairs)
 
-    gone = gone or _place(other)
     return _Part(test, False if gone else None, (gone,) if gone else (), frozenset({name, other}))
 
 
@@ -474,6 +479,8 @@ class Rule:
     #: What tells whether a line is one that it is for, or None where it is not run
     part: _Part | None = None
     unread: str = ""
+    #: What another rule may call it by: its id, and its name
+    handles: frozenset[str] = frozenset()
 
     @property
     def dead(self) -> tuple[str, ...]:
@@ -498,7 +505,8 @@ def _is_ours(source: Any) -> bool | None:
         return None
     product, service, kind = (str(source.get(k) or "").lower() for k in ("product", "service", "category"))
     if "kubernetes" not in (product, kind):
-        return False
+        near = {product, kind} & {"k8s", "kube", "openshift", "eks", "aks", "gke"} or re.search("k8s|kube", service)
+        return None if near and "audit" in service else False
     return True if "audit" in service or not service else None
 
 
@@ -508,27 +516,45 @@ def _merged(under: Any, over: Any) -> Any:
     return over
 
 
+def _handle(name: Any) -> str:
+    """An id or a name as rules refer to it: an id is the same however it is written."""
+    bare = str(name).lower().strip("{}").replace("-", "")
+    return bare if re.fullmatch("[0-9a-f]{32}", bare) else str(name)
+
+
 def _whole(docs: Sequence[Document]) -> Iterator[tuple[Any, str]]:
-    """The rules of one file, and what is wrong with each: `action: global` gives a part to those that follow, and
-    `repeat` is the one before with something else in it."""
+    """The rules of one file, and what is wrong with each. `action: global` is laid over the rules that follow, up to
+    the next one or a `reset`, and `repeat` is the document before with something else in it. A filter or a correlation
+    is given nothing."""
     everywhere: Obj = {}
     last: Obj = {}
+    ill = wrong = ""  # with the one, and with the other
+    first = False  # whether the document before was the global one, which a `repeat` then changes
     for d in docs:
         o = d.data
-        action = str(o.get("action") or "").lower() if isinstance(o, dict) else ""
-        if action == "global":
-            everywhere = _merged(everywhere, {k: v for k, v in o.items() if k != "action"})
-        elif action == "reset":
-            everywhere = {}
-        elif action == "repeat":
-            last = _merged(last, {k: v for k, v in o.items() if k != "action"})
-            yield last, ""
-        elif isinstance(o, dict):
-            last = _merged(everywhere, o)
-            twice = [".".join(map(str, path)) for path, _ in d.duplicate_keys]
-            yield last, f"it gives {twice[0]} twice, and only one of them can count" if twice else ""
-        else:
+        if not isinstance(o, dict):
             yield o, ""
+            continue
+        twice = [".".join(map(str, path)) for path, _ in d.duplicate_keys]
+        said = f"it gives {twice[0]} twice, and only one of them can count" if twice else ""
+        action, rest = o.get("action"), {k: v for k, v in o.items() if k != "action"}
+        if action == "global":
+            everywhere, ill = last, wrong = rest, said
+            first = True
+        elif action == "reset":
+            everywhere, ill, first = {}, "", False
+        elif action == "repeat":
+            last, wrong = _merged(last, rest), wrong or said
+            if first:
+                everywhere, ill = last, wrong
+            yield last, wrong
+        elif action is not None:
+            yield {"detection": None, **rest}, f"it has the action {str(action)[:40]!r}, which Sigma does not know"
+        elif "correlation" in o or "filter" in o:
+            yield o, said
+        else:
+            last, wrong, first = _merged(o, everywhere), said or ill, False
+            yield last, wrong
 
 
 def rules(files: Sequence[tuple[str, Sequence[Document]]], names: _Names) -> tuple[list[Rule], int]:
@@ -544,12 +570,13 @@ def rules(files: Sequence[tuple[str, Sequence[Document]]], names: _Names) -> tup
                 others += 1
                 continue
             title = str(o.get("title") or path)
-            r = Rule(str(o.get("id") or o.get("name") or title), title, str(o.get("level") or ""), o.get("detection"))
-            if "correlation" in o or ("filter" in o and "detection" not in o):
+            r = Rule(str(o.get("id") or o.get("name") or title), title, str(o.get("level") or ""), o.get("detection"),
+                     handles=frozenset(_handle(o[k]) for k in ("id", "name") if o.get(k)))  # fmt: skip
+            if "correlation" in o or "filter" in o:
                 kind = "correlation" if "correlation" in o else "filter"
                 held = o[kind] if isinstance(o[kind], dict) else {}
                 named = held.get("rules")
-                about = {str(x) for x in (named if isinstance(named, list) else [named]) if x}
+                about = {_handle(x) for x in (named if isinstance(named, list) else [named]) if x}
                 r.unread = "it joins several events, and that is not run here"
                 if kind == "filter":
                     r.unread = "it is a filter that takes something out of other rules, and that is not done here"
@@ -560,7 +587,7 @@ def rules(files: Sequence[tuple[str, Sequence[Document]]], names: _Names) -> tup
             ours = _is_ours(o.get("logsource"))
             if ours is False:
                 others += 1
-                foreign |= {str(o.get(k)) for k in ("id", "name", "title") if o.get(k)}
+                foreign |= r.handles
                 continue
             if wrong:
                 r.unread = wrong
@@ -572,12 +599,9 @@ def rules(files: Sequence[tuple[str, Sequence[Document]]], names: _Names) -> tup
                 except Unread as exc:
                     r.unread = f"it uses something that is not run here: {exc}"
             out.append(r)
-            for key in (o.get("id"), o.get("name")):
-                if key and str(key) in feeds:
-                    r.part, r.unread = None, _FEEDS.format(feeds[str(key)])
     for r in out:  # a correlation may stand after the rules that it joins
-        if r.name in feeds and not r.unread:
-            r.part, r.unread = None, _FEEDS.format(feeds[r.name])
+        if (by := sorted(r.handles & set(feeds))) and not r.unread:
+            r.part, r.unread = None, _FEEDS.format(feeds[by[0]])
     for r, about in joins:
         if about and about <= foreign:
             others += 1
@@ -666,6 +690,13 @@ _LIMITS = [
     "A rule is run as it is written. A product that renames fields before it asks needs --map to be judged fairly.",
     "It does not know whether your cluster writes what a rule needs: the audit policy decides that, and many keep no "
     "objects of requests.",
+]
+_LOG_LIMITS = [
+    "It sees only what the audit policy wrote: a request that the policy does not log at all is not in the log, and "
+    "nothing in the log says so.",
+    "A search word is looked for in what the log holds: it is not said when the answer of the API server, which most "
+    "policies leave out, could have held it.",
+    _LIMITS[1],
 ]
 
 
@@ -790,7 +821,7 @@ def on_a_log(files: Sequence[tuple[str, Sequence[Document]]], given: Mapping[str
                 if said:
                     hits[i].setdefault(who, one)
                 else:
-                    dark[i].setdefault(_digest(one["verb"], one["of"]), one)
+                    dark[i].setdefault(_digest(one["verb"], one["of"], line.cut), {**one, "cut": line.cut})
 
     read = accounts.read_log(limits.timed_lines(log, "running the rules over the log"), each)
     findings: list[Obj] = []
@@ -803,18 +834,23 @@ def on_a_log(files: Sequence[tuple[str, Sequence[Document]]], given: Mapping[str
                 "severity": "high" if level in ("high", "critical") else "medium" if level == "medium" else "low",
                 "title": f"{r.title}: {_count(count[i], 'line')}",
                 "acceptAs": f"fired={_digest(r.name, sorted(hits[i]))}"})  # fmt: skip
-        elif r.dead and not _added(r, there):
-            opened.append({"what": f"{r.title} can never fire: {'; '.join(r.dead[:3])}",
-                           "acceptAs": f"never-fires={_digest(r.name, r.dead)}"})  # fmt: skip
+        elif dead := _dead(r, given, there):
+            opened.append({"what": f"{r.title} can never fire: {'; '.join(dead[:3])}",
+                           "acceptAs": f"never-fires={_digest(r.name, dead)}"})  # fmt: skip
         if blind[i]:
             some = next(iter(dark[i].values()))
+            why = "the API server took the object out of that event, which was too large" if some["cut"] else (
+                "the audit policy does not keep the object of that request")  # fmt: skip
             opened.append({"what": f"{r.title}: not known for {_count(blind[i], 'line')}, such as {some['verb']} "
-                           f"{some['what']}, because the audit policy does not keep the object of that request",
+                           f"{some['what']}, because {why}",
                            "acceptAs": f"no-object={_digest(r.name, sorted(dark[i]))}"})  # fmt: skip
-        if runtime._ADMIN_ONLY in read.notes and any(r.on(_Verb(v)) is not False for v in _READS):
+    if runtime._ADMIN_ONLY in read.notes:
+        reads = [r for r in held if any(r.on(_Verb(v)) is not False for v in ("get", "list"))]
+        if reads:
             opened.append({
-                "what": f"{r.title} can be about a read, and the log is AKS's kube-audit-admin, which leaves out every "
-                "get and list: export kube-audit", "acceptAs": f"no-reads={_digest(r.name)}"})  # fmt: skip
+                "what": "the log is AKS's kube-audit-admin, which leaves out every get and list (export kube-audit), "
+                f"and {_count(len(reads), 'rule')} can be about one: {'; '.join(sorted(r.title for r in reads))}",
+                "acceptAs": f"no-reads={_digest(sorted(r.name for r in reads))}"})  # fmt: skip
     if "page" in read.notes:
         opened.append({"what": "the log is one page of a longer answer (it carries a next token): the rest is not in "
                        "it", "acceptAs": "one-page"})  # fmt: skip
@@ -825,13 +861,14 @@ def on_a_log(files: Sequence[tuple[str, Sequence[Document]]], given: Mapping[str
                        "acceptAs": f"lines={read.unread}"})  # fmt: skip
     return _answer(findings, opened, accepted, {
         "events": read.events, "rulesRun": sum(not r.unread for r in held), "otherDocuments": others,
-        "mapsNotUsed": sorted(set(given) - names.used), "limits": _LIMITS[1:2]})  # fmt: skip
+        "mapsNotUsed": sorted(set(given) - names.used), "limits": _LOG_LIMITS})  # fmt: skip
 
 
-def _added(r: Rule, there: set[str]) -> bool:
-    """Whether the fields that no audit event has are in the log all the same: whoever ships a log can add some."""
-    strange = {f.partition(".")[0] for f in (r.part.fields if r.part else ()) if _place(f)}
-    return bool(strange) and not strange & set(FIELDS) and strange <= there
+def _dead(r: Rule, given: Mapping[str, str], there: set[str]) -> tuple[str, ...]:
+    """Why a rule can never fire on this log, or nothing. Whoever ships a log can add fields to it."""
+    if not r.dead or not there - set(FIELDS):
+        return r.dead
+    return Rule(r.name, r.title, r.level, part=_read(r.detection, _Names(given, added=there))).dead
 
 
 def _count(n: int, what: str) -> str:

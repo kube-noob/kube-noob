@@ -155,7 +155,8 @@ def test_rules_for_other_logs_are_left_out() -> None:
     ({"category": "application", "product": "kubernetes", "service": "audit"}, True),
     ({"product": "kubernetes", "service": "kube-audit"}, True), ({"category": "kubernetes", "service": "audit"}, True),
     ({"product": "kubernetes", "service": "etcd"}, None), (None, None), ("audit", None), ({"product": "aws"}, False),
-    ({"service": "auditd", "product": "linux"}, False),
+    ({"service": "auditd", "product": "linux"}, False), ({"product": "k8s", "service": "audit"}, None),
+    ({"service": "k8s_audit"}, None), ({"product": "k8s", "service": "events"}, False),
 ])  # fmt: skip
 def test_which_rules_are_for_this_log(source: Any, ours: bool | None) -> None:
     assert detections._is_ours(source) is ours
@@ -175,9 +176,32 @@ def test_one_file_that_gives_a_part_to_all_its_rules() -> None:
     assert held[2].title == "r.yml" and "logsource" in held[2].unread
     seen = {a["id"] for a in ask(top, one, two)["attacks"] if a["seenBy"]}
     assert seen == {"shell-in-a-pod", "pod-with-the-node", "way-to-a-database"}
+    # What is given to all of them wins over the rule, and a second one takes the place of the first.
+    loud = {"action": "global", "level": "low", "logsource": source}
+    held, _ = detections.rules(files(top, loud, rule({"verb": "get"}, "mine", level="high")), detections._Names({}))
+    assert [(r.title, r.level) for r in held] == [("mine", "low")]
+    # A filter and a correlation are given nothing, and so are no rules.
+    less = {"title": "less", "filter": {"rules": ["exec"], "sel": {"verb": "x"}, "condition": "sel"}}
+    many = {"title": "many", "correlation": {"type": "event_count", "rules": ["mine"]}}
+    held, _ = detections.rules(files(top, less, many), detections._Names({}))
+    assert [(r.title, r.part) for r in held] == [("less", None), ("many", None)]
+    odd = {**rule({"verb": "get"}, "odd"), "action": "globl"}
+    assert "it has the action 'globl'" in ask(odd)["notDetermined"][0]["what"]
+    shared = "action: global\nlevel: low\nlevel: high\n---\n" + json.dumps(rule({"verb": "get"}))
+    assert "gives level twice" in str(detections.report([("r.yml", load_documents(shared))], {})["notDetermined"])
+    again = shared + "\n---\naction: repeat\ntitle: two\n"
+    said = [x["what"] for x in detections.report([("r.yml", load_documents(again))], {})["notDetermined"]]
+    assert len(said) == 2 and all("gives level twice" in x for x in said)
     text = "title: t\nlogsource: {product: kubernetes}\ndetection:\n  s: {verb: get, verb: list}\n  condition: s\n"
     r = detections.report([("r.yml", load_documents(text))], {})
     assert "gives detection.s.verb twice" in r["notDetermined"][0]["what"]
+
+
+@pytest.mark.parametrize(("docs", "made"), json.loads(
+    (ROOT / "tests" / "data" / "sigma_files.json").read_text(encoding="utf-8")))  # fmt: skip
+def test_the_reference_implementation_makes_the_same_rules_of_a_file(docs: list[Obj], made: list[Obj]) -> None:
+    ((_, held),) = files(*docs)
+    assert [o for o, _ in detections._whole(held)] == made
 
 
 def test_rules_that_belong_to_others() -> None:
@@ -188,6 +212,15 @@ def test_rules_that_belong_to_others() -> None:
         said = [x["what"] for x in r["notDetermined"]]
         assert any("many: it joins several events" in x for x in said)
         assert any("exec: it only feeds many" in x for x in said) and not any(a["seenBy"] for a in r["attacks"])
+    # A rule may be called by its id or by its name, whichever it has besides, and an id is no matter of case.
+    known = "0d5f8c1e-5a0e-4a63-9a53-6f1f1f6b0a01"
+    both = {**base, "id": known, "name": "exec_base"}
+    for called in ("exec_base", known, known.upper()):
+        many = {"title": "many", "correlation": {"type": "event_count", "rules": [called]}}
+        for order in ([both, many], [many, both]):
+            r = ask(*order)
+            assert any("exec: it only feeds many" in x["what"] for x in r["notDetermined"]), (called, order)
+            assert not any(a["seenBy"] for a in r["attacks"])
     alone = {**joined, "correlation": {**joined["correlation"], "generate": True}}
     assert any(a["seenBy"] for a in ask(base, alone)["attacks"])
     less = {"title": "not eve", "filter": {"rules": ["exec"], "sel": {"user.username": "eve"}, "condition": "sel"}}
@@ -374,13 +407,40 @@ def test_a_log_that_does_not_keep_the_objects() -> None:
     assert on([rule({"responseObject.kind": "Pod"})], {**EVENT, "level": "RequestResponse"})["verdict"] == "ok"
 
 
+def test_an_event_that_was_too_large_for_the_log() -> None:
+    # The API server takes both objects out of such an event, whatever the policy says: a pod can be padded up to that.
+    kept = {k: v for k, v in EVENT.items() if k != "requestObject"}
+    asks = [rule({"objectRef.resource": "pods", "requestObject.spec.containers.securityContext.privileged": True})]
+    for level in ("Request", "RequestResponse"):
+        cut = {**kept, "level": level, "annotations": {"audit.k8s.io/truncated": "true"}}
+        r = on(asks, cut)
+        assert r["verdict"] == "not-determined" and "which was too large" in r["notDetermined"][0]["what"], level
+        assert on([rule({"responseObject.kind": "Pod"})], cut)["verdict"] == "not-determined"
+        assert on(asks, {**cut, "annotations": {"audit.k8s.io/truncated": "false"}})["verdict"] == "ok"
+        assert on(asks, {**cut, "requestObject": EVENT["requestObject"]})["verdict"] == "at-risk"
+        # What was accepted for the policy is not so for these.
+        other = on(asks, {**kept, "level": "Metadata"})["notDetermined"][0]["acceptAs"]
+        assert on(asks, cut, accepted=(other,))["verdict"] == "not-determined"
+
+
+def test_what_a_log_cannot_say_is_among_the_limits() -> None:
+    r = on([rule({"verb": "list", "objectRef.resource": "secrets"})], EVENT)
+    assert r["verdict"] == "ok" and "a request that the policy does not log at all" in detections.text(r)
+    assert "A search word is looked for in what the log holds" in detections.text(r)
+
+
 def test_a_log_that_is_not_all_there() -> None:
     reads = rule({"verb": "list", "objectRef.resource": "secrets"}, "reads")
     writes = rule({"verb": "delete"}, "writes")
     quiet = {**EVENT, "verb": "update"}
     admin = {"category": "kube-audit-admin", "properties": {"log": json.dumps(quiet)}}
     r = on([reads, writes], admin)
-    assert r["verdict"] == "not-determined" and [x["what"][:20] for x in r["notDetermined"]] == ["reads can be about a"]
+    # One entry for the one cause, with the rules that it touches
+    (said,) = [x["what"] for x in r["notDetermined"]]
+    assert r["verdict"] == "not-determined" and said.endswith("get and list (export kube-audit), and 1 rule can be "
+                                                              "about one: reads")  # fmt: skip
+    watches = rule({"verb": "watch"}, "watches")
+    assert on([writes, watches], admin)["verdict"] == "ok"
     page = {"events": [{"message": json.dumps(quiet)}], "nextToken": "more"}
     r = on([writes], page)
     assert r["verdict"] == "not-determined" and "one page" in r["notDetermined"][0]["what"]
@@ -392,6 +452,16 @@ def test_a_field_that_whoever_ships_the_log_adds() -> None:
     assert "can never fire: no audit event has a field cluster" in str(on(asks, EVENT)["notDetermined"])
     assert on(asks, {**EVENT, "cluster": "prod"})["findings"][0]["count"] == 1
     assert on(asks, {**EVENT, "cluster": "test"})["verdict"] == "ok"
+    # It is dead for another reason as well, or for one field of two.
+    dead = [rule({"cluster": "prod", "responseStatus.code": "ALLOW"})]
+    assert "is a number, and never 'ALLOW'" in str(on(dead, {**EVENT, "cluster": "prod"})["notDetermined"])
+    some = [rule({"cluster": "prod", "region": "eu"})]
+    said = str(on(some, {**EVENT, "cluster": "prod"})["notDetermined"])
+    assert "no audit event has a field region" in said and "field cluster" not in said
+    assert on(some, {**EVENT, "cluster": "test", "region": "us"})["verdict"] == "ok"
+    same = [rule({"cluster|fieldref": "region"})]
+    assert on(same, {**EVENT, "cluster": "a", "region": "a"})["findings"][0]["count"] == 1
+    assert on(same, {**EVENT, "cluster": "a", "region": "b"})["verdict"] == "ok"
     # A field below one that every event has is not made so.
     assert "can never fire" in str(on([rule({"user.name": "x"})], EVENT)["notDetermined"])
     prefix = {"kubernetes.audit.": ""}
@@ -399,6 +469,15 @@ def test_a_field_that_whoever_ships_the_log_adds() -> None:
     assert on(asks, EVENT, names=prefix)["findings"][0]["count"] == 1
     r = on(asks, EVENT, names={**prefix, "other": "verb"})
     assert r["mapsNotUsed"] == ["other"] and "--map names: other" in detections.text(r)
+    # The longest prefix counts, and a field on the right side is one too.
+    asks = [rule({"k8s.audit.who": "system:serviceaccount:build:ci"})]
+    longer = {"k8s.": "annotations.", "k8s.audit.": "user.", "k8s.audit.who": "user.username"}
+    assert on(asks, EVENT, names=longer)["findings"][0]["count"] == 1
+    asks = [rule({"k8s.audit.username": "system:serviceaccount:build:ci"})]
+    assert on(asks, EVENT, names=longer)["findings"][0]["count"] == 1
+    asks = [rule({"objectRef.namespace|fieldref": "ns"})]
+    assert on(asks, EVENT, names={"ns": "requestObject.metadata.namespace"})["verdict"] == "ok"
+    assert on(asks, EVENT, names={"ns": "objectRef.namespace"})["findings"][0]["count"] == 1
 
 
 def test_strange_values_are_no_crash() -> None:
@@ -425,6 +504,45 @@ def test_a_pattern_that_takes_too_long_ends_the_rule(monkeypatch: pytest.MonkeyP
     # What it found until then is said all the same.
     assert r["verdict"] == "at-risk" and r["findings"][0]["count"] == 1
     assert "takes too long" in r["notDetermined"][0]["what"] and len(r["notDetermined"]) == 1
+
+
+def test_a_pattern_that_takes_too_long_over_the_recordings(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = [0]
+    real = detections._like
+
+    def slow(pattern: list[int], text: str) -> bool:
+        if text == "exec" and -1 in pattern:
+            calls[0] += 1
+            if calls[0] > 1:
+                raise detections.re2.Re2Unsupported("more work than is followed here")
+        return real(pattern, text)
+
+    monkeypatch.setattr(detections, "_like", slow)
+    r = ask(rule({"objectRef.subresource": "ex?c"}, "slow"), *_ours())
+    # What it saw until then is no answer, and it does not begin again.
+    assert calls[0] == 2 and "slow" not in str(r["attacks"])
+    told = r["rules"][0]
+    assert (told["state"], told["attacksSeen"], told["ordinaryRequests"]) == ("not-run", 0, 0)
+    assert "slow: one of its patterns takes too long" in r["notDetermined"][0]["what"]
+
+
+def test_it_stops_at_the_time_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    from kube_noob import limits
+
+    said: list[str] = []
+    monkeypatch.setattr(limits, "check_time", lambda where, **_: said.append(where))
+    ask(rule({"verb": "get"}))
+    assert "running the rules over the recordings" in said
+    said.clear()
+    on([rule({"verb": "get"})], *[EVENT] * 5000)
+    assert "running the rules over the log" in said
+
+
+def test_a_rule_larger_than_any_is_not_run() -> None:
+    many = [f"w{i}" for i in range(detections.MAX_PARTS + 1)]
+    for detection in ({"sel": many, "condition": "sel"},
+                      {**{w: {"verb": "get"} for w in many}, "condition": "w1"}):  # fmt: skip
+        assert "more than 1000" in ask(rule(detection), *_ours())["notDetermined"][0]["what"]
 
 
 def test_the_command(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
