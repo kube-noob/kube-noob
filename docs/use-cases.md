@@ -2891,10 +2891,12 @@ refuses also refuses to scale or patch them, and when a node is drained it refus
 kube-noob policy generate --mode enforce --spare-existing -o enforce.yaml
 ```
 
-- An update passes when what breaks the rule was there before: a container by its name, a volume, a sysctl, a
-  rule of a role or a ConfigMap's value word for word, a single setting such as `hostNetwork` as long as it stays. A second privileged container, another
-  `hostPath` and one more subject of a `cluster-admin` binding are refused, and taking a subject away is not. A ConfigMap's
-  value with a credential in it can be left alone, removed or repaired: a policy cannot tell its lines apart.
+- An update passes when what breaks the rule was there before: a container by its name, a volume, a sysctl, a rule of a
+  role or a ConfigMap's value word for word, a single setting such as `hostNetwork` as long as it stays. A second
+  privileged container, another `hostPath` and one more subject of a `cluster-admin` binding are refused, and taking a
+  subject away is not. A NetworkPolicy that opens something may get more conditions in its selector and keeps each old
+  one. A ConfigMap's value with a credential in it can be left alone, removed or repaired: a policy cannot tell its
+  lines apart.
 - A new object is judged as without the option, and so is an update of one that broke no rule.
 - A Pod, ReplicaSet or Job that a controller of Kubernetes itself makes passes, because the workload it belongs to was
   judged. The policy knows it by the account that asks, not by the ownerReference, which anybody may write.
@@ -2902,8 +2904,8 @@ kube-noob policy generate --mode enforce --spare-existing -o enforce.yaml
   Istio takes from an annotation, and neither is a Pod of a StatefulSet from a ControllerRevision that somebody wrote by
   hand. Where users can reach either, keep Pod Security or these policies without the option for Pods.
 - A container that breaks a rule already may break the same rule further, as with one more capability. A Service, Route
-  or Ingress that is open already may be pointed at something else, or get another host or port. And an old workload stays as it is until somebody
-  repairs it: `kube-noob audit` lists them.
+  or Ingress that is open already may be pointed at something else, or get another host or port. And an old workload
+  stays as it is until somebody repairs it: `kube-noob audit` lists them.
 - What makes objects with an account of its own is judged like any user: an Argo Rollout with a new ReplicaSet, and the
   hook Pods of an OpenShift DeploymentConfig.
 
