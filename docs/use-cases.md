@@ -2361,7 +2361,7 @@ LOW shop/nosy does this since it was started: 12 alerts in 2 pods
 - Who made a pod or its workload in the time of the log, or changed what its pods are, is told by name.
 - Tetragon says whether a process was put into a running container from outside, and which process came from which. Falco's
   alerts say less of that: one that is no command of a request is told as such, with whoever was in the pod under `maybe`,
-  and never as something that a program does since its start.
+  and never as something that a program does since its start. One that the runtime started is accepted for that time only.
 - It exits 5 where it would exit 0 when there is no `--audit-log`, when that does not reach the time of the alerts or has
   nobody who went into a pod, and when a sensor lost events.
 

@@ -693,3 +693,82 @@ def test_the_lines_that_are_followed_are_those_that_lead_on() -> None:
     lab.request(6, "eve", "get", WEB, REF)
     lab.request(7, "x", "create", "/x", {"resource": "subjectaccessreviews", "apiGroup": "authorization.k8s.io"}, 201)
     assert joined.read_log(lab.log).lines == kept
+
+
+@pytest.mark.parametrize("words", ["/host/etc/shadow", "/etc/shadow"])
+@pytest.mark.parametrize("later", [1, 500])
+def test_who_changed_a_workload_is_told_of_the_pods_from_then_on(words: str, later: int) -> None:
+    lab = Lab()
+    body = {"spec": {"template": {"spec": {}}}}
+    lab.request(0, "ci", "create", WEB, REF, 201, requestObject=body)
+    lab.make(1, "system:kube-controller-manager", "shop", "web-88db5c59d-vzk7w")
+    lab.cat(1 + later, "shop", "web-88db5c59d-vzk7w", workload="web")
+    keys = (one(lab.report())["acceptAs"],)
+    lab.request(800, "eve", "patch", WEB, REF, requestObject=body)
+    lab.request(800.5, "flux", "patch", f"{WEB}?dryRun=All", REF, requestObject=body)
+    lab.make(801, "system:kube-controller-manager", "shop", "web-7f9c7f9c7-lgfcs")
+    lab.cat(801 + later, "shop", "web-7f9c7f9c7-lgfcs", words, workload="web")
+    r = lab.report(keys)
+    assert [f["title"].split(",")[1] for f in r["findings"] if not f["accepted"]] == [
+        " which eve from 10.0.0.9 changed"]  # fmt: skip
+
+
+def test_falco_a_command_past_the_api_server_is_accepted_for_that_time() -> None:
+    lab = Lab()
+    keys: tuple[str, ...] = ()
+    lab.exec(0, CI, "shop", "x", ["true"])
+    for t in (1, 500):
+        lab.alerts.append(falco(t, "Read sensitive file untrusted", "Warning", "web-1", "cat /etc/shadow", "runc"))
+        assert lab.report(keys)["verdict"] == "at-risk"
+        keys = (one(lab.report())["acceptAs"],)
+        assert lab.report(keys)["verdict"] == "ok"
+
+
+def test_whoever_keeps_his_shell_open_is_named_to_the_end() -> None:
+    lab = Lab()
+    lab.exec(1, "eve", "shop", "web-1", ["sh"])
+    lab.log[-1] = json.dumps({**json.loads(lab.log[-1]), "stage": "ResponseStarted"})
+    lab.alerts.append(falco(90_000, "Read sensitive file untrusted", "Warning", "web-1", "cat /etc/shadow", "sh"))
+    assert "eve" in str(one(lab.report())["maybe"])
+
+
+def test_falco_a_command_that_runs_again_and_again_is_not_all_his() -> None:
+    lab = Lab()
+    lab.exec(1, "alice", "shop", "web-1", ["cat", "/etc/shadow"])
+    for n in range(50):
+        lab.alerts.append(falco(1.2 + n * 2.2, "Read sensitive", "Warning", "web-1", "cat /etc/shadow", "runc"))
+    r = lab.report()
+    assert not [f for f in r["findings"] if f["way"] == "login" and f["alerts"] > 1]
+
+
+def test_many_who_look_in_do_not_push_the_one_out() -> None:
+    lab = Lab()
+    for n in range(500):
+        lab.exec(n, f"probe-{n % 250}", "shop", "web-1", ["true"])
+    lab.exec(501, "eve", "shop", "web-1", ["sh"])
+    lab.alerts.append(falco(510, "Read sensitive", "Warning", "web-1", "cat /etc/shadow", "sh"))
+    f = one(lab.report())
+    assert f["maybe"][0].startswith("eve") and f["more"] == 51 and "and once before" in f["maybe"][1]
+    assert "and 243 more that are only likely" in joined.text(lab.report())
+
+
+def test_a_command_in_a_debug_container_is_of_whoever_ran_it() -> None:
+    lab = Lab()
+    lab.request(20, "alice", "patch", "/api/v1/namespaces/shop/pods/web-1/ephemeralcontainers",
+                {"resource": "pods", "subresource": "ephemeralcontainers", "namespace": "shop", "name": "web-1"},
+                requestObject={"spec": {"ephemeralContainers": [{"name": "c"}]}})  # fmt: skip
+    lab.exec(100, "eve", "shop", "web-1", ["sh", "-c", "x &"])
+    lab.cat(101, "shop", "web-1", first=False)
+    f = one(lab.report())
+    assert f["way"] == "entered" and "alice" in str(f["maybe"]) and "eve" in str(f["maybe"])
+
+
+def test_two_open_shells_are_told_once_each() -> None:
+    lab = Lab()
+    for t in (1, 2):
+        lab.exec(t, "eve", "shop", "web-1", ["sh"])
+        lab.log[-1] = json.dumps({**json.loads(lab.log[-1]), "stage": "ResponseStarted"})
+    for t in range(9):
+        lab.alerts.append(falco(9000 + t * 9, "Read sensitive", "Warning", "web-1", f"cat /{t}", "sh"))
+    assert one(lab.report())["maybe"] == [
+        "eve from 10.0.0.9 runs in shop/web-1: sh, 2026-12-26T12:00:02Z, and once before"]  # fmt: skip

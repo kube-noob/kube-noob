@@ -15,6 +15,8 @@ it, nobody is named as the one.
 from __future__ import annotations
 
 import bisect
+import hashlib
+import json
 import re
 import shlex
 import time
@@ -55,7 +57,7 @@ _MAKERS = re.compile(
 MAX_ALERTS, MAX_FOLLOWED = 200_000, 40
 #: Seconds for following logins, of the ten minutes that a command has
 _FOLLOWS = 300.0
-_SHOWN, _TEXT, _CUT = 8, 300, 15
+_SHOWN, _BESIDE, _TEXT, _CUT = 8, 200, 300, 15
 _ACCOUNT = "system:serviceaccount:"
 _ORDER = ("high", "medium", "low")
 
@@ -222,17 +224,18 @@ def read(lines: Iterable[str]) -> Alerts:
         if a.pod is None and (b := where.get(a.container)):
             a.pod, a.workload = b.pod, b.workload
     out.held.sort(key=lambda a: (a.at is None, a.at.timestamp() if a.at else 0.0))
-    last: dict[tuple[str, str], Alert] = {}
-    for a in out.held:  # Falco gives a process no number: two alerts of one line at one time are of one
+    groups: dict[tuple[str, str], tuple[Alert, set[str]]] = {}
+    for a in out.held:  # Falco gives a process no number: two rules on one line at one time tell of one process
         if a.top or a.entry is None or a.at is None:
             continue
-        before = last.get((a.container, a.line))
-        near = before is not None and before.at is not None and a.at - before.at <= _BEFORE
-        a.top = before.top if near and before else f"{a.container} {a.line} {a.at}"
-        a.began = before.began if near and before else a.at
-        if not near:
+        first, rules = groups.get((a.container, a.line), (a, {a.rule}))
+        if first is a or a.rule in rules or not first.at or a.at - first.at > _BEFORE:
+            groups[a.container, a.line] = a, {a.rule}
+            a.top, a.began = f"{a.container} {a.line} {a.at} {len(out.put)}", a.at
             out.put.append(a)
-        last[a.container, a.line] = a
+        else:
+            rules.add(a.rule)
+            a.top, a.began = first.top, first.began
     return out
 
 
@@ -303,8 +306,9 @@ class Entry:
     what: str
     #: The containers that it is about
     names: frozenset[str] = frozenset()
-    #: When it ended, of what lasts
+    #: When it ended, of what lasts, and whether the log has no end of it
     end: datetime | None = None
+    open: bool = False
 
     @property
     def login(self) -> leftbehind.Login:
@@ -387,6 +391,7 @@ def read_log(lines: Iterable[str]) -> Log:
         # What controllers write all the time gives nobody a login, but for the pods that they make.
         idle = e.resource.endswith("reviews") or (
             e.sub in ("status", "finalize", "log") and e.resource != "certificatesigningrequests")  # fmt: skip
+        idle = idle or (e.dry_run and not e.sub)
         on = on and not idle and (e.verb == "create" or e.sub or not _MAKERS.fullmatch(who))
         leads = leads or bool(on)
         when = leftbehind._when(e, item)
@@ -412,6 +417,8 @@ def read_log(lines: Iterable[str]) -> Log:
                 held = leftbehind._dicts(leftbehind._at(item, "requestObject", "spec", "ephemeralContainers"))
                 names = [str(c["name"]) for c in held if isinstance(c.get("name"), str)]
                 one = seen.setdefault(e.request, _asked(e, item, when, pod, e.sub, names))
+                if e.sub != "ephemeralcontainers":
+                    one.open = (one.open or one.end is None) and item.get("stage") == "ResponseStarted"
                 if item.get("stage") == "ResponseComplete":
                     one.end = leftbehind._time(item.get("stageTimestamp"))
 
@@ -446,6 +453,9 @@ class Incident:
     #: Why others are in it
     joined: list[str] = field(default_factory=list)
     maybe: list[str] = field(default_factory=list)
+    #: Who else was there: how often, and the last time
+    beside: dict[tuple[leftbehind.Login, str, Pod], tuple[int, Entry]] = field(default_factory=dict)
+    told: set[int] = field(default_factory=set)
     parts: list[Incident] = field(default_factory=list)
     #: Whether it went on to something else from here
     on: bool = False
@@ -457,6 +467,23 @@ class Incident:
     @property
     def pods(self) -> list[Pod]:
         return list(dict.fromkeys(a.pod for a in self.alerts if a.pod))
+
+    def was_there(self, e: Entry) -> None:
+        if id(e) in self.told:
+            return
+        self.told.add(id(e))
+        key = e.login, e.what, e.pod
+        times, last = self.beside.get(key, (0, e))
+        self.beside[key] = times + 1, max(last, e, key=lambda x: x.at)
+
+    @property
+    def perhapses(self) -> list[str]:
+        """What is only likely, the newest first."""
+        out = list(dict.fromkeys(self.maybe))
+        for times, e in sorted(self.beside.values(), key=lambda x: x[1].at, reverse=True):
+            before = f", and {'once' if times == 2 else f'{times - 1} times'} before" if times > 1 else ""
+            out.append(f"{e.who} {e.did}, {leftbehind._said(e.at)}{before}")
+        return out
 
     def perhaps(self, said: str) -> None:
         if said not in self.maybe and len(self.maybe) < 100:
@@ -502,7 +529,7 @@ class _Into:
         self.long: dict[Pod, list[Entry]] = defaultdict(list)
         for e in went:
             self.by[e.pod].append(e)
-            if e.end and e.end - e.at > _STAYS:
+            if e.open or (e.end and e.end - e.at > _STAYS):
                 self.long[e.pod].append(e)
         self.at = {pod: [e.at for e in held] for pod, held in self.by.items()}
         self.told: dict[tuple[int, Pod], int] = {}
@@ -520,7 +547,8 @@ class _Into:
         times, key = self.at[pod], (id(one), pod)
         first = max(self.told.get(key, 0), bisect.bisect_left(times, when - _STAYS))
         last = self.told[key] = max(first, bisect.bisect_right(times, when + _BEFORE))
-        still = [e for e in self.long.get(pod, ()) if e.end and e.at - _BEFORE <= when <= e.end + _STAYS]
+        still = [e for e in self.long.get(pod, ())
+                 if e.at - _BEFORE <= when and (e.open or (e.end and when <= e.end + _STAYS))]  # fmt: skip
         return [*still, *self.by[pod][first:last]]
 
 
@@ -587,21 +615,29 @@ def _by_way_in(alerts: Alerts, log: Log) -> list[Incident]:
         if e.what == "ephemeralcontainers":
             for name in e.names:
                 boxes[e.pod, name][e.login] = e
+    makers: dict[tuple[Any, ...], Entry | None] = {}
+
+    def maker(a: Alert) -> Entry | None:
+        key = a.pod, a.workload, a.start or (None if a.pod in log.born else a.at)
+        if key not in makers:
+            makers[key] = _made(a, log)
+        return makers[key]
+
     held: dict[tuple[Any, ...], Incident] = {}
     for n, a in enumerate(alerts.held):
         if not n % 1024:
             limits.check_time("looking for the way in of each alert", evidence=True)
         by = whose.get((a.pod, a.top)) if a.top and a.entered is not False else None
         box = boxes.get((a.pod, a.name), {}) if a.pod and a.name else {}
-        if by is None and len(box) == 1:  # a container that he put there
+        if by is None and len(box) == 1 and a.entered is not True:  # a container that he put there
             by = next(iter(box.values()))
-        what = _signature(a, log)
+        what, made = _signature(a, log), maker(a)
         if by is not None:
             one = held.setdefault(("login", by.login), Incident("login", [], a.pod))
             if by not in one.went:
                 one.went.append(by)
         elif what in habits and not box:
-            one = held.setdefault(("habit", what[:2]), Incident("habit", [], a.pod))
+            one = held.setdefault(("habit", what[:2], made and made.user), Incident("habit", [], a.pod))
         else:
             kind = (
                 "entered" if a.entered or (a.pod, a.top) in unclear else "inside" if a.entered is False else "unknown"
@@ -609,10 +645,10 @@ def _by_way_in(alerts: Alerts, log: Log) -> list[Incident]:
             one = held.setdefault((kind, a.pod or a.node or a.container), Incident(kind, [], a.pod))
             for x in [*box.values(), *into.near(one, a.pod, a.at), *nodes.near(one, ("", a.node), a.at)]:
                 if kind != "inside" or x.what != "exec":  # a command in a pod is no part of its program
-                    one.perhaps(f"{x.who} {x.did}, {leftbehind._said(x.at)}")
+                    one.was_there(x)
         one.alerts.append(a)
         if by is None and one.made is None:
-            one.made = _made(a, log)
+            one.made = made
     return list(held.values())
 
 
@@ -621,6 +657,7 @@ def _join(into: Incident, one: Incident, why: str) -> None:
     into.alerts += one.alerts
     into.joined += [why, *one.joined]
     into.maybe += one.maybe
+    into.beside = {**one.beside, **into.beside}
 
 
 def _trail(i: Incident, log: Log) -> leftbehind.Trail | None:
@@ -699,7 +736,8 @@ def join(alerts: Alerts, lines: Iterable[str] | None) -> Found:
     out: list[Incident] = []
     for i in held:  # what each pod of a workload does by itself
         what = tuple(sorted({_signature(a, log) for a in i.alerts}))
-        same = alike.setdefault((i.kind, what), i) if i.kind in ("inside", "unknown") and i.pod and not i.maybe else i
+        alone = i.kind in ("inside", "unknown") and i.pod and not i.beside
+        same = alike.setdefault((i.kind, i.made and i.made.user, what), i) if alone else i
         if same is i:
             out.append(i)
         else:
@@ -790,12 +828,19 @@ def _key(i: Incident, log: Log) -> str:
     another thing comes up. Of a program it is each thing that it does and touches and who made it so, each with a part
     of its own: a day on which it does less of it is no other."""
     made = i.made.user if i.made else ""
-    if i.kind not in ("login", "entered") and not i.on and not i.maybe:
-        does = sorted({_digest(made, *_signature(a, log))[:10] for a in i.alerts})
-        return f"does={','.join(does)}" if len(does) <= 20 else f"does={_digest(*does)}"
-    parts = {str((*_signature(a, log), str(a.at), _name(a.pod))) for a in i.alerts} | set(i.maybe)
+    # What the runtime started in a container may be somebody's command, where the sensor does not say.
+    lasting = i.kind in ("habit", "inside") or (i.kind == "unknown" and all(a.entry is None for a in i.alerts))
+    if lasting and not i.on and not i.maybe and not i.beside:
+        does = sorted({_part(made, *_signature(a, log)) for a in i.alerts})
+        return f"does={','.join(does)}" if len(does) <= 20 else f"does={_part(*does)}"
+    parts = {str((*_signature(a, log), str(a.at), _name(a.pod))) for a in i.alerts} | set(i.perhapses)
     parts |= {str((e.at, e.user, e.source, e.pod, e.what, e.command)) for one in (i, *i.parts) for e in one.went}
     return f"incident={_digest(i.kind, made, *sorted(parts))}"
+
+
+def _part(*what: str) -> str:
+    """Long enough that nobody finds another thing that has the same."""
+    return hashlib.sha256(json.dumps(what).encode()).hexdigest()[:24]
 
 
 def _taken(findings: Iterable[Obj], accepted: Iterable[str]) -> list[str]:
@@ -833,7 +878,7 @@ def report(alerts: Alerts, found: Found, accepted: Iterable[str] = ()) -> Obj:
             "title": f"{_title(i, log)}: {_count(len(i.alerts), 'alert')}{many}",
             "objects": [_name(p) for p in i.pods], "from": leftbehind._said(i.first), "to": leftbehind._said(last),
             "alerts": len(i.alerts), "way": i.kind, "why": list(dict.fromkeys(i.joined)),
-            "maybe": list(dict.fromkeys(i.maybe)), "story": _story(i, log),
+            "maybe": i.perhapses[:_BESIDE], "more": max(0, len(i.perhapses) - _BESIDE), "story": _story(i, log),
             "next": f"kube-noob posture left-behind --who {shlex.quote(who)} --audit-log ..." if who else "",
             "acceptAs": _key(i, log)})  # fmt: skip
     if not alerts.held:
@@ -890,7 +935,8 @@ def text(r: Obj) -> str:
         lines += [f"    and {len(f['story']) - _SHOWN} more, in --format json"] if len(f["story"]) > _SHOWN else []
         lines += [f"  one incident, because {w}" for w in f["why"][:_SHOWN]]
         lines += [f"  maybe: {w}" for w in f["maybe"][:_SHOWN]]
-        lines += [f"  and {len(f['maybe']) - _SHOWN} more, in --format json"] if len(f["maybe"]) > _SHOWN else []
+        more = len(f["maybe"]) - _SHOWN + f["more"]
+        lines += [f"  and {more} more that are only likely, in --format json"] if more > 0 else []
         lines += [f"  what else was done with it: {f['next']}"] if f["next"] else []
         lines.append(f"  looked into and fine? --accept {f['acceptAs']}")
     if r["notDetermined"]:
