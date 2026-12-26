@@ -224,6 +224,8 @@ class _World:
         if grouped or (kind != "Pod" and kind not in _TEMPLATED):
             from_ = self.owners.get((ns, kind, name)) if grouped else o
             held = running._sub(from_, "spec", "selector")
+            if grouped and isinstance(held, dict) and not {"matchLabels", "matchExpressions"} & set(held):
+                held = {"matchLabels": held}
             if grouped and not (isinstance(held, dict) and netpol.selector_matches(held, w.labels[-1])):
                 held = None  # its selector is about something else
             if isinstance(held, dict) and held and not {"matchLabels", "matchExpressions"} & set(held):
@@ -352,6 +354,8 @@ def _unwatched(w: _Workload, flows: _Flows, window: tuple[datetime, datetime]) -
         ran = sorted([*((t, window[1]) for t in born if t is not None), *flows.spans.get(w.ref, {}).values()])
         if not ran or ran[0][0] > window[0] + GAP:
             return ["nothing shows a Pod of it at the start of the window"]
+        if not seen and not any(t is not None and t <= window[0] + GAP for t in born):
+            return ["no record of the window is about it, and its Pods are younger than that"]
         upto, shown = window[0], timedelta()
         for a, b in ran:
             shown += max(timedelta(), min(b, window[1]) - max(a, upto))
@@ -376,6 +380,7 @@ def _read(world: _World, logs: list[observed.FlowLog], window: tuple[datetime, d
     way back."""
     review, out = world.review, _Flows()
     names: dict[observed.End, list[_Workload]] = {}
+    born = {k: observed.when(running._sub(p, "metadata", "creationTimestamp")) for k, p in world.pods.items()}
     there: dict[Any, None] = {}
     back: dict[Any, None] = {}
     for n, r in enumerate(rec for log in logs for rec in log.records):
@@ -394,8 +399,11 @@ def _read(world: _World, logs: list[observed.FlowLog], window: tuple[datetime, d
                 out.nameless[e.ns] += 1
             for w in names[e]:
                 if (at := r.when) is not None:
-                    a, b = out.spans[w.ref].get(e.pod, (at, at))
-                    out.spans[w.ref][e.pod] = min(a, at), max(b, at)
+                    # A StatefulSet gives the name of a Pod to the next one: what was before it is another life.
+                    made = born.get(key)
+                    life = f"{e.pod} before" if made is not None and at < made else e.pod
+                    a, b = out.spans[w.ref].get(life, (at, at))
+                    out.spans[w.ref][life] = min(a, at), max(b, at)
                     if window[0] <= at <= window[1]:
                         out.in_window.add(w.ref)
         # What a policy dropped does not work today, and a trace point is no connection. What the dataplane dropped for
@@ -568,11 +576,21 @@ def _backends(at: Any, ns: str) -> Iterator[tuple[str, str]]:
         for key, held in at.items():
             if key == "service" and isinstance(held, dict) and held.get("name"):  # Ingress
                 yield ns, str(held["name"])
-            elif key == "destination" and isinstance(held, dict) and isinstance(held.get("host"), str):  # Istio
+            elif key in ("destination", "mirror") and isinstance(held, dict) and isinstance(held.get("host"), str):
+                # Istio
                 name, _, rest = held["host"].partition(".")
                 yield rest.partition(".")[0] or ns, name
-            elif key in ("to", "alternateBackends", "backendRefs", "backendRef", "services", "tcpproxy"):  # and others
-                yield from _backends(held, ns) if key == "tcpproxy" else ()
+            elif key in (
+                "to",
+                "alternateBackends",
+                "backendRefs",
+                "backendRef",
+                "services",
+                "tcpproxy",
+                "mirroring",
+                "mirrors",
+            ):  # and others
+                yield from _backends(held, ns) if key in ("tcpproxy", "mirroring", "mirrors") else ()
                 for x in held if isinstance(held, list) else [held]:
                     if isinstance(x, dict) and x.get("name") and x.get("kind") in (None, "Service"):
                         yield str(x.get("namespace") or ns), str(x["name"])
@@ -748,6 +766,21 @@ def _policy(w: _Workload, way: str) -> Obj:
         "metadata": {"name": tripwires._policy_name(way, w.kind, w.name), "namespace": w.ns, "annotations": about},
         "spec": {"podSelector": w.selector, "policyTypes": [_TYPE[way]], way: [{}] if side.why else side.spec(way)},
     }
+
+
+def _anybody(rule: Any) -> bool:
+    """A rule that lets everybody in, or out to everywhere, on every port."""
+    return isinstance(rule, dict) and not any(rule.get(k) for k in ("from", "to", "ports"))
+
+
+def _open_today(w: _Workload, way: str, ours: dict[tuple[str, str], Obj]) -> bool:
+    """Whether a policy of an earlier run lets everybody in to its Pods, be it for them or for another workload."""
+    for (ns, _), p in ours.items():
+        if ns == w.ns and any(_anybody(x) for x in p["spec"].get(way) or []):
+            chosen = p["spec"].get("podSelector")
+            if any(netpol.selector_matches(chosen, labels) for labels in w.labels):
+                return True
+    return False
 
 
 def _deny(ns: str, way: str) -> Obj:
@@ -959,10 +992,12 @@ def _answer(
     for w in world.asked:
         for way, side in w.sides.items():
             old = ours.get((w.ns, tripwires._policy_name(way, w.kind, w.name)))
-            if old is not None and (old["spec"].get(way) or []) != [{}]:  # also one that somebody narrowed by hand
-                side.before, side.closed = list(old["spec"].get(way) or []), True
-            elif old is None and (w.ns, f"{NAME}-{way}") in ours:
-                side.closed = True  # it came later, and the default-deny holds it
+            rules = list(old["spec"].get(way) or []) if old is not None else []
+            side.before = [x for x in rules if not _anybody(x)]
+            # By its rules and not by its mark, because somebody may have narrowed it by hand. One without a policy of
+            # its own came later, and the default-deny holds it, unless what is open for another selects it too.
+            held = old is not None or (w.ns, f"{NAME}-{way}") in ours
+            side.closed = held and not _open_today(w, way, ours)
         why = _unwatched(w, flows, when)
         for way, side in w.sides.items():
             _seen(world, w, way)
@@ -1075,6 +1110,8 @@ def _steps(
                     told["leftOpen"].append(f"{way} of {w.ref}: the policy that leaves {by[0]} open selects it too")
                     left.open(f"left open, because the policy that leaves {by[0]} open selects it too",
                               f"{way} of {w.ref}", f"open={way}:{w.ref}")  # fmt: skip
+                elif any(_anybody(x) for x in policies[-1]["spec"][way]) and not side.why:
+                    raise KubeNoobError(f"the policy for {w.ref} would leave {way} open and say that it is closed")
                 elif side.why:
                     why = list(dict.fromkeys(side.why))
                     told["leftOpen"].append(f"{way} of {w.ref}: {why[0]}")

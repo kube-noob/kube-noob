@@ -744,10 +744,13 @@ def test_what_came_after_the_default_deny_is_not_opened() -> None:
     assert r["verdict"] == "not-determined" and "closed=ingress:Deployment/shop/db" in str(r["notDetermined"])
 
 
-def test_a_selector_that_is_about_something_else() -> None:
+@pytest.mark.parametrize("plain", [False, True])
+def test_a_selector_that_is_about_something_else(plain: bool) -> None:
     owner = ("a.b/v1", "Farm", "f")
-    farm = {"apiVersion": owner[0], "kind": owner[1], "metadata": {"name": "f", "namespace": "shop"},
+    farm: Obj = {"apiVersion": owner[0], "kind": owner[1], "metadata": {"name": "f", "namespace": "shop"},
             "spec": {"selector": {"matchLabels": {"disk": "ssd"}}}}  # fmt: skip
+    if plain:
+        farm["spec"] = {"selector": {"disk": "ssd"}}
     world = [*shop(), farm, owned("f-1", owner, {"app": "farm"}), service("farm", type="LoadBalancer")]
     r, files = ask(world, watched(*SEEN))
     assert "labels=Farm/shop/f" in str(r["notDetermined"])
@@ -770,9 +773,44 @@ def test_a_cron_job_is_told_from_its_neighbour_by_its_role() -> None:
     ("IngressRoute", {"routes": [{"match": "Host(`a`)", "services": [{"name": "orders", "port": 80}]}]}),
     ("HTTPProxy", {"routes": [{"services": [{"name": "orders", "port": 80}]}]}),
     ("VirtualService", {"http": [{"route": [{"destination": {"host": "orders.shop.svc.cluster.local"}}]}]}),
+    ("VirtualService", {"http": [{"route": [], "mirror": {"host": "orders"}}]}),
+    ("TraefikService", {"mirroring": {"name": "orders", "port": 80, "mirrors": []}}),
 ])  # fmt: skip
 def test_the_routes_of_other_projects(kind: str, spec: Obj) -> None:
     route = {"apiVersion": "x/v1", "kind": kind, "metadata": {"name": "r", "namespace": "shop"}, "spec": spec}
     _, files = ask([*shop(), service("orders"), route], watched())
     assert passes(shop(), files, "web/front", "shop/orders", 8080) == "allowed"
     assert passes(shop(), files, "web/front", "shop/db", 5432) == "denied"
+
+
+@pytest.mark.parametrize("before", [[BEFORE], [BEFORE, TIMES[1]]])
+def test_the_next_pod_of_a_stateful_set_has_the_name_of_the_last(before: list[str]) -> None:
+    world = [*shop(), *app("pg", kind="StatefulSet", port=5432)]
+    world[-1]["metadata"]["creationTimestamp"] = "2026-12-01T01:01:00Z"
+    seen = [flow(end("orders"), end("pg"), 5432, at=at) for at in (*before, AFTER)]
+    r, _ = ask(world, watched(*SEEN, *seen))
+    assert "open=ingress:StatefulSet/shop/pg" in str(r["notDetermined"])
+    kept = [flow(end("orders"), end("pg"), 5432, at=at) for at in TIMES]
+    assert "ingress of StatefulSet/shop/pg" in str(ask(world, watched(*SEEN, *kept))[0]["steps"][-1]["closes"])
+
+
+def test_a_rule_beside_the_one_that_lets_everybody_in() -> None:
+    _, files = ask(shop(), watched()[:9])
+    held = policies(files)
+    db = next(p for p in held if p["metadata"]["name"] == "kube-noob-ingress-deployment-db")
+    db["spec"]["ingress"].append({"from": [{"podSelector": {"matchLabels": {"app": "idle"}}}]})
+    r, again = ask([*shop(), *held], watched(*SEEN))
+    assert r["verdict"] == "ready"
+    assert passes(shop(), again, "shop/idle", "shop/db", 5432) == "allowed"
+    assert passes(shop(), again, "web/front", "shop/db", 5432) == "denied"
+
+
+def test_what_an_open_policy_selects_too_is_not_closed_today() -> None:
+    _, files = ask(shop(), watched()[:9])
+    canary = app("canary")
+    for labels in (canary[0]["spec"]["selector"]["matchLabels"], canary[0]["spec"]["template"]["metadata"]["labels"],
+                   canary[1]["metadata"]["labels"]):  # fmt: skip
+        labels |= {"app": "db", "track": "canary"}
+    canary[1]["metadata"]["creationTimestamp"] = AFTER
+    r, _ = ask([*shop(), *canary, *policies(files)], watched(*SEEN))
+    assert "open=ingress:Deployment/shop/canary" in str(r["notDetermined"])
