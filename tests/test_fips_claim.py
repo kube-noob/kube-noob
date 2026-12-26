@@ -101,6 +101,8 @@ def test_the_primitive_scan_catches_every_spelling_the_review_got_past_it() -> N
 EXPECTED = {
     "hashlib.sha256",
     "hashlib.pbkdf2_hmac",
+    "hashlib.new",  # SHA-2 by name, for signatures others made (`sigcrypto`, `x509`, `cosign_verify`)
+    "hashlib.sha512",
     "hmac.compare_digest",
     "hmac.new",
     "hmac.new(sha256)",
@@ -139,6 +141,9 @@ def test_the_code_uses_exactly_the_primitives_the_document_names() -> None:
         assert word in row, word
         assert word.strip("`") in algorithms, word
     assert "own OpenSSL build" in row and "own OpenSSL build" in algorithms
+    # `sigcrypto` verifies signatures with its own arithmetic, so neither may say there is no such code (G663).
+    for told in (row, algorithms):
+        assert "kube-noob's own code and no cryptographic module" in told and "no custom crypto" not in told
     assert "no MD5, SHA-1" not in algorithms and "no MD5, SHA-1" not in row, "the code uses SHA-1 through UUIDv5"
 
 

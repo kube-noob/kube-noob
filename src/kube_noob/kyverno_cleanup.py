@@ -8,8 +8,8 @@ worked out as Kyverno 1.19.2 works them out (`kyverno_vars`).
 
 The controller's steps are followed in its order (``pkg/controllers/cleanup``): the kinds the policy matches, its
 namespace for a namespaced policy, match and exclude with no user (it is no request), then the conditions with
-``target`` as the object, ``all`` before ``any``. An error in a condition keeps the object and is said, because
-Kyverno keeps it too and says so only in its log.
+``target`` as the object, ``all`` before ``any``. The policy's context is answered by the objects given. An error in a
+condition keeps the object and is said, because Kyverno keeps it too and says so only in its log.
 
 Two things are configuration of a Kyverno installation and not of the policy, and are left to the caller: the
 namespaces its ``resourceFilters`` leave alone, and whether its service account may delete the kind at all.
@@ -24,7 +24,10 @@ from typing import Any
 
 from kube_noob import cel, vap
 from kube_noob import kyverno_compile as kc
+from kube_noob import kyverno_context as kctx
 from kube_noob import kyverno_generate as kg
+from kube_noob import kyverno_jmespath as kj
+from kube_noob import kyverno_lookup as kl
 from kube_noob import kyverno_vars as kv
 
 __all__ = ["dry_run", "exit_code", "is_cleanup"]
@@ -59,14 +62,34 @@ def _blocks(part: Any) -> list[Any]:
     return [*(part.get("any") or []), *(part.get("all") or []), part]
 
 
+def _context_refusal(context: Any) -> str:
+    """Why the context of a policy is not followed, or ''. Kyverno loads an entry when a condition first names it, and
+    keeps it for every object of the run: one that reads the object would be about the first object it asked."""
+    if not context:
+        return ""
+    try:
+        entries = kl.Names.of(kv.Partial({}, {}), kl.Lookup(kg.FileSource([])), context).entries
+    except (kv.NotFollowed, kv.KyvernoError) as exc:
+        return f"a context: {exc}"
+    for e in entries:
+        if e.kind not in {"variable", "configMap", "apiCall"}:
+            return f"the context entry {e.name[:40]!r} ({e.kind}), which asks more than the API server"
+        texts = list(kctx._queries(e.kind, e.said))
+        about = [w for w in ("target", "request", "images") if any(kj.mentions(t, w) for t in texts)]
+        if about:
+            return (f"the context entry {e.name[:40]!r}, which reads {about[0]}: Kyverno loads it once, for the first "
+                    "object it asks about, and keeps it for the others of the run")  # fmt: skip
+    return ""
+
+
 def static_refusal(policy: Obj, namespace: str = "") -> str:
     """Why this policy is not followed for any object, or ''."""
     spec = policy["spec"]
     if policy.get("kind") == "CleanupPolicy" and not (kg._meta(policy).get("namespace") or namespace):
         return ("a CleanupPolicy without a namespace in its file: it deletes in the one namespace it is applied "
                 "to, so say which with -n")  # fmt: skip
-    if spec.get("context"):
-        return "a context, which asks the cluster or Kyverno for more than the object"
+    if why := _context_refusal(spec.get("context")):
+        return why
     match, exclude = spec.get("match"), spec.get("exclude")
     for part, word in ((match, "match"), (exclude, "exclude")):
         if part is None and word == "exclude":
@@ -100,8 +123,9 @@ def static_refusal(policy: Obj, namespace: str = "") -> str:
 
 
 def _one(
-    policy: Obj, obj: Obj, source: kg.Source, now: str | None, skip: tuple[str, ...], namespace: str = ""
-) -> Row | None:
+    policy: Obj, obj: Obj, source: kg.Source, now: str | None, skip: tuple[str, ...], namespace: str = "",
+    complete: bool = False,
+) -> Row | None:  # fmt: skip
     spec = policy["spec"]
     name = str(kg._meta(policy).get("name") or "")
     space = str(kg._meta(policy).get("namespace") or namespace) if policy.get("kind") == "CleanupPolicy" else ""
@@ -143,7 +167,14 @@ def _one(
             {"target": kg.held(obj, source.live, True, "the object"), "request": request}, hidden, "the context"
         )
         try:
-            met = kv.holds(conditions, context, "", now, all_first=True)
+            met = kv.at_both_ends(
+                now,
+                lambda at: kv.holds(
+                    conditions,
+                    kl.Names.of(context, kl.Lookup(source, complete, at, space), spec.get("context")),
+                    "", at, all_first=True,
+                ),
+            )  # fmt: skip
         except kv.KyvernoError as exc:
             row.outcome, row.reason = "error", f"Kyverno fails on a condition and keeps the object: {exc}"[:300]
             return row
@@ -203,12 +234,14 @@ def dry_run(
     skip_namespaces: tuple[str, ...] = (),
     ttl: bool = True,
     namespace: str = "",
+    complete: bool = False,
 ) -> dict[str, Any]:
     """What each cleanup policy, and the TTL label, would delete at a run at ``now`` (RFC 3339).
 
     ``namespace`` is where a namespaced CleanupPolicy is applied whose file names none. From files the TTL label
     is looked for on every object; in a cluster on the objects the policies had read, and the rest is said to be
-    not read, because no list of every kind is made. ``ttl=False`` leaves the label out altogether."""
+    not read, because no list of every kind is made. ``ttl=False`` leaves the label out altogether. ``complete`` says
+    that the files hold every object of the kinds a policy looks up."""
     found = [p for p in policies if is_cleanup(p)]
     rows: list[Row] = []
     listed: list[Obj] = []
@@ -230,7 +263,8 @@ def dry_run(
                 unread.append(f"{kg._meta(policy).get('name')}: {exc}")
             for obj in objects:
                 seen.setdefault(kg._where(obj) + "|" + str(obj.get("apiVersion")), obj)
-                asked = [_one(policy, o, source, now, skip_namespaces, namespace) for o in source.readings(obj)]
+                asked = [_one(policy, o, source, now, skip_namespaces, namespace, complete)
+                         for o in source.readings(obj)]  # fmt: skip
                 row = asked[0]
                 if (row and row.outcome) != (asked[-1] and asked[-1].outcome):
                     row = Row(str(kg._meta(policy).get("name") or ""), kg._where(obj), "refused", kg.SCOPE_UNTOLD)

@@ -23,8 +23,12 @@ _MAYBE_RANGE = "^[-+]?[0-9].*-"
 class Held:
     """A value of a pattern that a variable gives, by the name it is bound to."""
 
-    def __init__(self, cel: str) -> None:
-        self.cel = cel
+    def __init__(self, cel: str, text: bool = False) -> None:
+        self.cel, self.text = cel, text
+
+    def as_text(self) -> Held:
+        """The same value where Kyverno leaves out one that is no text: in the labels and annotations of a pattern."""
+        return Held(self.cel, True)
 
     def leaf(self, v: str) -> str:
         """``pattern.Validate`` for a text that is known only when the rule runs, followed where it is a plain one."""
@@ -47,7 +51,8 @@ class Held:
             f"(type({v}) == string ? {texts} : (type({v}) == bool ? {flag} : "
             f"({v} == null ? {amount} : (type({v}) == int || type({v}) == double ? {number} : false))))"
         )
-        return f"(type({p}) == string ? ({plain} ? {said} : {UNDECIDED}) : {v} == {p})"
+        other = UNDECIDED if self.text else f"{v} == {p}"
+        return f"(type({p}) == string ? ({plain} ? {said} : {UNDECIDED}) : {other})"
 
 
 def has_variables(body: Any) -> bool:
@@ -59,16 +64,16 @@ def reads_nothing(body: Any) -> bool:
     return not has_variables(body)
 
 
-def _null_keys(body: Any) -> bool:
+def null_keys(body: Any) -> bool:
     if isinstance(body, dict):
-        return any(v is None or _null_keys(v) for v in body.values())
-    return isinstance(body, list) and any(_null_keys(v) for v in body)
+        return any(v is None or null_keys(v) for v in body.values())
+    return isinstance(body, list) and any(null_keys(v) for v in body)
 
 
-def _without_nulls(body: Any) -> Any:
+def without_nulls(body: Any) -> Any:
     if isinstance(body, dict):
-        return {k: _without_nulls(v) for k, v in body.items() if v is not None}
-    return [_without_nulls(v) for v in body] if isinstance(body, list) else body
+        return {k: without_nulls(v) for k, v in body.items() if v is not None}
+    return [without_nulls(v) for v in body] if isinstance(body, list) else body
 
 
 def _wild_keys(body: Any, at: tuple[Any, ...] = (), listed: bool = False) -> Iterator[tuple[tuple[Any, ...], bool]]:
@@ -143,7 +148,7 @@ def status(
 
     if unheld is not None:
         made = str(unheld)
-    elif _null_keys(body) and not (world.cli if world is not None else floats):
+    elif null_keys(body) and not (world.cli if world is not None else floats):
         said.append(
             "the pattern has a key whose value is null: `kubectl create` sends it to Kyverno and `kubectl apply` "
             "leaves it out, so an object has to meet the pattern read both ways"
@@ -157,7 +162,7 @@ def status(
             apart = f"({a} == {kc.FAIL} && {b} == {kc.ERROR}) || ({a} == {kc.ERROR} && {b} == {kc.FAIL})"
             bad = f"({b} == {kc.FAIL} || {b} == {kc.ERROR})"
             worse = f"({apart} ? {UNDECIDED} : ({bad} ? {b} : {a}))"
-        made = f"[{expanded(body)}].map({a}, [{expanded(_without_nulls(body))}].map({b}, {worse})[0])[0]"
+        made = f"[{expanded(body)}].map({a}, [{expanded(without_nulls(body))}].map({b}, {worse})[0])[0]"
     else:
         made = expanded(body)
     can_error = unheld is None and which == "pattern" and kc.uses(body, "()", "^")

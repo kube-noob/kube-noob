@@ -580,8 +580,13 @@ class _Operators:
     # -- GreaterThan and its like (numeric.go, duration.go) ------------------------------------------------------------
 
     @staticmethod
-    def _seconds(v: str) -> str:
+    def _seconds(x: Operand) -> str:
         """A number as a duration: whole seconds, the fraction cut off."""
+        v = x.cel
+        if x.known:
+            # Worked out here: an API server works out what is constant when it stores a policy, in a branch that is
+            # never taken too, and int() of a number past 64 bits is an error there.
+            return f'duration("{int(x.lit)}s")' if -9.0e9 < float(x.lit) < 9.0e9 else UNDECIDED
         return f'(double({v}) > -9.0e9 && double({v}) < 9.0e9 ? duration(string(int({v})) + "s") : {UNDECIDED})'
 
     def _apart(self, a: str, op: str, b: str) -> str:
@@ -597,13 +602,20 @@ class _Operators:
         )
         return f"[{a}].map({x}, [{b}].map({y}, {clear} ? {x} {op} {y} : {UNDECIDED})[0])[0]"
 
-    def _number_and_text(self, k: str, op: str, value: Operand) -> str:
-        """A number (``k``, CEL for a double) against a text: a duration, or a number written as a text."""
-        v = value.cel
+    def _number_and_text(self, key: Operand, op: str, value: Operand) -> str:
+        """A number, or a text that is one, against a text: a duration, or a number written as a text."""
+        k, v = f"double({key.cel})", value.cel
+        lit = key.lit
+        if isinstance(lit, str):
+            try:
+                lit = cel._go_float(lit)
+            except cel.CelError:  # past what a float holds
+                lit = math.inf
+        number = Operand(k, lit)
         as_number = _if(
             _text_is(value, "float"), f"{k} {op} double({v})", _if(_text_is(value, "odd"), UNDECIDED, "false")
         )
-        lasting = self._apart(self._seconds(k), op, f"duration({v})")
+        lasting = self._apart(self._seconds(number), op, f"duration({v})")
         return _if(_text_is(value, "duration"), lasting, as_number)
 
     def ordered(self, key: Operand, value: Operand, op: str) -> str:
@@ -615,15 +627,16 @@ class _Operators:
             if kk == "number":
                 if vk == "number":
                     return f"double({k}) {op} double({v})"
-                return self._number_and_text(f"double({k})", op, value)
+                return self._number_and_text(key, op, value)
             odd = _text_is(key, "odd")
             if vk == "number":
                 number = _if(_text_is(key, "float"), f"double({k}) {op} double({v})", _if(odd, UNDECIDED, "false"))
-                return _if(_text_is(key, "duration"), self._apart(f"duration({k})", op, self._seconds(v)), number)
+                return _if(_text_is(key, "duration"), self._apart(f"duration({k})", op, self._seconds(value)), number)
             versions = _both(_text_is(key, "version"), _text_is(value, "version"))
+            as_text = _text_is(key, "float")
             number = _if(
-                _text_is(key, "float"),
-                self._number_and_text(f"double({k})", op, value),
+                as_text,
+                self._number_and_text(key, op, value) if as_text != "false" else "false",
                 _if(odd, UNDECIDED, _if(versions, UNDECIDED, "false")),
             )
             size = f"quantity({k}).compareTo(quantity({v})) {op} 0"
@@ -638,9 +651,7 @@ class _Operators:
 
         def side(kind: str, x: Operand) -> tuple[str, str]:
             return (
-                ("true", self._seconds(x.cel))
-                if kind == "number"
-                else (_text_is(x, "any duration"), f"duration({x.cel})")
+                ("true", self._seconds(x)) if kind == "number" else (_text_is(x, "any duration"), f"duration({x.cel})")
             )
 
         def cell(kk: str, vk: str) -> str:

@@ -3376,6 +3376,118 @@
   [
    "dyn(object.spec.rt.abc).reverse() == \"cba\"",
    "refused: spec.validations[4].expression: Invalid value: \"dyn(object.spec.rt.abc).reverse() == \\\"cba\\\"\": compilation failed: ERROR: <input>:1:35: found no matching overload for '_==_' applied to '(list(dyn), string)' | dyn(object.spec.rt.abc).reverse() == \"cba\" | ..................................^"
+  ],
+  [
+   "timestamp(0) == timestamp(\"1970-01-01T00:00:00Z\")",
+   true
+  ],
+  [
+   "timestamp(253402300799) == timestamp(\"9999-12-31T23:59:59Z\")",
+   true
+  ],
+  [
+   "timestamp(-62135596800) == timestamp(\"0001-01-01T00:00:00Z\")",
+   true
+  ],
+  [
+   "[253402300800].all(x, timestamp(x) > timestamp(0))",
+   "error: timestamp overflow"
+  ],
+  [
+   "[-62135596801].all(x, timestamp(x) < timestamp(0))",
+   "error: timestamp overflow"
+  ],
+  [
+   "[1.5].all(x, timestamp(dyn(x)) == timestamp(1))",
+   "error: no such overload: timestamp(double)"
+  ],
+  [
+   "[1u].all(x, timestamp(dyn(x)) == timestamp(1))",
+   "error: no such overload: timestamp(uint)"
+  ],
+  [
+   "int(duration(\"1500ms\")) == 1500000000",
+   true
+  ],
+  [
+   "int(duration(\"-1ns\")) == -1",
+   true
+  ],
+  [
+   "[\"1h\"].all(x, int(duration(x)) == 3600000000000)",
+   true
+  ],
+  [
+   "[\"1h\"].all(x, double(dyn(duration(x))) > 0.0)",
+   "error: no such overload: double(google.protobuf.Duration)"
+  ],
+  [
+   "[\"1h\"].all(x, uint(dyn(duration(x))) > 0u)",
+   "error: no such overload: uint(google.protobuf.Duration)"
+  ],
+  [
+   "[1].all(x, duration(dyn(x)) == duration(\"1s\"))",
+   "error: type conversion error from 'int' to 'google.protobuf.Duration'"
+  ],
+  [
+   "string(duration(\"2562047h47m16.854775807s\")) == \"9223372036.854776s\"",
+   true
+  ],
+  [
+   "string(duration(\"123456789.123456789s\")) == \"123456789.12345679s\"",
+   true
+  ],
+  [
+   "string(duration(\"-123456789.123456789s\")) == \"-123456789.12345679s\"",
+   true
+  ],
+  [
+   "string(duration(\"8760h0m0.1s\")) == \"31536000.1s\"",
+   true
+  ],
+  [
+   "string(timestamp(\"2026-01-01T02:00:00+02:00\")) == \"2026-01-01T00:00:00Z\"",
+   false
+  ],
+  [
+   "string(timestamp(\"2026-01-01T02:00:00+02:00\")) == \"2026-01-01T02:00:00+02:00\"",
+   true
+  ],
+  [
+   "string(timestamp(\"2026-01-01T02:00:00+00:00\")) == \"2026-01-01T02:00:00Z\"",
+   true
+  ],
+  [
+   "timestamp(\"2026-01-01T02:00:00+02:00\").getHours() == 0",
+   true
+  ],
+  [
+   "string(timestamp(\"2026-01-01T02:00:00.120000Z\")) == \"2026-01-01T02:00:00.12Z\"",
+   true
+  ],
+  [
+   "false ? int(1e21) == 1 : true",
+   "refused: spec.validations[3].expression: Internal error: program instantiation failed: integer overflow * spec.validations[5].expression: Invalid value: \"false ? duration(\\\"a\\\") == duration(\\\"1s\\\") : true\": compilation failed: ERROR: <input>:1:18: invalid duration argument | false ? duration(\"a\") == duration"
+  ],
+  [
+   "false ? int(dyn(object.spec.i)) == 1 : true",
+   true
+  ],
+  [
+   "false ? duration(\"a\") == duration(\"1s\") : true",
+   "refused: spec.validations[5].expression: Invalid value: \"false ? duration(\\\"a\\\") == duration(\\\"1s\\\") : true\": compilation failed: ERROR: <input>:1:18: invalid duration argument | false ? duration(\"a\") == duration(\"1s\") : true | .................^"
+  ],
+  [
+   "[\"9999-12-31T23:59:59-23:59\"].all(x, timestamp(x) > timestamp(0))",
+   "error: timestamp overflow"
+  ],
+  [
+   "[\"0001-01-01T00:00:00+05:00\"].all(x, timestamp(x) < timestamp(0))",
+   "error: timestamp overflow"
+  ],
+  [
+   "[\"9999-12-31T23:59:59+23:59\"].all(x, timestamp(x) > timestamp(0))",
+   true
   ]
  ]
 }

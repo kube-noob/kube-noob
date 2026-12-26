@@ -59,23 +59,42 @@ def load(path: Path) -> list[Obj]:
         return []
 
 
-def kyverno_apply(kyverno: str, policies: str, triggers: str) -> tuple[dict[str, list[Obj]], str]:
-    """What `kyverno apply -o` writes, by the uid of the trigger each object is labelled with; and what it said."""
+def kyverno_apply(kyverno: str, policies: str, triggers: str, exceptions: str = ""
+                  ) -> tuple[dict[str, list[Obj]], str]:  # fmt: skip
+    """What `kyverno apply -o` writes, by the uid of the trigger each object is labelled with; and what it said.
+    It writes the objects of a rule also where its own report says that the rule was skipped, for its preconditions or
+    for an exception. The controller generates only for a rule that passes, so those are taken out here."""
     with tempfile.TemporaryDirectory() as tmp:
         p, r, out = Path(tmp) / "p.yaml", Path(tmp) / "r.yaml", Path(tmp) / "out"
         out.mkdir()
         p.write_text(policies, encoding="utf-8")
         r.write_text(triggers, encoding="utf-8")
+        more = []
+        if exceptions:
+            (Path(tmp) / "e.yaml").write_text(exceptions, encoding="utf-8")
+            more = ["--exception", str(Path(tmp) / "e.yaml")]
         try:
-            run = subprocess.run([kyverno, "apply", str(p), "-r", str(r), "-o", str(out)], capture_output=True,
-                                 text=True, timeout=300, check=False)  # fmt: skip
+            run = subprocess.run([kyverno, "apply", str(p), "-r", str(r), "-o", str(out), *more, "--policy-report",
+                                  "--output-format", "json"], capture_output=True, text=True, timeout=300,
+                                 check=False)  # fmt: skip
         except subprocess.TimeoutExpired:
             return {}, "kyverno apply did not end"
+        skipped = set()
+        at = run.stdout.find('{"kind"')
+        for line in run.stdout[at:].splitlines() if at >= 0 else []:
+            for row in json.loads(line).get("results") or [] if line.startswith("{") else []:
+                if row["result"] == "skip":
+                    skipped |= {(row["rule"], o.get("kind"), o.get("namespace") or "", o.get("name"))
+                                for o in row.get("resources") or []}  # fmt: skip
+        names = {str(t["metadata"].get("uid")): t["metadata"]["name"] for t in read(triggers)}
         made: dict[str, list[Obj]] = {}
         for f in sorted(out.iterdir()):
             for o in load(f):
-                uid = str(((o.get("metadata") or {}).get("labels") or {}).get(UID, ""))
-                made.setdefault(uid, []).append(o)
+                labels = (o.get("metadata") or {}).get("labels") or {}
+                whose = [labels.get(f"generate.kyverno.io/{k}") or "" for k in
+                         ("rule-name", "trigger-kind", "trigger-namespace")]  # fmt: skip
+                if (*whose, names.get(str(labels.get(UID)))) not in skipped:
+                    made.setdefault(str(labels.get(UID, "")), []).append(o)
         return made, run.stdout + run.stderr
 
 
@@ -105,17 +124,20 @@ class Tally:
         self.reasons: Counter[str] = Counter()
         self.different: list[str] = []
         self.record: list[Obj] = []
+        self.kept: Counter[str] = Counter()  # how many of each sort the record holds
         self.by_rule: Counter[str] = Counter()
 
-    def compare(self, kyverno: str, policy: Obj, triggers: list[Obj], what: str, keep: bool = False) -> None:
+    def compare(self, kyverno: str, policy: Obj, triggers: list[Obj], what: str, keep: bool = False,
+                exceptions: list[Obj] | None = None) -> None:  # fmt: skip
         policy_text, trigger_text = written([policy]), written(triggers)
-        theirs, said = kyverno_apply(kyverno, policy_text, trigger_text)
+        theirs, said = kyverno_apply(kyverno, policy_text, trigger_text, written(exceptions) if exceptions else "")
         (policy,), triggers = read(policy_text), read(trigger_text)  # what the files say, as kube-noob reads them
         if "Policies Skipped" in said or "skipping invalid policy" in said.lower():
             self.counts[f"{what}: Kyverno does not take the policy"] += 1
             self.reasons[f"Kyverno does not take {policy['metadata']['name']}: " + " ".join(said.split())[-160:]] += 1
             return
-        report = kg.materialize([policy], kg.FileSource(triggers), kg.Options(kyverno_labels=True))
+        report = kg.materialize([policy], kg.FileSource(triggers), kg.Options(
+            kyverno_labels=True, exceptions=tuple(exceptions or ())))  # fmt: skip
         rows: dict[tuple[str, str], list[Any]] = {}
         for row in report["rows"]:
             rows.setdefault((row.rule, row.trigger), []).append(row)
@@ -131,12 +153,14 @@ class Tally:
                     if row.outcome == "refused":
                         self.reasons[row.reason[:90]] += 1
                 continue
-            if any(row.reason.startswith(("the preconditions do not hold", "failed to evaluate preconditions"))
+            if any(row.reason.startswith("failed to evaluate preconditions")
                    and "foreach" in rule["generate"] for row in found for _, rule in kg._rules([policy])
                    if rule.get("name") == row.rule):  # fmt: skip
                 # Kyverno's controller runs a rule only if its preconditions hold (applyGenerate keeps the rules
                 # that pass); its command line runs a foreach rule whatever they say. The controller is followed.
-                self.counts[f"{what}: not compared, the command line runs foreach whatever the preconditions say"] += 1
+                self.counts[
+                    f"{what}: not compared, the command line runs foreach also after an error in the preconditions"
+                ] += 1
                 continue
             if any(row.unwritten for row in found):
                 self.counts[f"{what}: not compared, a Secret is not written"] += 1
@@ -162,9 +186,12 @@ class Tally:
                 for row in found:
                     if row.outcome == "generated":
                         self.by_rule[f"{row.policy} / {row.rule}"] += 1
-            if keep or (got and len(self.record) < 60):
+            named = any("PolicyException" in row.reason for row in found)
+            if (got or named) and self.kept[what] < (60 if keep else 25):
+                self.kept[what] += 1
                 trigger = next(t for t in triggers if t["metadata"]["uid"] == uid)
-                self.record.append({"policy": policy, "trigger": trigger, "kyverno": got})
+                self.record.append({"policy": policy, "trigger": trigger, "kyverno": got,
+                                    **({"exceptions": exceptions} if exceptions else {})})  # fmt: skip
 
 
 def library(kyverno: str, root: Path, tally: Tally, rnd: random.Random, per_rule: int) -> Counter[str]:
@@ -303,6 +330,59 @@ def pattern(rnd: random.Random, values: list[Any], names: list[str]) -> Obj:
     return made
 
 
+def entries(rnd: random.Random, prefix: str, base: str, before: list[str]) -> tuple[list[Obj], list[Any]]:
+    """Some variables for a context, and texts that read them."""
+    out: list[Obj] = []
+    for i in range(rnd.choice([1, 1, 2, 3])):
+        name = f"{prefix}{i}"
+        said: Obj = {}
+        if rnd.random() < 0.5:
+            held: Obj = {"k": "{{ " + base + " }}", "l": ["a", "b"]}
+            said["value"] = rnd.choice(["a-{{ " + base + " }}", "{{ " + base + " }}", "x", held, ["a", 3], 3,
+                                        *(f"{{{{ {b} }}}}" for b in before)])  # fmt: skip
+        if "value" not in said or rnd.random() < 0.4:
+            said["jmesPath"] = rnd.choice(["k", "l[0]", "@", "length(@)", "[0]"] if "value" in said else [
+                base, "request.object.metadata.labels", "request.object.metadata.labels.none",
+                "request.object.metadata.name | length(@)", "request.object.spec", *before])  # fmt: skip
+        if rnd.random() < 0.4:
+            said["default"] = rnd.choice(["d", "{{ request.object.metadata.name }}", ["d"], "", 0])
+        out.append({"name": name, "variable": said})
+        before.append(name)
+    texts: list[Any] = [f"{{{{ {n}{tail} }}}}" for n in before for tail in ("", "", ".k", ".l[1]", " || 'none'")]
+    return out, [*texts, *(f"t-{t}" for t in texts[:3])]
+
+
+def exceptions(rnd: random.Random, i: int, kind: str) -> list[Obj]:
+    """One or two PolicyExceptions for the made-up policy of that number."""
+    out = []
+    for n in range(rnd.choice((1, 1, 2))):
+        about: Obj = {"kinds": rnd.choice(([kind], [kind], ["*"], ["Namespace", "ConfigMap"]))}
+        if rnd.random() < 0.4:
+            about["names"] = rnd.choice((["w*"], ["*-1", "*-2"], ["api"], ["team-?"]))
+        if rnd.random() < 0.3:
+            about["selector"] = {"matchLabels": {"app": rnd.choice(("web", "*", "?*"))}}
+        if rnd.random() < 0.2:
+            about["namespaces"] = [rnd.choice(("shop", "team-*"))]
+        if rnd.random() < 0.15:
+            about["operations"] = ["DELETE"]
+        spec: Obj = {
+            "match": {rnd.choice(("any", "all")): [{"resources": about}]},
+            "exceptions": [{"policyName": f"made-up-{i}" if rnd.random() < 0.9 else "other",
+                            "ruleNames": [rnd.choice((f"r{i}", f"r{i}", "r*", "*", "x"))]}],
+        }  # fmt: skip
+        if rnd.random() < 0.5:
+            spec["conditions"] = {rnd.choice(("any", "all")): [
+                {"key": rnd.choice(("{{ request.object.metadata.labels.app }}", "{{ request.object.metadata.name }}",
+                                    "{{ request.object.metadata.labels.app || 'none' }}", "{{ request.operation }}",
+                                    "{{ request.object.spec.replicas || `0` }}", "{{ gone }}")),
+                 "operator": rnd.choice(("Equals", "NotEquals", "AnyIn", "AnyNotIn", "GreaterThan")),
+                 "value": rnd.choice(("web", "w*", ["web", "api*"], 1, "CREATE"))} for _ in range(rnd.choice((1, 2)))
+            ]}  # fmt: skip
+        out.append({"apiVersion": rnd.choice(("kyverno.io/v2", "kyverno.io/v2beta1")), "kind": "PolicyException",
+                    "metadata": {"name": f"e{n}", "namespace": "kyverno"}, "spec": spec})  # fmt: skip
+    return out
+
+
 def policy(rnd: random.Random, i: int, kind: str) -> Obj:
     match: Obj = {"resources": {"kinds": [kind]}}
     roll = rnd.random()
@@ -318,10 +398,23 @@ def policy(rnd: random.Random, i: int, kind: str) -> Obj:
     if rnd.random() < 0.3:
         block = rnd.choice(["all", "any"])
         rule["preconditions"] = {block: [condition(rnd) for _ in range(rnd.randint(1, 2))]}
+    named: list[str] = []
+    more: list[Any] = []
+    if rnd.random() < 0.35:
+        rule["context"], more = entries(rnd, "v", "request.object.metadata.name", named)
+        if "preconditions" in rule and rnd.random() < 0.4:
+            asked = {"key": rnd.choice(more), "operator": rnd.choice(["Equals", "NotEquals", "AnyIn"]), "value": "web"}
+            rule["preconditions"] = {"all": [asked]}
     if rnd.random() < 0.3:
+        own: list[Obj] = []
+        if rnd.random() < 0.35:
+            own, more = entries(rnd, "w", rnd.choice(["element", "elementIndex", "element.nm"]), named)
         each = pattern(
-            rnd, ELEMENT_VALUES + VALUES[:6], ["e-{{ elementIndex }}", "e-{{ element }}", "e-{{ element.nm }}"]
-        )
+            rnd, ELEMENT_VALUES + VALUES[:6] + more * 2,
+            ["e-{{ elementIndex }}", "e-{{ element }}", "e-{{ element.nm }}"],
+        )  # fmt: skip
+        if own:
+            each["context"] = own
         each["list"] = rnd.choice(LISTS)
         if rnd.random() < 0.2:
             word = rnd.choice(["Equals", "NotEquals"])
@@ -329,7 +422,7 @@ def policy(rnd: random.Random, i: int, kind: str) -> Obj:
                                               "value": rnd.choice([0, "0", 1])}]}  # fmt: skip
         rule["generate"] = {"foreach": [each]}
     else:
-        rule["generate"] = pattern(rnd, VALUES, NAME_TEXTS)
+        rule["generate"] = pattern(rnd, VALUES + more * 2, NAME_TEXTS)
     rule["generate"]["synchronize"] = rnd.random() < 0.5
     if rnd.random() < 0.3:
         rule["generate"]["generateExisting"] = True
@@ -469,6 +562,8 @@ def main() -> int:
             [trigger(rnd, rnd.choice([kind, kind, kind, rnd.choice(kinds)])) for _ in range(6)], f"f{i}"
         )
         tally.compare(args.kyverno, made, triggers, "made-up")
+        if rnd.random() < 0.4:
+            tally.compare(args.kyverno, made, triggers, "excepted", exceptions=exceptions(rnd, i, kind))
     for k, n in sorted(tally.counts.items()):
         print(f"{n:7d}  {k}")
     if args.library:

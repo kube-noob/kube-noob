@@ -24,6 +24,7 @@ for what Python has no word for (:class:`Uint`, :class:`Opt`, :class:`Quantity`,
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import itertools
 import math
@@ -50,7 +51,7 @@ MAX_EXPONENT = 100_000
 MAX_WORK = 12_000_000
 _INT_MIN, _INT_MAX, _UINT_MAX = -(2**63), 2**63 - 1, 2**64 - 1
 #: What Go's ``strings.TrimSpace`` takes away. Python's own list is longer by four control characters.
-_GO_SPACE = "\t\n\v\f\r \x85\xa0\u1680\u2028\u2029\u202f\u205f\u3000" + "".join(map(chr, range(0x2000, 0x200B)))
+GO_SPACE = "\t\n\v\f\r \x85\xa0\u1680\u2028\u2029\u202f\u205f\u3000" + "".join(map(chr, range(0x2000, 0x200B)))
 
 
 class CelSyntaxError(KubeNoobError):
@@ -66,6 +67,10 @@ class Unsupported(Exception):
 
 
 # -- values --------------------------------------------------------------------------------------------------------
+
+
+class TooLarge(CelSyntaxError, Unsupported):
+    """An expression longer or deeper than this reads. It may be CEL all the same: what it says is not known here."""
 
 
 class Uint(int):
@@ -332,6 +337,8 @@ _TYPES = {
 
 
 def type_name(v: Any) -> str:
+    if isinstance(v, Unknown):
+        raise Unsupported(v.why)
     if v is None:
         return "null_type"
     if isinstance(v, bool):
@@ -463,7 +470,7 @@ def _unquote(token: str) -> Any:
 class _Parser:
     def __init__(self, source: str) -> None:
         if len(source) > MAX_SOURCE:
-            raise CelSyntaxError("the expression is too long")
+            raise TooLarge("the expression is too long")
         self.tokens: list[tuple[str, str]] = []
         at = 0
         while at < len(source):
@@ -498,7 +505,7 @@ class _Parser:
     def expr(self) -> Node:
         self.depth += 1
         if self.depth > MAX_DEPTH:
-            raise CelSyntaxError("the expression is nested too deeply")
+            raise TooLarge("the expression is nested too deeply")
         cond = self.or_()
         if self.take("?"):
             yes = self.or_()
@@ -549,7 +556,7 @@ class _Parser:
     def unary(self) -> Node:
         self.depth += 1
         if self.depth > MAX_DEPTH:
-            raise CelSyntaxError("the expression is nested too deeply")
+            raise TooLarge("the expression is nested too deeply")
         if self.take("!"):
             out: Node = ("not", self.unary())
         elif self.take("-"):
@@ -736,7 +743,7 @@ def parse(source: str) -> Node:
         try:
             tree = _Parser(source).parse()
         except RecursionError as exc:
-            raise CelSyntaxError("the expression is nested too deeply") from exc
+            raise TooLarge("the expression is nested too deeply") from exc
         _parsed.put(source, tree)
     return tree
 
@@ -818,9 +825,17 @@ def _duration(text: Any) -> Duration:
     return Duration(total)
 
 
+#: The times CEL holds, in seconds since 1970: the years 1 to 9999.
+_FIRST_SECOND, _LAST_SECOND = -62135596800, 253402300799
+
+
 def _timestamp(text: Any) -> dt.datetime:
     if isinstance(text, dt.datetime):
         return text
+    if isinstance(text, int) and not isinstance(text, bool | Uint):  # seconds since 1970
+        if not _FIRST_SECOND <= text <= _LAST_SECOND:
+            raise CelError("timestamp overflow")
+        return dt.datetime(1970, 1, 1, tzinfo=dt.UTC) + dt.timedelta(seconds=int(text))
     shape = r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]\d\d:\d\d)"
     if not isinstance(text, str) or not re.fullmatch(shape, text, re.ASCII):
         raise CelError("timestamp: not an RFC 3339 time")
@@ -829,9 +844,12 @@ def _timestamp(text: Any) -> dt.datetime:
         raise Unsupported("a time finer than a microsecond")
     try:
         whole = re.sub(r"(\.[0-9]{6})[0-9]+", r"\1", text.replace("Z", "+00:00"))
-        return dt.datetime.fromisoformat(whole)
+        made = dt.datetime.fromisoformat(whole)
     except ValueError as exc:
         raise CelError(f"timestamp: {exc}") from exc
+    if not _FIRST_SECOND <= _to_int(made) <= _LAST_SECOND:
+        raise CelError("timestamp overflow")
+    return made
 
 
 def _string(v: Any) -> str:
@@ -848,13 +866,15 @@ def _string(v: Any) -> str:
             return v.decode("utf-8")
         except UnicodeDecodeError as exc:
             raise CelError("invalid UTF-8 in bytes") from exc
-    if isinstance(v, Duration):
+    if isinstance(v, Duration):  # its seconds as a float (Go's `Duration.Seconds`), so a long one loses nanoseconds
         whole, part = divmod(abs(v.ns), 10**9)
-        return ("-" if v.ns < 0 else "") + str(whole) + (f".{part:09d}".rstrip("0") if part else "") + "s"
-    if isinstance(v, dt.datetime):
-        utc = v.astimezone(dt.UTC)
-        finer = f".{utc.microsecond:06d}".rstrip("0") if utc.microsecond else ""
-        return f"{utc.replace(microsecond=0, tzinfo=None).isoformat()}{finer}Z"
+        text = format(Decimal(repr(float(whole) + float(part) / 1e9)), "f")
+        return ("-" if v.ns < 0 else "") + (text.rstrip("0").rstrip(".") if "." in text else text) + "s"
+    if isinstance(v, dt.datetime):  # in the zone it was written in
+        away = round((v.utcoffset() or dt.timedelta()).total_seconds() / 60)
+        zone = f"{'-' if away < 0 else '+'}{abs(away) // 60:02d}:{abs(away) % 60:02d}" if away else "Z"
+        finer = f".{v.microsecond:06d}".rstrip("0") if v.microsecond else ""
+        return f"{v.replace(microsecond=0, tzinfo=None).isoformat()}{finer}{zone}"
     raise CelError(f"no such overload: string({type_name(v)})")
 
 
@@ -871,6 +891,8 @@ def _to_int(v: Any) -> int:
         if not re.fullmatch(r"[+-]?[0-9]+", v, re.ASCII) or len(v.lstrip("+-").lstrip("0")) > 19:
             raise CelError(f"type conversion error from 'string' to 'int': {v[:40]!r}")
         return _int(int(v))
+    if isinstance(v, Duration):
+        return v.ns
     if isinstance(v, dt.datetime):
         since = v - dt.datetime(1970, 1, 1, tzinfo=dt.UTC)
         return since.days * 86400 + since.seconds  # the second it is in, as Go's Unix() has it
@@ -1523,7 +1545,7 @@ class _Run:
             if name == "upperAscii":
                 return "".join(c.upper() if c.isascii() else c for c in s)
             if name == "trim":
-                return s.strip(_GO_SPACE)
+                return s.strip(GO_SPACE)
             if name == "reverse":
                 raise CelError("no such overload: string.reverse")  # the API server reverses lists only
         if name == "replace" and len(args) in {2, 3} and all(isinstance(a, str) for a in args[:2]):
@@ -1704,6 +1726,67 @@ def evaluate(source: str, names: Mapping[str, Any]) -> Any:
         raise Unsupported(f"something this reader does not follow ({type(exc).__name__})") from exc
 
 
+#: What an API server works out when it stores a policy where the argument is a constant (`decOptimize` in cel-go's
+#: interpreter/decorators.go), whether or not the expression would ever get that far.
+_FOLDED = {"bool", "bytes", "double", "duration", "dyn", "int", "string", "timestamp", "type", "uint"}
+#: Its patterns are read then too, where they are constants.
+_PATTERNS = {"matches", "find", "findAll"}
+_NO_CONSTANT = object()
+
+
+def constant_fault(source: str) -> str:
+    """Why an API server would not store the expression for a constant in it, or nothing.
+
+    It works out the conversions of constants while it stores a policy, and reads the constant patterns, also in a
+    branch no object ever takes: ``false ? int(1e21) : 0`` is an expression it refuses."""
+    tree = parse(source)
+    run = _Run({})
+
+    def constant(n: Any) -> Any:
+        """The constant a node is, or that it is none. Raises for one that cannot be worked out."""
+        if not isinstance(n, tuple):
+            for x in n if isinstance(n, list) else ():
+                constant(x)
+            return _NO_CONSTANT
+        kind = n[0]
+        if kind == "lit":
+            return n[1]
+        if kind == "list":
+            items = [(constant(x), optional) for x, optional in n[1]]
+            return _NO_CONSTANT if any(x is _NO_CONSTANT or o for x, o in items) else [x for x, _ in items]
+        if kind == "map":
+            for k, v, _ in n[1]:
+                constant(k)
+                constant(v)
+            return _NO_CONSTANT
+        if kind == "call":
+            name, target, args = n[1], n[2], n[3]
+            if target is not None:
+                constant(target)
+            given = [constant(a) for a in args]
+            if target is None and name in _FOLDED and len(given) == 1 and given[0] is not _NO_CONSTANT:
+                try:
+                    return run.eval(("call", name, None, [("lit", given[0])]))
+                except Unsupported:
+                    return _NO_CONSTANT
+            pattern = given[0] if target is not None and given else given[1] if len(given) > 1 else None
+            if name in _PATTERNS and isinstance(pattern, str):
+                with contextlib.suppress(Unsupported):
+                    run.eval(("call", "matches", ("lit", ""), [("lit", pattern)]))
+            return _NO_CONSTANT
+        for x in n[1:]:
+            constant(x)
+        return _NO_CONSTANT
+
+    try:
+        constant(tree)
+    except CelError as exc:
+        return str(exc)
+    except RecursionError as exc:
+        raise TooLarge("the expression is nested too deeply") from exc
+    return ""
+
+
 def lazy(sources: Mapping[str, str], names: Mapping[str, Any]) -> Lazy:
     """A policy's ``variables``, each of which may read the ones before it."""
     box: dict[str, Any] = dict(names)
@@ -1713,4 +1796,4 @@ def lazy(sources: Mapping[str, str], names: Mapping[str, Any]) -> Lazy:
 
 
 __all__ = ["CelError", "CelSyntaxError", "Lazy", "Opt", "Quantity", "TypeOf", "Uint", "Unknown", "Unsupported", "Url",
-           "evaluate", "lazy", "parse", "type_name"]  # fmt: skip
+           "constant_fault", "evaluate", "lazy", "parse", "type_name"]  # fmt: skip

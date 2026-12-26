@@ -65,6 +65,8 @@ class Source(Protocol):
     live: bool
     described: str
     passed: list[str]
+    #: What a rule may want to know beside its objects and could not be read: no answer turns on it unsaid.
+    missed: list[str]
 
     def namespaced(self, o: Obj) -> bool | None: ...
 
@@ -179,6 +181,7 @@ class FileSource:
         self.objects: list[Obj] = []
         #: The documents that are no object, each with why: nothing is asked about them, and that has to be said.
         self.passed: list[str] = []
+        self.missed: list[str] = []
         for n, o in enumerate(given, 1):
             why = _no_object(o)
             if why:
@@ -239,6 +242,7 @@ class LiveSource:
         self.world = world
         self.described = str(world.source)
         self.passed: list[str] = []
+        self.missed: list[str] = []
 
     @staticmethod
     def namespaced(o: Obj) -> bool | None:
@@ -298,7 +302,9 @@ class LiveSource:
     def space(self, name: str) -> Obj | None:
         try:
             return self.find("v1", "Namespace", "", name)
-        except Unread:
+        except Unread as exc:
+            told = f"{exc}; a rule that asks about the labels of a namespace is not determined"
+            self.missed += [] if told in self.missed else [told]
             return None
 
 
@@ -310,6 +316,10 @@ class Options:
     now: str | None = None
     #: Namespaces Kyverno is configured not to look at (its resourceFilters), whose triggers generate nothing.
     skip_namespaces: tuple[str, ...] = ()
+    #: The objects given are all there are of the kinds a rule looks up.
+    complete: bool = False
+    #: PolicyExceptions that hold.
+    exceptions: tuple[Obj, ...] = ()
 
 
 @dataclass
@@ -390,7 +400,8 @@ def static_refusal(policy: Obj, rule: Obj, exceptions: Iterable[Obj] = ()) -> st
     excepted = _excepted(policy, rule, exceptions)
     if excepted:
         return (f"the PolicyException {excepted[:60]!r} among the files names this rule: whether Kyverno heeds "
-                "exceptions is its configuration, and the rule skips what one matches")  # fmt: skip
+                "exceptions is its configuration, and the rule skips what one matches. Give its file with --exception "
+                "to have it followed")  # fmt: skip
     if policy.get("kind") == "Policy":
         return "a generate rule of a namespaced Policy, which Kyverno holds to scopes it reads from the cluster's API"
     if spec.get("applyRules") == "One":
@@ -404,9 +415,10 @@ def static_refusal(policy: Obj, rule: Obj, exceptions: Iterable[Obj] = ()) -> st
     for entry in entries:
         kind = next((k for k in ("apiCall", "configMap", "imageRegistry", "globalReference", "variable") if k in entry),
                     "of no known kind")  # fmt: skip
-        told = {"apiCall": "which asks the cluster's API", "configMap": "which reads a ConfigMap of the cluster",
-                "imageRegistry": "which asks an image registry", "globalReference": "which reads Kyverno's cache",
-                "variable": "which is not followed yet"}.get(kind, "")  # fmt: skip
+        if kind in {"apiCall", "configMap", "variable"}:
+            continue  # looked up among the objects given, when an expression names it (`kyverno_lookup`)
+        told = {"imageRegistry": "which asks an image registry",
+                "globalReference": "which reads Kyverno's cache"}.get(kind, "")  # fmt: skip
         return f"the context entry {str(entry.get('name'))[:40]!r} ({kind}), {told}".rstrip(", ")
     if rule.get("celPreconditions"):
         return "celPreconditions"
@@ -680,12 +692,41 @@ class _Reading:
             "target": "the target variable",
         }
         self.context: Any = kv.Partial({"request": kv.Partial(request, hidden, "request")}, root_hidden, "the context")
+        self.bare = self.context  # what the conditions of an exception read: Kyverno asks them before anything else
+        each = rule["generate"].get("foreach") or []
+        if rule.get("context") or any(part.get("context") for part in each):
+            from kube_noob import kyverno_lookup as kl
+
+            lookup = kl.Lookup(source, options.complete, options.now)
+            self.context = kl.Names.of(self.context, lookup, rule.get("context"))
 
     # -- Kyverno's steps -----------------------------------------------------------------------------------------------
+
+    def excepted(self) -> str:
+        """The PolicyException that takes the trigger out of the rule, or ''. An error in its conditions means that it
+        does not apply (``MatchesException``)."""
+        from kube_noob import kyverno_exceptions as kexc
+
+        try:
+            for e in kexc.for_rule(self.options.exceptions, self.policy, str(self.rule.get("name") or "")):
+                match, conditions = kexc._checked(e)
+                about = f"the exception {kexc.called(e)}"
+                if not _matches({"match": match}, self.trigger, self.source, about, excepting=True):
+                    continue
+                try:
+                    if kv.holds(conditions, self.bare, "CREATE", self.options.now, all_first=True):
+                        return kexc.called(e)
+                except kv.KyvernoError:
+                    continue
+        except kc.Refused as exc:
+            raise _Refused(str(exc)) from exc
+        return ""
 
     def run(self) -> tuple[str, str, list[Obj]]:
         """(outcome, reason, objects): generated, nothing or error."""
         rule, gen = self.rule, self.rule["generate"]
+        if said := self.excepted():
+            return "nothing", f"the PolicyException {said} takes the trigger out of the rule", []
         try:
             if not kv.holds(rule.get("preconditions"), self.context, "CREATE", self.options.now):
                 return "nothing", "the preconditions do not hold", []
@@ -704,7 +745,7 @@ class _Reading:
                     if element is None:
                         continue
                     self.spend(1)
-                    inner = element_context(self.context, element, index)
+                    inner = self.element(element, index, part.get("context"))
                     try:
                         made += self.one(part, inner, part.get("preconditions"))
                     except kv.KyvernoError as exc:
@@ -718,6 +759,12 @@ class _Reading:
         if errors:
             return "error", "; ".join(errors)[:600], made
         return ("generated", "", made) if made or self.unwritten else ("nothing", "the rule makes no resource here", [])
+
+    def element(self, element: Any, index: int, context: Any) -> Any:
+        """The context of one element of a foreach, with the entries of the foreach itself."""
+        if isinstance(self.context, kv.Deferred):
+            return self.context.element(element, index, 0, context)
+        return element_context(self.context, element, index)
 
     def settled(self, made: list[Obj]) -> list[Obj]:
         """One trigger that makes the same resource twice (two elements of a foreach with one name). Kyverno makes
@@ -939,12 +986,12 @@ def _integral(value: Any) -> Any:
     return value
 
 
-def _matches(policy: Obj, rule: Obj, trigger: Obj, source: Source) -> bool:
+def _matches(rule: Obj, trigger: Obj, source: Source, about: str = "a match", excepting: bool = False) -> bool:
     """Kyverno's ``MatchesResourceDescription`` for the trigger as a request to create it; `_Refused` if untold."""
     try:
-        expression = kc.match_expression(rule, kc._Where(operation="CREATE"), "")
+        expression = kc.match_expression(rule, kc._Where(operation="CREATE", excepting=excepting), "")
     except kc.Refused as exc:
-        raise _Refused(f"a match with {exc}") from exc
+        raise _Refused(f"{about} with {exc}") from exc
     if expression in {"true", "false"}:
         return expression == "true"
     trigger = stored(trigger, source.live)
@@ -956,9 +1003,16 @@ def _matches(policy: Obj, rule: Obj, trigger: Obj, source: Source) -> bool:
     try:
         return bool(cel.evaluate(expression, names))
     except cel.Unsupported as exc:
-        raise _Refused(f"a match that reads {exc}") from exc
+        raise _Refused(f"{about} that reads {exc}") from exc
     except cel.CelError as exc:
-        raise _Refused(f"a match that could not be worked out: {exc}") from exc
+        raise _Refused(f"{about} that could not be worked out: {exc}") from exc
+
+
+def _answer(policy: Obj, rule: Obj, trigger: Obj, source: Source, options: Options, whole: bool
+            ) -> tuple[str, list[Obj], list[Obj], str]:  # fmt: skip
+    reading = _Reading(policy, rule, trigger, source, options, whole)
+    outcome, reason, objects = reading.run()
+    return outcome, objects, reading.unwritten, reason
 
 
 #: What to say of an object whose answer hangs on a namespace no file gives.
@@ -970,8 +1024,9 @@ def _row(policy: Obj, rule: Obj, trigger: Obj, source: Source, options: Options,
     """The rule on the trigger, or None where the rule does not look at it."""
     rows = [_row_of(policy, rule, t, source, options, refusal) for t in source.readings(trigger)]
     first, last = rows[0], rows[-1]
-    if (first and (first.outcome, first.objects, first.unwritten)) == (last and (last.outcome, last.objects,
-                                                                               last.unwritten)):  # fmt: skip
+    if (first and (first.outcome, first.objects, first.unwritten)) == (
+        last and (last.outcome, last.objects, last.unwritten)
+    ):  # fmt: skip
         return first
     row = first or last
     if row is None:
@@ -984,7 +1039,7 @@ def _row_of(policy: Obj, rule: Obj, trigger: Obj, source: Source, options: Optio
     row = Row(str(_meta(policy).get("name") or ""), str(rule.get("name") or ""), _where(trigger), "refused",
               synchronize=gen.get("synchronize") is True, existing=_existing(policy, rule))  # fmt: skip
     try:
-        if not _matches(policy, rule, trigger, source):
+        if not _matches(rule, trigger, source):
             return None
         if refusal:
             raise _Refused(refusal)
@@ -997,9 +1052,8 @@ def _row_of(policy: Obj, rule: Obj, trigger: Obj, source: Source, options: Optio
             return row
         answers = []
         for whole in (False, True):
-            reading = _Reading(policy, rule, trigger, source, options, whole)
-            outcome, reason, objects = reading.run()
-            answers.append((outcome, objects, reading.unwritten, reason))
+            answers.append(kv.at_both_ends(options.now, lambda at, whole=whole: _answer(  # type: ignore[misc]
+                policy, rule, trigger, source, replace(options, now=at), whole)))  # fmt: skip
         (outcome, objects, unwritten, reason), other = answers
         if (outcome, objects, unwritten) != other[:3]:
             raise _Refused("an expression that tells a whole number held as an integer (Kyverno's controller) from "
@@ -1014,9 +1068,9 @@ def _row_of(policy: Obj, rule: Obj, trigger: Obj, source: Source, options: Optio
 
 def _existing(policy: Obj, rule: Obj) -> bool:
     """Whether Kyverno generates for triggers that were there before the policy: said on the rule, or (the older
-    way) on the policy."""
-    spec = policy.get("spec") or {}
-    return rule["generate"].get("generateExisting") is True or spec.get("generateExisting") is True
+    way) on the policy where the rule says nothing."""
+    said = rule["generate"].get("generateExisting")
+    return (said if said is not None else (policy.get("spec") or {}).get("generateExisting")) is True
 
 
 def _notes(policy: Obj, rule: Obj) -> list[str]:
@@ -1042,11 +1096,15 @@ def _notes(policy: Obj, rule: Obj) -> list[str]:
 
 def materialize(policies: Iterable[Any], source: Source, options: Options | None = None) -> dict[str, Any]:
     """Every generate rule on every trigger: what Kyverno 1.19.2 would generate, as a report. A PolicyException
-    among the policies is not carried out: the rule it names is refused."""
+    among the policies that is not one of ``options.exceptions`` is not carried out: the rule it names is refused."""
+    from kube_noob import kyverno_exceptions as kexc
+
     policies = list(policies)
-    exceptions = [p for p in policies if isinstance(p, dict) and p.get("kind") == "PolicyException"
-                  and str(p.get("apiVersion", "")).partition("/")[0] == "kyverno.io"]  # fmt: skip
     options = options or Options()
+    followed = {kexc.called(e) for e in options.exceptions}
+    exceptions = [p for p in policies if isinstance(p, dict) and p.get("kind") == "PolicyException"
+                  and str(p.get("apiVersion", "")).partition("/")[0] == "kyverno.io"
+                  and kexc.called(p) not in followed]  # fmt: skip
     rules = _rules(policies)
     rows: list[Row] = []
     listed: list[Obj] = []
