@@ -434,8 +434,9 @@ def test_paths_that_are_asked_for_one_thing_have_one_number() -> None:
     query = one({"a": a, "b": b, "condition": "a or b"})
     assert "`(?is)^(?:.*\\x020:(?:true)\\x03.*)$`" in query and "x021:" not in query
     assert query.count('(index . "tty")') == 1  # what is below both is written once
-    for detection in ({"a": a, "b": b, "condition": "a and b"}, {"a": a, "b": b, "condition": "(a or b) and not a"},
-                      {"a": a, "b": {"requestObject.spec.initContainers.tty": "x"}, "condition": "a or b"}):  # fmt: skip
+    other = {"requestObject.spec.initContainers.tty": "x"}
+    for second, condition in ((b, "a and b"), (b, "(a or b) and not a"), (other, "a or b")):
+        detection = {"a": a, "b": second, "condition": condition}
         assert '{{"\\x02"}}1:' in one(detection)
 
 
