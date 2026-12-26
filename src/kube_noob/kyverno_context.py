@@ -193,7 +193,8 @@ def _entry(
                 f"what the ConfigMap {wanted[1]}/{wanted[0]} holds is written into the policy: compile again when it "
                 "changes"
             )
-            return _given({"data": dict(given.get("data") or {}), "metadata": about})
+            data = given.get("data")  # one without data has null there, and not an empty map
+            return _given({"data": dict(data) if isinstance(data, dict) else None, "metadata": about})
         if out.param is not None and out.param != wanted:
             raise Unwritten("a second ConfigMap, where an admission policy has one parameter")
         out.param = wanted

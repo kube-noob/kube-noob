@@ -31,6 +31,7 @@ import subprocess
 import sys
 import tempfile
 from collections import Counter
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -78,21 +79,45 @@ def recorded(what: str, objects: list[Obj], exceptions: list[Obj]) -> list[Obj]:
     return rules
 
 
+_AS_RUN: dict[int, tuple[Obj, ks._Rule]] = {}
+
+
+def as_run(policy: Obj, options: ks.Options, source: kg.Source) -> tuple[ks._Rule, ks.Options]:
+    """The rule as `policy scan` has it, and how it asks: a policy of the background scan, through the admission policy
+    it compiles to where it does. Kyverno's command line holds the same of a request as its background scan."""
+    asked = replace(options, cli=False)
+    if id(policy) not in _AS_RUN:
+        there = {**policy, "spec": {**policy["spec"], "background": True}}
+        rules = ks._rules([there], asked, ks._config_maps(getattr(source, "objects", [])))
+        _AS_RUN[id(policy)] = (policy, next(r for r in rules if r.compiled.rule == policy["spec"]["rules"][0]["name"]))
+    return _AS_RUN[id(policy)][1], asked
+
+
 def hold(policy: Obj, o: Obj, theirs: str, source: kg.Source, options: ks.Options, t: Counter[str],
          listed: list[Any], where: str) -> None:  # fmt: skip
+    """One rule on one object: by the expressions as Kyverno's command line holds its numbers, and as the command asks,
+    which has an answer only where the numbers of an object may be held either way."""
     rule = policy["spec"]["rules"][0]
-    try:
-        got = ks.worked_out(policy, rule, o, source, options)
-    except ks.Unsettled as exc:
-        t["not determined"] += 1
-        t[f"not determined: {str(exc)[:80]}"] += 1
-        return
     t[f"Kyverno said {theirs}"] += 1
-    if got.word == theirs:
-        t["same"] += 1
-        return
-    t["DIFFERS"] += 1
-    listed.append([where, got.word, theirs, got.message[:200], json.dumps(rule), json.dumps(o)])
+    for way in ("", "as the command asks: "):
+        try:
+            if way:
+                r, asked = as_run(policy, options, source)
+                if r.lost:
+                    raise ks.Unsettled(r.lost)
+                got = ks._decide_any(r, o, source, asked)[0]
+            else:
+                got = ks.worked_out(policy, rule, o, source, options) if ks.matches(rule, o, source) else None
+        except ks.Unsettled as exc:
+            t[f"{way}not determined"] += 1
+            t[f"{way}not determined: {str(exc)[-90:]}"] += 1
+            continue
+        word = got.word if got else "not matched"
+        if word == theirs:
+            t[f"{way}same"] += 1
+            continue
+        t["DIFFERS"] += 1
+        listed.append([way + where, word, theirs, got.message[:200] if got else "", json.dumps(rule), json.dumps(o)])
 
 
 def by_hand(kyverno: str, rounds: int, seed: int, t: Counter[str], listed: list[Any]) -> None:
@@ -147,23 +172,27 @@ def library(kyverno: str, root: Path, t: Counter[str], listed: list[Any]) -> Non
                 if isinstance(told, str):
                     t["policies Kyverno gave no report for"] += 1
                     continue
-                source, options = kg.FileSource(objects, "default"), ks.Options(cli=True, complete=True)
+                source = kg.FileSource(objects, "default")
                 name = policy["metadata"]["name"]
                 said_of = {(n, r, k, spaces.get((k, x), s) if s == "default" else s, x): w
                            for (n, r, k, s, x), w in told.items()}  # fmt: skip
-                for r in ks._rules([policy], options, {}):
-                    t["rules"] += 1
-                    for o in source.objects:
-                        key = (o["kind"], p.space_of(o), o["metadata"]["name"])
-                        if seen[key] > 1:
+                # "scan" is what the command does. The other two hold the numbers of an object as `kyverno apply` does.
+                for way in ("scan", "scan, as the command line", "expressions"):
+                    options = ks.Options(cli=way != "scan", complete=True)
+                    for r in ks._rules([policy], options, ks._config_maps(source.objects)):
+                        t["rules"] += way == "scan"
+                        if way == "expressions" and (not r.compiled.objects or r.compiled.how == "cel"):
                             continue
-                        theirs = said_of.get((name, r.compiled.rule, *key), "not matched")
-                        for way in ("scan", "expressions"):
-                            if way == "expressions" and (not r.compiled.objects or r.compiled.how == "cel"):
+                        for o in source.objects:
+                            key = (o["kind"], p.space_of(o), o["metadata"]["name"])
+                            if seen[key] > 1:
                                 continue
+                            theirs = said_of.get((name, r.compiled.rule, *key), "not matched")
                             try:
-                                if way == "scan":
-                                    mine = ks._decide(r, o, source, options)[0].word
+                                if r.lost:
+                                    raise ks.Unsettled(r.lost)
+                                if way != "expressions":
+                                    mine = ks._decide_any(r, o, source, options)[0].word
                                 elif ks.matches(r.rule, o, source):
                                     mine = ks.worked_out(policy, r.rule, o, source, options).word
                                 else:
@@ -507,7 +536,9 @@ def main() -> int:
             print("DIFFERS", *row)
         every[what] = {"totals": t, "listed": listed}
         decided = t["same"] + t["DIFFERS"]
-        t["not determined"] += t["scan: not determined"] + t["expressions: not determined"]
+        t["not determined"] += sum(
+            t[f"{w}: not determined"] for w in ("scan", "scan, as the command line", "expressions")
+        )
         wanted = {"pass", "fail"} if what == "library" else {"pass", "fail", "error"}
         seen = {w for w in wanted if t[f"Kyverno said {w}"]}
         if t["DIFFERS"] or seen != wanted or decided < a.least_decided * (decided + t["not determined"]):

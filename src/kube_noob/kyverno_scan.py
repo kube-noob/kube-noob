@@ -207,7 +207,7 @@ class _Reading:
         c = kc.compile_policy(policy, cli=not self.whole)[0]
         if not c.objects:
             raise Unsettled(c.refused)
-        word, why = kc.status(c, vap.Request(unknown(self.o)))
+        word, why = kc.status(c, vap.Request(unknown(self.o, self.source.live)))
         if word == "undetermined" or _UNTOLD in why:
             raise Unsettled(why)
         return _Answer(word, message if word == "fail" else why)
@@ -275,7 +275,7 @@ def as_written(o: Obj, whole: bool) -> Any:
 
 def images(o: Obj, live: bool) -> Any:
     """The variable ``images`` for an object, or nothing where it has none."""
-    names = vap._names(vap.Request(unknown(o) if live else o), vap.resource_of(o), None, False)
+    names = vap._names(vap.Request(unknown(o, True) if live else o), vap.resource_of(o), None, False)
     try:
         found = cel.evaluate(kimg.table(), names)
     except cel.CelError as exc:
@@ -309,7 +309,9 @@ def matches(rule: Obj, o: Obj, source: kg.Source, namespace: str = "", about: st
     if expression in {"true", "false"}:
         return expression == "true"
     o = kg.stored(o, source.live)
-    names = vap._names(vap.Request(unknown(o), namespace=_space(o, source)), vap.resource_of(o), None, False)
+    names = vap._names(
+        vap.Request(unknown(o, source.live), namespace=_space(o, source)), vap.resource_of(o), None, False
+    )
     try:
         return bool(cel.evaluate(expression, names))
     except cel.Unsupported as exc:
@@ -597,9 +599,13 @@ def policy_reports(report: Mapping[str, Any], api: str = "wgpolicyk8s.io/v1alpha
     out.sort(key=lambda r: (r["metadata"].get("namespace", ""), r["metadata"]["name"]))
     if report["unread"]:
         # Reports that are all pass must not stand for a run in which something was not asked.
-        rows = [{"source": "kyverno", "policy": line.partition(": ")[0], "result": "error", "scored": True,
-                 "message": f"not read: {line}", "properties": {"kube-noob.com/result": "undetermined"}}
-                for line in report["unread"]]  # fmt: skip
+        rows = []
+        for line in report["unread"]:
+            about, _, why = line.partition(": ")
+            policy_name, _, rule = about.partition(" / ")
+            rows.append({"source": "kyverno", "policy": policy_name, **({"rule": rule} if rule else {}),
+                         "result": "error", "scored": True, "message": f"not read: {why}",
+                         "properties": {"kube-noob.com/result": "undetermined"}})  # fmt: skip
         made = {"name": "kube-noob-not-read", "labels": {"app.kubernetes.io/managed-by": "kube-noob"}}
         summary = {w: len(rows) if w == "error" else 0 for w in ("pass", "fail", "warn", "error", "skip")}
         out.append({"apiVersion": api, "kind": wide, "metadata": made, "results": rows, "summary": summary})
