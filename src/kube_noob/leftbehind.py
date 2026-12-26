@@ -129,8 +129,9 @@ class _Got:
     #: When a token or a certificate runs out, and the account that it is for
     ends: datetime | None = None
     account: str = ""
-    #: The object that it is of
+    #: The object that it is of. Of one whose name the API server gave, from when to when it was made
     key: Key | None = None
+    windows: list[tuple[datetime | None, datetime | None]] = field(default_factory=list)
     requests: set[int] = field(default_factory=set)
 
 
@@ -162,6 +163,8 @@ class Thing:
     unsure: bool = False
     #: One of that name was there before, and he removed it
     replaced: bool = False
+    #: Who changed it surely, where he only may have made it
+    changed: Login | None = None
     gone: str = ""
     gone_at: datetime | None = None
 
@@ -472,9 +475,12 @@ def _within(born: datetime, got: _Got) -> bool:
 
 
 class Births:
-    """When pods were made, by the log and by an export, and which names more than one workload had."""
+    """When pods and workloads were made, by an export or by the first request of the log that names one, and which
+    names more than one workload had."""
 
     def __init__(self, now: Now | None) -> None:
+        self.now = now
+        self.seen: dict[Key, datetime] = {}
         self.at: dict[tuple[str, str], list[datetime]] = defaultdict(list)
         self.shared: set[Key | None] = set()
         for (group, kind, ns, name), o in now.held.items() if now else ():
@@ -485,6 +491,25 @@ class Births:
         """When the pod of that name was made that was there at a time."""
         held = [t for t in self.at.get((ns, name), ()) if when is None or t <= when + _SLACK]
         return max(held, default=None)
+
+    def in_time(self, key: Key, got: _Got) -> bool | None:
+        """Whether something with a name that the API server gave is what he had made, and not a later one that somebody
+        else made with the same beginning. None where that cannot be told."""
+        born = self.now.born(key) if self.now else None
+        when = born or self.seen.get(key)
+        if when is None or any(a is None for a, _ in got.windows):
+            return None
+        if any(a and a - _SLACK <= when <= (b or a) + _SLACK for a, b in got.windows):
+            return True
+        # The log can name one long after it was made, and not before.
+        return False if born or all(a and when < a - _SLACK for a, _ in got.windows) else None
+
+
+def _maker(login: Login, name: str) -> Key:
+    """What the API server named, by the name of a pod of it."""
+    kind = login.shape.removeprefix("generated").strip()
+    ns, _, begins = login.what.partition("/")
+    return _GROUPS.get(kind, ""), kind, ns, name[: len(begins[:_CUT]) + 5]
 
 
 class _Reader:
@@ -532,7 +557,11 @@ class _Reader:
             born = self.births.of(ns, pod, when)
             for login in made:  # a pod is of the workload that was there when it was made, and can outlive it
                 for got in self.t.logins[login]:
-                    if born is None and (when is None or got.since is None or when >= got.since - _SLACK):
+                    if got.windows:
+                        his = self.births.in_time(_maker(login, pod), got)
+                        if his is not False and (when is None or got.since is None or when >= got.since - _SLACK):
+                            out.append((login, got, got.sure and his is True))
+                    elif born is None and (when is None or got.since is None or when >= got.since - _SLACK):
                         out.append((login, got, got.sure and got.until is None and got.key not in self.births.shared))
                     elif born is not None and _within(born, got):
                         out.append((login, got, got.sure))
@@ -583,13 +612,14 @@ class _Reader:
             self._did(e, item, when, login, sure, name, key, what, unsure)
 
     def gets(self, login: Login, when: datetime | None, how: str, by: Login, sure: bool, key: Key | None = None,
-             ends: datetime | None = None, account: str = "") -> None:  # fmt: skip
+             ends: datetime | None = None, account: str = "", done: datetime | None = None) -> None:  # fmt: skip
         """He gets a login, that of the object which has the name then. The first time and the surest way count."""
         life = bisect.bisect_right(self.bounds.get(key, []), when) if key and when else 0
         old = self.got[login].get(life)
         if old is None:
-            self.got[login][life] = _Got(when, how, by, sure, None, ends, account, key)
-            return
+            old = self.got[login][life] = _Got(when, how, by, sure, None, ends, account, key)
+        if login.shape.startswith("generated"):
+            old.windows.append((when, done))
         if sure and not old.sure:
             old.how, old.by, old.sure = how, by, True
         old.since, old.ends = _first(old.since, when), old.ends or ends
@@ -690,7 +720,7 @@ class _Reader:
             at = f"{e.ns}/{begins}"
         else:
             return
-        own = name or begins
+        own, done = name or begins, _done(e, item, when)
         how = f"{'made' if made else 'changed'} {_kind(key)} {at}"
         if of == ("", "serviceaccounts") and made and name:
             self.gets(Login("user", f"{_ACCOUNT}{e.ns}:{name}"), when, how, login, sure, key)
@@ -708,13 +738,13 @@ class _Reader:
         elif of == ("", "pods"):
             one = Login("pod", at) if name else Login("pods", at, shape="generated pods")
             if own:
-                self.gets(one, when, how, login, sure and made, key)
+                self.gets(one, when, how, login, sure and made, key, done=done)
         elif _GROUPS.get(e.resource) == e.group and e.sub != "scale":
             one = Login("pods", at, shape=e.resource if name else f"generated {e.resource}")
             if own:
-                self.gets(one, when, how, login, sure and made, key)
+                self.gets(one, when, how, login, sure and made, key, done=done)
         elif _OTHERS.match(_kind(key)) and e.group:
-            self.gets(Login("pods", at, shape="" if name else "generated"), when, how, login, False, key)
+            self.gets(Login("pods", at, shape="" if name else "generated"), when, how, login, False, key, done=done)
         if e.resource in _BINDINGS:
             gave = t.gave.setdefault(key, _Gave(when, login))
             gave.when, gave.last = _first(gave.when, when), _later(gave.last, when)
@@ -755,6 +785,7 @@ def _settle(t: Trail) -> None:
         own = maybe = over = False  # whether it is what he made, or may be, and whether what he made is being removed
         for o in ops:
             if o.what == "removed":
+                own = own or (maybe and not o.sure)  # a pod that he was in made it and removes it: its own work
                 before = there or not o.unsure  # what was removed was there, whatever the log has of how it came
                 if o.login is not None and before and not own and not over and (
                     key not in t.removed or t.removed[key].back
@@ -782,7 +813,9 @@ def _settle(t: Trail) -> None:
                 now = Thing(False, o.when, o.login, o.sure, o.done, o.when, o.unsure)
             else:
                 now.last = _later(now.last, o.when)
-                if o.sure and not now.sure:
+                if o.sure and not now.sure and now.made:
+                    now.changed = now.changed or o.login
+                elif o.sure and not now.sure:
                     now.sure, now.by = True, o.login
         if now is None and last is not None:
             now = last
@@ -806,6 +839,10 @@ def _made(e: runtime.Event, item: Obj, out: dict[Key, list[datetime]], ended: di
         name, when = _name(e, item), _when(e, item)
         if name and when:  # the scheduler puts a pod on its node as soon as it is made
             births.at[e.ns, name].append(when)
+    if (_GROUPS.get(e.resource) == e.group or (e.group, e.resource) == ("", "pods")) and e.name:
+        key, seen = (e.group, e.resource, e.ns, e.name), _when(e, item)
+        if seen:
+            births.seen[key] = min(seen, births.seen.get(key, seen))
     if e.sub or e.verb not in ("create", "patch", "delete"):
         return
     kind = f"{e.resource}.{e.group}" if e.group else e.resource
@@ -912,7 +949,7 @@ def follow(who: Sequence[Login], lines: Callable[[], Iterable[str]], since: date
             found[login] = [lives[life] for life in sorted(lives)]
 
         def state(held: dict[Login, list[_Got]]) -> dict[Login, list[Any]]:
-            return {k: [(g.since, g.sure, g.until) for g in v] for k, v in held.items()}
+            return {k: [(g.since, g.sure, g.until, len(g.windows)) for g in v] for k, v in held.items()}
 
         if wider == watch and state(known) == state(found):
             break
@@ -1014,6 +1051,8 @@ class Now:
 _LIMITS = [
     "It follows what the audit log holds, and needs the log of every API server. What he did on a node, in a database "
     "or in a cloud is not in it, and neither is what he did outside the cluster with a Secret.",
+    "It names the Secrets that he read, and not ConfigMaps or logs, which can hold a password too.",
+    "The clocks of the API servers have to agree within two seconds.",
     "A log counts as whole when no hour of it is empty, and an export as fresh within ten minutes of its end.",
     "It takes a login that he got for his from then on, until somebody else makes its object again. One that somebody "
     "else uses as well is told as what may be his, and so is everything that comes from it.",
@@ -1128,12 +1167,13 @@ class _Report:
                     f"One of that name was there before him, and he removed it: put that back. {note}".strip(),
                 )
             level, why = self.t.weight.get(key, ("low", ""))
-            did = "made" if x.made else "changed"
+            told = f"{'' if sure else 'maybe '}{'made' if x.made else 'changed'} by {x.by}"
+            told = f"changed by {x.changed}, {told}" if x.changed else told
             command = _command(key) if own and sure and key[1] not in ("namespaces", "projects") else ""
             self.findings.append({
-                "id": "still-there", "severity": level if sure else firstseen._down(level, 1) or "low",
+                "id": "still-there", "severity": level if sure or x.changed else firstseen._down(level, 1) or "low",
                 "objects": [label],
-                "title": f"{label} is still there: {'' if sure else 'maybe '}{did} by {x.by}", "when": _said(x.when),
+                "title": f"{label} is still there: {told}", "when": _said(x.when),
                 "why": ". ".join(w for w in (why, note) if w), "remove": command,
                 "acceptAs": f"there={_digest(key, _said(x.when), _said(x.last), _said(born), sure)}"})  # fmt: skip
         self.children(things)
@@ -1191,7 +1231,10 @@ class _Report:
                 born = self.now.born(key)
                 owners = {str(w.get("uid")) for w in _dicts(_at(o, "metadata", "ownerReferences"))}
                 for login in names.of(ns, name):
-                    got = next((x for x in self.t.logins[login] if self._left(x, born, owners - told)), None)
+                    if login.shape == "generated pods":
+                        continue  # that one pod is looked for by its time
+                    root = _maker(login, name) if login.shape.startswith("generated ") else None
+                    got = next((x for x in self.t.logins[login] if self._left(x, root, born, owners - told)), None)
                     if got is None or owners & told:
                         continue
                     told.add(str(_at(o, "metadata", "uid")))
@@ -1202,25 +1245,29 @@ class _Report:
                         "acceptAs": f"there={_digest(key, _said(born))}"})  # fmt: skip
                     break
 
-    def _left(self, got: _Got, born: datetime | None, owners: set[str]) -> bool:
+    def _left(self, got: _Got, given: Key | None, born: datetime | None, owners: set[str]) -> bool:
         """Whether something is left of what he had made at a time, and is not told with that or with its owner. An
         object of the same name that somebody else made later may have taken it over."""
         if self.now is None or (born is not None and not _within(born, got)):
             return False
-        root = self.now.find(got.key) if got.key else None
-        since = self.now.born(got.key) if got.key else None
+        key = given or got.key
+        root = self.now.find(key) if key else None
+        since = self.now.born(key) if key else None
         if root is not None and (got.until is None or since is None or _within(since, replace(got, since=None))):
             return False
         return not (owners - {str(_at(root, "metadata", "uid"))}) & self.now.uids
 
     def entered(self) -> None:
-        still = {}
+        still, held = {}, {}
         for (ns, name), x in sorted(self.t.entered.items(), key=lambda kv: (_said(kv[1].when), kv[0])):
             key = ("", "pods", ns, name)
             own = self.t.things.get(key)
             if own is not None and own.made and not own.gone:
                 continue  # it is his, and told as that
             there, born = (self.now.find(key), self.now.born(key)) if self.now else (None, None)
+            spec = _spec(there)
+            has = [*(f"Secret {s}" for s in sorted(_uses(spec))), *([_takes_node(spec)] if _takes_node(spec) else [])]
+            held[f"{ns}/{name}" + (f" ({_some(has)})" if has else "")] = x.last
             if there is not None and not (born and x.last and born > x.last + _SLACK):
                 self.findings.append({
                     "id": "still-inside", "severity": "medium", "objects": [_label(key)],
@@ -1230,6 +1277,9 @@ class _Report:
                     "remove": "", "acceptAs": f"inside={_digest(key, _said(born), _said(x.last))}"})  # fmt: skip
             elif there is None and (self.now is None or not self.now.lacks(key, x.last)):
                 still[f"{ns}/{name}"] = x.last
+        if held:
+            self.open(f"held={_digest(held)}", "he was in these pods, and what they hold he may have, such as a "
+                      f"password, a Secret or their node: {_some(list(held))}", list(held))  # fmt: skip
         if still:
             self.open(
                 f"pods={_digest(still)}",

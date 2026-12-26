@@ -627,8 +627,10 @@ def test_a_pod_that_he_was_in() -> None:
         log = [ev(5, "create", f"pods/{sub}", "shop", "web-1", code=101)]
         r = told(log, [*FULL, thing("Pod", "shop", "web-1", 1)])
         assert [f["title"] for f in r["findings"]] == ["pods shop/web-1 still runs, and he was inside"]
-        assert told(log, [*FULL, thing("Pod", "shop", "web-1", 9)])["verdict"] == "ok"  # made anew
-        assert told(log, FULL)["verdict"] == "ok"
+        for now in ([*FULL, thing("Pod", "shop", "web-1", 9)], FULL):  # made anew, or gone
+            r = told(log, now)
+            assert r["findings"] == [] and "whether these pods still run" not in str(r["notDetermined"])
+            assert "what they hold he may have" in str(r["notDetermined"])
         assert "whether these pods still run" in str(told(log)["notDetermined"])
     put = [ev(1, "patch", "pods/ephemeralcontainers", "shop", "web-1", code=200),
            ev(2, "create", "configmaps", "shop", "a", who="system:serviceaccount:shop:web", pod="web-1")]  # fmt: skip
@@ -646,6 +648,63 @@ def test_a_pod_that_he_was_in() -> None:
     # He has that token made himself as well: then it is his.
     log.append(ev(6, "create", "serviceaccounts/token", "shop", "web", **ISSUED))
     assert _login(told(log, FULL), "token JTI=1")["surelyHis"]
+
+
+def test_what_a_pod_that_he_was_in_holds() -> None:
+    """A password that he read there is his also after the pod was made anew."""
+    pod = thing("Pod", "shop", "db-0", 30)
+    pod["spec"] = {"containers": [{"name": "c", "securityContext": {"privileged": True}}],
+                   "volumes": [{"secret": {"secretName": "db-login"}}]}  # fmt: skip
+    r = told([ev(1, "create", "pods/exec", "shop", "db-0", code=101)], [*FULL, pod])
+    assert "shop/db-0 (Secret db-login, is privileged)" in str(r["notDetermined"])
+    assert r["findings"] == [] and r["verdict"] == "not-determined"
+
+
+def test_the_work_of_an_operator_that_he_was_in() -> None:
+    robot = {"who": "system:serviceaccount:argo:argo", "pod": "argo-0"}
+    enter = ev(1, "create", "pods/exec", "argo", "argo-0", code=101)
+    log = [enter, ev(5, "create", "deployments.apps", "shop", "pay", **robot),
+           ev(9, "patch", "deployments.apps/scale", "shop", "pay", code=200)]  # fmt: skip
+    for lines in (log, log[::-1]):
+        r = told(lines, [*FULL, thing("Deployment", "shop", "pay", 5, "apps/v1")])
+        f = next(f for f in r["findings"] if f["id"] == "still-there")
+        assert f["title"] == f"deployments.apps shop/pay is still there: changed by {CI}, maybe made by pod argo/argo-0"
+        assert f["remove"] == "" and f["severity"] == "medium"
+    # What it makes for itself and takes away again is nothing missing.
+    log = [enter, ev(2, "create", "configmaps", "argo", "work", **robot),
+           ev(3, "delete", "configmaps", "argo", "work", code=200, **robot)]  # fmt: skip
+    r = told(log, FULL)
+    assert r["findings"] == [] and r["removedByHim"] == []
+
+
+def test_a_name_that_was_given_is_one_name() -> None:
+    """He made one, and others of that beginning are somebody else's: of a DaemonSet or of a build system."""
+    begins = {"requestObject": {"metadata": {"generateName": "agent-"}}}
+    bind = {"who": "system:kube-scheduler"}
+
+    def use(pod: str) -> Obj:
+        return ev(35, "create", "configmaps", "shop", "a", who="system:serviceaccount:shop:web", pod=pod)
+
+    note = thing("ConfigMap", "shop", "a", 35)
+    for kind, name, pod, api in (("pods", "agent-zzzzz", "agent-zzzzz", "v1"),
+                                 ("jobs.batch", "agent-zzzzz", "agent-zzzzz-bcdfg", "batch/v1")):  # fmt: skip
+        made = ev(1, "create", kind, "shop", **begins)
+        resource = kind.partition(".")[0]
+
+        def told_of(born: int | None, seen: int | None, resource=resource, name=name, pod=pod, api=api, kind=kind,  # type: ignore[no-untyped-def]
+                    made=made) -> str:  # fmt: skip
+            sub = "pods/binding" if resource == "pods" else f"{kind}/status"
+            log = [made, use(pod), *([ev(seen, "create" if resource == "pods" else "patch", sub, "shop", name, **bind)]
+                                     if seen is not None else [])]  # fmt: skip
+            there_ = [thing({"pods": "Pod"}.get(resource, "Job"), "shop", name, born, api)] if born is not None else []
+            found = [f for f in told(log, [*FULL, note, *there_])["findings"] if f["objects"] == ["configmaps shop/a"]]
+            return "" if not found else "sure" if found[0]["remove"] else "maybe"
+
+        # By the export, by the first request that names it, and by neither
+        assert [told_of(1, None), told_of(30, None), told_of(0, None)] == ["sure", "", ""], kind
+        assert [told_of(None, 1), told_of(None, 30), told_of(None, 0)] == ["sure", "maybe", ""], kind
+        assert told_of(None, None) == "maybe", kind
+        assert told_of(30, 1) == "", kind
 
 
 def test_a_login_ends_with_what_it_is_of() -> None:
@@ -761,6 +820,11 @@ def test_what_he_came_with() -> None:
         r = leftbehind.report(trail, held)
         assert ("whether that still works is not known" in str(r["notDetermined"])) is not known, who
         assert ("was removed since, which ends its tokens" in str(r["gone"])) is known, who
+    # The log alone can say it, by a removal after he got in.
+    for minute, known in ((5, True), (0, False)):
+        log = [ev(minute, "delete", "serviceaccounts", "build", "ci", who="alice", code=200), ev(7, "list", "pods")]
+        trail = leftbehind.follow([leftbehind.start(CI)], lambda log=log: iter(map(json.dumps, log)), parse_time(at(2)))
+        assert ("which ends its tokens" in str(leftbehind.report(trail, None)["gone"])) is known
 
 
 def test_one_request_is_one() -> None:

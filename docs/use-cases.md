@@ -2387,10 +2387,10 @@ not determined:
 - What he removed is a finding until somebody put it back. Pods and Jobs are only listed: a controller makes them anew.
 - Whether the login that he came with still works is a question of its own, asked until you accept it or the account is
   made again.
-- What nobody can follow from an audit log is named one by one: rights that he gave to somebody else (ask again with
-  `--who`), a role that others have, an object for which a controller or a webhook acts, a node that a pod of his took,
-  a port that he opened, hours that the log leaves out. Each has a key for `--accept` once you looked into it. A new
-  deed of the same kind has another key.
+- What nobody can follow from an audit log is named one by one: what is in the pods that he was in, rights that he gave
+  to somebody else (ask again with `--who`), a role that others have, an object for which a controller or a webhook
+  acts, a node that a pod of his took, a port that he opened, hours that the log leaves out. Each has a key for
+  `--accept` once you looked into it. A new deed of the same kind has another key.
 - The log of every API server has to be in it, and at level `Request` at least for pods and workloads: with `Metadata`
   alone it says that it cannot tell which Secrets or node they got.
 - The log is read again for each step, so give a file. No value of a Secret is printed.

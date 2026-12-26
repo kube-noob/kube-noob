@@ -4709,7 +4709,8 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         "--since",
         default="",
         metavar="TIME",
-        help="when he got in: 2026-12-26T00:00:00Z. Without it all that the account did in the log is his",
+        help="when he got in: 2026-12-26T00:00:00Z. Without it all that the account did in the log is his, "
+        "also after it was made again",
     )
     plb.add_argument(
         "-f", "--file", action="append", default=[], help="an export of today: file, directory or '-'; repeat"
