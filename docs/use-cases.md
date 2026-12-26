@@ -2741,8 +2741,8 @@ decided in CI:
   server sets, is not determined. A file written by `kubectl get -o yaml` holds those fields (it has a `uid` and a
   `resourceVersion`) and is read as what the cluster has, except for a Secret and for `metadata.managedFields`.
 - A call the API server would refuse is an error of the rule and no empty list: a version it does not serve, or a
-  label selector with a value no label can have. Two objects of one kind and name in the files make a list that is
-  not determined.
+  label selector with a value no label can have. `tier>1` holds a label to a whole number, as the API server does.
+- Two objects of one kind and name in the files make a list that is not determined.
 
 Every rule has a row with how many objects it looked at, and one that looked at none is named: a rule for a kind that
 nobody has reads like a clean report. What was not read is named too, and is never a clean run: a document that is no
@@ -2763,7 +2763,7 @@ Measured against Kyverno 1.19.2's command line, asked the way the command asks, 
 - made-up rules with conditions, loops, contexts and exceptions: 15,643 pairs, 2,237 more not determined;
 - made-up rules that read ConfigMaps: 2,537 pairs;
 - made-up rules that call the API server, on a Kubernetes 1.35 one, some with addresses and selectors it refuses:
-  2,921 pairs, 298 more not determined.
+  1,710 pairs, 153 more not determined.
 
 The same rules worked out by the expressions alone, also where an admission policy decided, differ nowhere either.
 
