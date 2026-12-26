@@ -51,6 +51,8 @@ _LONGEST = 64_000_000
 _DRAIN = 10.0
 #: How much of what was read is held against the file, to see that it is still the same
 _MARK = 256
+#: How much of a file tells it from another one: enough for the times in its first events, which no client chooses
+_HEAD = 1 << 16
 _REFUSED = 400
 
 
@@ -413,7 +415,7 @@ class Source:
                 new = -1
                 try:
                     new = os.open(self.path, os.O_RDONLY)
-                    between, lost = self._between(mine, os.fstat(new), os.pread(fd, _MARK, 0))
+                    between, lost = self._between(mine, os.fstat(new), os.pread(fd, _HEAD, 0))
                 except OSError as exc:
                     if new >= 0:
                         os.close(new)
@@ -456,7 +458,9 @@ class Source:
         if (now.st_ino, now.st_dev) != (new.st_ino, new.st_dev):
             return None, []
         plain = {x.name for x, _ in around}
-        self.heads.add(head)  # each begins with an event of its own, and its name may be another one's tomorrow
+        self.heads.add(
+            _digest(head)
+        )  # each begins with an event of its own, and its name may be another one's tomorrow
         for x, s in around:
             if (s.st_ino, s.st_dev) in ((old.st_ino, old.st_dev), (new.st_ino, new.st_dev)):
                 continue
@@ -468,9 +472,9 @@ class Source:
             try:
                 if x.suffix == ".gz":
                     with gzip.open(x) as f:
-                        begins = f.read(_MARK)
+                        begins = f.read(_HEAD)
                     packed = packed or begins == head
-                    if begins in self.heads:
+                    if _digest(begins) in self.heads:
                         continue
                     found.append((s.st_mtime_ns, x.name, gzip.open(x)))  # noqa: SIM115 -- `_whole` closes it
                 elif is_packed:
@@ -496,7 +500,7 @@ class Source:
     def _whole(self, f: Any) -> None:
         part = bytearray()
         try:
-            self.heads.add(f.read(_MARK))
+            self.heads.add(_digest(f.read(_HEAD)))
             f.seek(0)
             while not self.quit.is_set() and (piece := f.read(1 << 20)):
                 self.lines(part, piece)
@@ -508,8 +512,8 @@ class Source:
         self.rest(part)
 
 
-def _digest(text: str) -> bytes:
-    return hashlib.sha256(text.encode("utf-8", "replace")).digest()[:16]
+def _digest(what: str | bytes) -> bytes:
+    return hashlib.sha256(what if isinstance(what, bytes) else what.encode("utf-8", "replace")).digest()[:16]
 
 
 def _mark(s: os.stat_result) -> tuple[int, int, int]:

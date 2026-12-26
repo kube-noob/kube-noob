@@ -865,15 +865,15 @@ def test_names_that_logrotate_uses_again_hide_no_file(tmp_path: Path) -> None:
     log.touch()
     p = noob("--log", str(log))
     told(p, "begin")
-    held = tmp_path / "audit.log.1.gz"
 
     def pack(name: str) -> None:
         with log.open("a") as f:
             f.write(live(len(name), name))
         time.sleep(0.02)
-        if held.exists():
-            os.rename(held, tmp_path / f"audit.log.{name}.gz")
-        held.write_bytes(gzip.compress(log.read_bytes()))
+        for n in range(9, 0, -1):
+            if (tmp_path / f"audit.log.{n}.gz").exists():
+                os.rename(tmp_path / f"audit.log.{n}.gz", tmp_path / f"audit.log.{n + 1}.gz")
+        (tmp_path / "audit.log.1.gz").write_bytes(gzip.compress(log.read_bytes()))
         log.unlink()
 
     with log.open("a") as f:
@@ -892,3 +892,22 @@ def test_names_that_logrotate_uses_again_hide_no_file(tmp_path: Path) -> None:
     p.send_signal(signal.SIGTERM)
     end, _ = ended(p)
     assert (end["events"], end["unread"]) == (5, 0)
+
+
+def test_files_that_a_client_makes_begin_alike_are_two(tmp_path: Path) -> None:
+    log = tmp_path / "audit.log"
+    log.touch()
+    p = noob("--log", str(log))
+    told(p, "begin")
+    p.send_signal(signal.SIGSTOP)
+    for n in (1, 2):
+        with log.open("a") as f:
+            f.write('{"kind": "Event", "requestURI": "/' + "a" * 1000 + '", ' + live(7, f"u{n}")[1:])
+        time.sleep(0.02)
+        (tmp_path / f"audit-{n}.log.gz").write_bytes(gzip.compress(log.read_bytes()))
+        log.unlink()
+    log.touch()
+    p.send_signal(signal.SIGCONT)
+    assert [told(p, "fired")["user"] for _ in range(2)] == ["u1", "u2"]
+    p.send_signal(signal.SIGTERM)
+    assert ended(p)[0]["unread"] == 0
