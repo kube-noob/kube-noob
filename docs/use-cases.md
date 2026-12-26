@@ -2236,6 +2236,34 @@ wait in `kube-system`, and on OpenShift in an `openshift-` namespace, are a note
 the cluster already. CI takes such rights on a real cluster as somebody who may only edit the namespace, and holds the tokens called unused
 to the log of a real API server.
 
+**Who used this token, and from where?** Whoever reads a Pod's token can use it from anywhere until it runs out. Since
+Kubernetes 1.32 the audit log gives each token a number, when it is made and with every request that shows it:
+
+```bash
+kube-noob posture tokens -f export.yaml --audit-log audit-1.log --audit-log audit-2.log --every-api-server
+```
+
+```text
+HIGH the token of Pod shop/web was used from 203.0.113.9 (nobody in the files)
+  Token JTI=80351fa5-e0d7-400b-9189-776d6d77fe64 of account shop/web, held by shop/web on node worker-2. 14 from 203.0.113.9 ...
+  fix: Take it for stolen until you know better: delete Pod shop/web, which ends the token, ...
+```
+
+- It finds a Pod's token used from another Pod, another node or an address that is neither; a node's credential used away
+  from the node; tokens somebody made by hand, with who made them; and tokens of the old kind, by their Secret.
+- `--token JTI=...` prints the whole way of one: who made it, and each address it was used from. No token is printed.
+- The address of the Pod's own node counts as the Pod's. Where no Pod of a node is ever seen at its own address, something
+  stands before the API server, and the answer is not determined. An egress gateway that only some Pods use looks like
+  somebody else: accept it once you know it.
+- A Pod that is gone left no address in the export, so what its token did is not determined, except where the nodes'
+  `podCIDRs` say it. Export soon after the log ends: what was asked later than the export is not determined either.
+- Export nodes and Pods with one `kubectl get nodes,pods,...`: the nodes say when that was, and Pods alone do not. Two
+  exports of different times are refused, because whose an address was cannot be told from both.
+- It was held to real clusters of kind (Kubernetes 1.33 and 1.37). OpenShift and the managed clusters were not tried.
+- Give the logs of the kube-apiserver. Behind it, OpenShift's own API server writes the kube-apiserver's address for
+  everybody.
+- It needs the nodes and Pods of the export, and an audit policy that keeps the user's extra fields, which `Metadata` does.
+
 ### What does this node's kubelet really run with?
 
 The benchmark read `/var/lib/kubelet/config.yaml` and was happy. A flag in a systemd file sets the read-only port, a
