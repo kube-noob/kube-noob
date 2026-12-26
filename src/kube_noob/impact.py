@@ -1955,7 +1955,9 @@ class _Model:
         before = sum(1 for v in states.values() if v)
         if deleted:
             if before:
-                self.out.breaks.append(f"{who} is deleted while {_count(before, 'pod')} answer on it")
+                self.out.breaks.append(
+                    f"{who} is deleted while {_count(before, 'pod')} {'answers' if before == 1 else 'answer'} on it"
+                )
                 return True
             return None
         if not before:

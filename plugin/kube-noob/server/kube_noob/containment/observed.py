@@ -66,6 +66,7 @@ MAX_LISTED = 50
 #: The annotation prefix a proposed policy carries its provenance under.
 ANNOTATION = "kube-noob.io/"
 DIRECTIONS = ("egress", "ingress")
+_ANSWER = "only its answer was seen, which may name the port of a Service and not of the pod"
 _SIDE = {"egress": "to", "ingress": "from"}
 _TYPE = {"egress": "Egress", "ingress": "Ingress"}
 #: The protocols a NetworkPolicy port can name.
@@ -121,6 +122,7 @@ class Record:
     at: str
     when: datetime | None
     node: str
+    sport: int | None = None  # the port of the source, which is the server's in a reply
 
 
 @dataclass(frozen=True)
@@ -192,6 +194,12 @@ def _l4(value: Any) -> tuple[str, int | None]:
     return "", None
 
 
+def _source_port(value: Any) -> int | None:
+    held = next((b for b in value.values() if isinstance(b, dict)), {}) if isinstance(value, dict) else {}
+    port = held.get("source_port")
+    return port if isinstance(port, int) and not isinstance(port, bool) and 0 < port < 65536 else None
+
+
 def _record(body: dict[str, Any]) -> Record | Lost | bool | None:
     """A flow, a loss record, None for a record that is no connection (zero events lost), False for a line that is
     not a Hubble record this reader knows."""
@@ -222,6 +230,7 @@ def _record(body: dict[str, Any]) -> Record | Lost | bool | None:
         at=at,
         when=when(at),
         node=node or _text(flow.get("node_name")),
+        sport=_source_port(flow.get("l4")),
     )
 
 
@@ -485,11 +494,20 @@ class Seen:
         return f"{self.peer.shown}, {port}"
 
 
+def _who(e: End) -> tuple[str, str]:
+    """One end of a connection: the pod, whatever address a record gives it, or else the address."""
+    return (e.ns, e.pod) if e.pod else ("", e.ip)
+
+
 def _net(ip: str) -> netpol.IPNet | None:
     try:
         return ipaddress.ip_network(runtime._address(ip), strict=False)
     except ValueError:
         return None
+
+
+def _dicts(value: Any) -> list[dict[str, Any]]:
+    return [x for x in value if isinstance(x, dict)] if isinstance(value, list) else []
 
 
 class _Review:
@@ -508,6 +526,7 @@ class _Review:
         self.namespaces = {
             str(ap._name(d)) for d in docs if d.get("kind") == "Namespace" and isinstance(d.get("metadata"), dict)
         }
+        self._asked: dict[tuple[str, int | None], set[int]] = {}
         self.count: dict[str, int] = {}
         for site in every:
             self.count[site.ref] = self.count.get(site.ref, 0) + 1
@@ -528,6 +547,31 @@ class _Review:
         if len(parts) != 3 or "[" in ref or "#" in ref:
             return None
         return self.inv.workloads.get((parts[1], parts[0].lower(), parts[2]))
+
+    def asked(self, ref: str, port: int | None) -> set[int]:
+        """The ports of a workload's pods behind the Services that are asked at ``port``."""
+        if (ref, port) not in self._asked:
+            me, site = self.endpoint(ref), self.sites.get(ref)
+            out: set[int] = set()
+            boxes = _dicts(site.spec.get("containers")) if site is not None else []
+            names = {p.get("name"): p.get("containerPort") for c in boxes[::-1] for p in _dicts(c.get("ports"))[::-1]
+                     if isinstance(p.get("name"), str)}  # fmt: skip
+            for d in self.docs:
+                want = ap._get(d, "spec", "selector")
+                if me is None or d.get("kind") != "Service" or ap._ns(d) != me.namespace:
+                    continue
+                if not want or not isinstance(want, dict):
+                    continue
+                if any(me.labels.get(str(k)) != str(v) for k, v in want.items()):
+                    continue
+                for p in _dicts(ap._get(d, "spec", "ports")):
+                    if p.get("port") == port:
+                        target = p.get("targetPort") or port
+                        out |= {
+                            x for x in (names.get(target) if isinstance(target, str) else target,) if isinstance(x, int)
+                        }
+            self._asked[ref, port] = out
+        return self._asked[ref, port]
 
     def belongs_lower(self, ns: str, kind: str, name: str) -> bool:
         """Whether the workload the evaluator keys `(ns, kind, name)` is owned by another in the input."""
@@ -1106,9 +1150,14 @@ def compile_documents(
             + (f" in namespace(s) {', '.join(namespaces)}" if namespaces else "")
             + ": the input holds no pod spec there"
         )
-    # Each record goes to the workload at its own end: an egress record is about its source, an ingress record
-    # about its destination, as the node that wrote it saw it.
+    # A forwarded record goes to the workloads at both ends of it. `traffic_direction` does not say whose end it is
+    # about: Cilium 1.19 writes EGRESS for the way there at the client's node and at the server's too, and INGRESS only
+    # for the way back (G675; read off a cluster by scripts/default_deny_kind_test.py). Read as the record's own end, no
+    # workload was ever asked, and a proposal closed what comes in. A drop stays with the end its direction names, whose
+    # policy decided it.
     seen: dict[tuple[str, str], dict[tuple[Peer, str, int | None, str], Seen]] = {}
+    there: set[tuple[Any, Any, str, int | None]] = set()
+    answers: dict[tuple[End, End, str, int | None], Record] = {}
     strange: dict[tuple[str, str], dict[str, int]] = {}
     subjects: dict[tuple[str, str], set[str]] = {}
     unplaced = 0
@@ -1118,23 +1167,26 @@ def compile_documents(
     for n, r in enumerate(rec for log in logs for rec in log.records):
         if not n % 4096:
             limits.check_time("placing the observed flows", evidence=True)
-        owners: set[str] = set()
+        owners: dict[str, set[str]] = {}
+        sides = {"egress": (r.src, r.dst), "ingress": (r.dst, r.src)}
+        decided = r.verdict == "DROPPED" and r.drop in POLICY_DROPS
         if r.direction in DIRECTIONS:
-            subject, other = (r.src, r.dst) if r.direction == "egress" else (r.dst, r.src)
-            if subject.pod and subject.ns:
-                owners = review.of_pod(subject.ns, subject.pod) & reviewed_refs
+            for direction, (subject, _) in sides.items():
+                if not (subject.pod and subject.ns):
+                    continue
+                refs = review.of_pod(subject.ns, subject.pod) & reviewed_refs
                 if r.verdict == "FORWARDED":
                     # Only a forwarded record shows the source exports what this comparison reads (rt35 H1).
                     subjects.setdefault((subject.ns, subject.pod), set()).add(r.node)
                 if (subject.ns, subject.pod) not in review.w._pods:
                     # A pod of the workload that the input does not hold: where it ran is not known (rt35 H3).
-                    for ref in owners:
+                    for ref in refs:
                         ghosts.setdefault(ref, set()).add(f"{subject.ns}/{subject.pod}")
+                if refs and (not decided or direction == r.direction):
+                    owners[direction] = refs
         else:
             # A record with no direction this reader knows: held against every reviewed workload at either end.
-            for end in (r.src, r.dst):
-                owners |= review.of_pod(end.ns, end.pod) & reviewed_refs
-            for ref in owners:
+            for ref in {x for end in (r.src, r.dst) for x in review.of_pod(end.ns, end.pod) & reviewed_refs}:
                 for direction in DIRECTIONS:
                     bucket = strange.setdefault((ref, direction), {})
                     what = f"a record with no traffic direction ({r.verdict.lower()})"
@@ -1143,23 +1195,48 @@ def compile_documents(
         if not owners:
             unplaced += 1
             continue
-        if r.reply or r.verdict in _NOT_A_VERDICT:
-            continue  # the other end's connection, or a trace point: the record still shows the source was watching
-        peer = review.peer(other, r.direction)
-        for ref in owners:
-            key = (ref, r.direction)
-            if peer.kind == "own-node":
-                own_node[key] = own_node.get(key, 0) + 1
-                continue
-            if r.verdict == "DROPPED":
-                state = "denied" if r.drop in POLICY_DROPS else f"dropped:{r.drop or 'no reason given'}"
-            elif r.verdict == "FORWARDED":
-                state = "forwarded"
-            else:
-                state = f"verdict:{r.verdict}"
-            tally = seen.setdefault(key, {}).setdefault((peer, r.proto, r.port, state), Seen(peer, r.proto, r.port))
-            tally.count += 1
-            tally.last = max(tally.last, r.at)
+        if r.verdict in _NOT_A_VERDICT:
+            continue  # a trace point: the record still shows the source was watching
+        if r.reply:
+            if r.verdict == "FORWARDED":
+                answers.setdefault((r.dst, r.src, r.proto, r.sport), r)
+            continue
+        there.add((_who(r.src), _who(r.dst), r.proto, r.port))
+        if r.verdict == "DROPPED":
+            state = "denied" if r.drop in POLICY_DROPS else f"dropped:{r.drop or 'no reason given'}"
+        elif r.verdict == "FORWARDED":
+            state = "forwarded"
+        else:
+            state = f"verdict:{r.verdict}"
+        for direction, refs in owners.items():
+            peer = review.peer(sides[direction][1], direction)
+            for ref in refs:
+                key = (ref, direction)
+                if peer.kind == "own-node":
+                    own_node[key] = own_node.get(key, 0) + 1
+                    continue
+                tally = seen.setdefault(key, {}).setdefault((peer, r.proto, r.port, state), Seen(peer, r.proto, r.port))
+                tally.count += 1
+                tally.last = max(tally.last, r.at)
+    # The way back alone is a connection too. It names the port of the Service where one was asked, so which port of
+    # the pod it was is not said, and nothing is tightened for its two ends.
+    for n, ((client, server, proto, port), r) in enumerate(answers.items()):
+        if not n % 256:
+            limits.check_time("placing the observed flows", evidence=True)
+        refs = review.of_pod(server.ns, server.pod)
+        if any(
+            (_who(client), _who(server), proto, p) in there
+            for p in {port, *(x for ref in refs for x in review.asked(ref, port))}
+        ):
+            continue
+        for direction, own, other in (("egress", client, server), ("ingress", server, client)):
+            peer = review.peer(other, direction)
+            for ref in review.of_pod(own.ns, own.pod) & reviewed_refs if peer.kind != "own-node" else ():
+                tally = seen.setdefault((ref, direction), {}).setdefault(
+                    (peer, proto, port, f"verdict:{_ANSWER}"), Seen(peer, proto, port)
+                )
+                tally.count += 1
+                tally.last = max(tally.last, r.at)
     workloads: list[dict[str, Any]] = []
     refused: list[dict[str, str]] = []
     proposals: list[dict[str, Any]] = []
@@ -1189,6 +1266,7 @@ def compile_documents(
             denied: list[str] = []
             unexplained: list[dict[str, str]] = []
             otherwise: dict[str, int] = {}
+            meant: list[str] = []  # dropped for a reason that is no policy's, and never seen to pass
             keep: list[Seen] = []
             for (peer, _proto, _port, state), s in sorted(
                 seen.get((ref, direction), {}).items(), key=lambda kv: (kv[1].shown, kv[0][3])
@@ -1233,10 +1311,12 @@ def compile_documents(
                 elif state.startswith("dropped:"):
                     reason = state.partition(":")[2]
                     otherwise[reason] = otherwise.get(reason, 0) + s.count
+                    if (peer, _proto, _port, "forwarded") not in seen[ref, direction]:
+                        meant.append(shown)
                 else:
-                    unexplained.append(
-                        {"connection": shown, "why": f"a verdict this does not read ({state.partition(':')[2]})"}
-                    )
+                    what = state.partition(":")[2]
+                    why = "" if what == _ANSWER else "a verdict this does not read "
+                    unexplained.append({"connection": shown, "why": f"{why}({what})" if why else what})
             for what, count in sorted(strange.get((ref, direction), {}).items()):
                 unexplained.append({"connection": what, "why": f"{count} record(s) cannot be placed in a direction"})
             used_rows, never_rows, dns_unseen = [], [], []
@@ -1292,6 +1372,11 @@ def compile_documents(
             block["droppedOtherwise"] = dict(sorted(otherwise.items()))
             block["fromOwnNode"] = own_node.get((ref, direction), 0)
             directions[direction] = block
+            if meant:
+                blocked.append(
+                    f"{len(meant)} {direction} connection(s) were dropped for a reason that is no policy's and never "
+                    f"passed ({meant[0]}): a policy that keeps what passed would close them"
+                )
             if unexplained:
                 blocked.append(
                     f"{len(unexplained)} {direction} connection(s) observed and not explained: a policy that keeps "

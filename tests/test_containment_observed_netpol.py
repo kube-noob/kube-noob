@@ -782,8 +782,69 @@ def test_sarif_an_unwitnessed_window_is_an_error_and_no_never_seen_result(tmp_pa
 
 def test_sarif_an_unexplained_connection_is_an_error(tmp_path: Path) -> None:
     rc, doc = _sarif(tmp_path, [*WIDE_TRAFFIC, flow(WEB, API, 7000, "egress")])
-    (bad,) = [r for r in doc["runs"][0]["results"] if r["ruleId"] == export.UNEXPLAINED_RULE]
-    assert rc == 5 and (bad["level"], bad["properties"]["classification"]) == ("error", export.EVIDENCE_GAP)
+    bad = [r for r in doc["runs"][0]["results"] if r["ruleId"] == export.UNEXPLAINED_RULE]
+    assert rc == 5 and len(bad) == 2  # neither the way out of the one nor the way into the other is allowed
+    assert {(b["level"], b["properties"]["classification"]) for b in bad} == {("error", export.EVIDENCE_GAP)}
+
+
+def answer(server: dict[str, Any], client: dict[str, Any], port: int, at: str = MID) -> str:
+    l4 = {"TCP": {"source_port": port, "destination_port": 40000}}
+    ips = {"src_ip": "10.0.0.9", "dst_ip": "10.0.0.5"}
+    return flow(server, client, 40000, "ingress", at, is_reply=True, l4=l4, **ips)
+
+
+def test_a_connection_is_asked_at_both_ends_of_it() -> None:
+    """The records of a real cluster (Cilium 1.19, G675): the way there is EGRESS at the node of the server as well, and
+    INGRESS is the way back. Read by the direction alone nobody was ever seen asking, and what comes in was closed."""
+
+    def real(at: str) -> list[str]:
+        way_there = flow(WEB, API, 8080, "egress", at)
+        way_back = answer(API, WEB, 8080, at)
+        return [way_there, way_there, way_back, way_back]  # one of each from the node of either end
+
+    lines = [*background(), *(x for at in (BEFORE, MID, AFTER) for x in real(at))]
+    doc = compiled(cluster(), lines)
+    ingress = of(doc, "api")["proposal"]["policy"]["spec"]["ingress"]
+    assert [r["ports"] for r in ingress] == [[{"protocol": "TCP", "port": 8080}]]
+    assert ingress[0]["from"][0]["podSelector"] == {"matchLabels": {"app": "web"}}
+    assert of(doc, "web")["proposal"]["policy"]["spec"]["ingress"] == []
+    assert not of(doc, "api")["directions"]["ingress"]["observedUnexplained"]
+
+
+@pytest.mark.parametrize("line", [
+    answer(API, WEB, 9187),
+    flow(WEB, API, 9187, "egress", verdict="REDIRECTED"),
+    flow(WEB, API, 9187, "egress", verdict="AUDIT"),
+    flow(WEB, API, 9187, "egress", verdict="DROPPED", drop_reason_desc="CT_MAP_INSERTION_FAILED"),
+])  # fmt: skip
+def test_what_was_not_plainly_forwarded_is_not_lost_at_the_server(line: str) -> None:
+    """Every record of the way there names the client's direction, so the server's side has to be asked as well."""
+    row = of(compiled(cluster(), [*bracket(), line]), "api")
+    inward = row["directions"]["ingress"]
+    if "CT_MAP" in line:
+        assert inward["droppedOtherwise"] == {"CT_MAP_INSERTION_FAILED": 1}
+        assert "a reason that is no policy's" in str(row["proposal"]["reasons"])
+    else:
+        assert "9187" in str(inward["observedUnexplained"])
+    assert row["proposal"]["state"] == "not-proposed"
+
+
+def test_an_answer_that_names_the_port_of_the_service() -> None:
+    svc = {"apiVersion": "v1", "kind": "Service", "metadata": {"name": "api", "namespace": "shop"},
+           "spec": {"selector": {"app": "api"}, "ports": [{"port": 80, "targetPort": 8080}]}}  # fmt: skip
+    back = json.loads(answer(API, WEB, 80))
+    back["flow"]["IP"]["source"] = "10.96.0.7"  # whatever address it gives, it is the pod
+    for docs, blocked in ((cluster(), True), ([*cluster(), svc], False)):
+        row = of(compiled(docs, [*bracket(), json.dumps(back)]), "api")
+        assert bool(row["directions"]["ingress"]["observedUnexplained"]) is blocked
+    for ports in (5, [5], [{"port": 80, "targetPort": [1]}]):
+        assert compiled([*cluster(), {**svc, "spec": {**svc["spec"], "ports": ports}}], [*bracket(), json.dumps(back)])
+
+
+def test_a_drop_stays_with_the_end_whose_policy_made_it() -> None:
+    dropped = flow(WEB, API, 9999, "egress", verdict="DROPPED", drop_reason_desc="POLICY_DENIED")
+    doc = wide([*WIDE_TRAFFIC, dropped])
+    assert "9999" not in str(of(doc, "api")["directions"]["ingress"]) and "9999" in str(of(doc, "web")["directions"])
 
 
 def test_nanosecond_times_and_a_byte_order_mark_are_read() -> None:
