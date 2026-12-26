@@ -326,6 +326,11 @@ def cut(lines: list[str], start: datetime, end: datetime) -> list[tuple[str, Obj
     return [(x, o) for x, o in held if start.timestamp() - QUIET <= _at(o).timestamp() <= end.timestamp() + QUIET]
 
 
+def _given(text: str) -> str:
+    items = json.loads(text)["items"] if text else []
+    return "".join(f"   # {o['kind']} {o['metadata']['name']}" for o in items)
+
+
 def write(out: Path, name: str, lines: list[str]) -> Obj:
     raw = "".join(f"{x}\n" for x in lines).encode()
     held = io.BytesIO()
@@ -383,10 +388,11 @@ def main() -> int:
         for one, start, end in times:
             held = cut(lines, start, end)
             his = [o["auditID"] for _, o in held if one.get("who") and o["user"].get("username") == one["who"]
+                   and not o.get("userAgent", "").startswith("kube-probe/")
                    and start.timestamp() - 0.5 <= _at(o).timestamp() <= end.timestamp() + 0.5]  # fmt: skip
             if one.get("who") and not his:
                 problems.append(f"{one['id']}: no request of {one['who']} is in the log")
-            words = [" ".join(["kubectl", *w]) for _, w, _ in one.get("steps", [])]
+            words = [" ".join(["kubectl", *w]) + _given(text) for _, w, text in one.get("steps", [])]
             words += [f"curl -k https://SERVER{p}" for p in one.get("curl", [])]
             words += [" ".join(["kubectl", *one["forward"][1]])] if "forward" in one else []
             index.append({"id": one["id"], "title": one["title"], "techniques": one["techniques"], "commands": words,
