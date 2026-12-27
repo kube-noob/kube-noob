@@ -175,6 +175,8 @@ def _locate(report: dict[str, Any], sources: Sequence[tuple[str, int]]) -> None:
     file it was in, and against no path at all. A finding with no line keeps none, and with several files and
     no line nothing is claimed about which file it was in (G251).
     """
+    from kube_noob.gate import local_message
+
     if not sources:
         return
     for key in ("findings", "excepted", "notAudited"):
@@ -189,6 +191,8 @@ def _locate(report: dict[str, Any], sources: Sequence[tuple[str, int]]) -> None:
             path, start = next((p, s) for p, s in reversed(sources) if s <= line)
             f["file"] = path
             f["line"] = line - start + 1
+            if isinstance(f.get("message"), str):
+                f["message"] = local_message(f["message"], line, f["line"])
 
 
 def _partial_input(a: argparse.Namespace) -> bool:
@@ -2333,6 +2337,8 @@ def _one_file_each(parser: argparse.ArgumentParser) -> None:
 START_HERE = """`kube-noob --help-all` lists every command.
 
 start here (offline: nothing is run in a cluster, nothing is sent):
+  what is wrong in this folder, and what to do next
+    kube-noob start
   try it on the bundled examples
     kube-noob demo --list
   check a change before it is applied
@@ -2355,7 +2361,7 @@ more."""
 
 
 #: What `kube-noob --help` lists; `--help-all` lists every command (G611). A list of 55 hides the few a person needs.
-FIRST_COMMANDS = ("verify", "plan", "prove", "hook", "audit", "gate", "fix", "insight", "doctor")
+FIRST_COMMANDS = ("start", "verify", "plan", "prove", "hook", "audit", "gate", "fix", "insight", "doctor")
 
 
 class _HelpAll(argparse.Action):
@@ -3530,6 +3536,20 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
     kis.add_argument("--platform", choices=PLATFORMS, default="openshift")
     kis.add_argument("--version", dest="pversion", help="your OpenShift version, e.g. 4.20.8")
     kis.add_argument("--limit", type=int, default=3)
+
+    stt = sub.add_parser(
+        "start",
+        help="What is wrong in this folder, and what to run next: one screen, nothing changed",
+        description="Look at the folder of a project and say what to fix first. It reads the manifests and the "
+        "Containerfiles in it with the rules of `gate`, shows the three findings to look at first, names what it did "
+        "not look at (a chart, a kustomization, a file it cannot read) with the command that does, and says what to "
+        "run next. Offline: it starts no program, writes nothing and asks no cluster. Exit codes: 0 nothing at high "
+        "or above and everything was read, 1 a finding at high or above, 2 a usage error, 4 refused, 5 something was "
+        "not looked at. Example: kube-noob start",
+    )
+    stt.add_argument("folder", nargs="?", default=".", metavar="FOLDER", help="the project (default: this folder)")
+    stt.add_argument("--platform", choices=PLATFORMS, help="default: openshift when an object of it is there")
+    stt.add_argument("--version", dest="pversion", help="the version of the cluster, e.g. 1.33 or 4.20")
 
     wdr = sub.add_parser(
         "withdrawn",
@@ -6608,6 +6628,9 @@ def _dispatch(a: argparse.Namespace, s: Settings) -> int:
 
     if a.cmd == "withdrawn":
         return _withdrawn(a, fmt)
+
+    if a.cmd == "start":
+        return _start(a, s, fmt)
 
     if a.cmd == "insight":
         from kube_noob import insight as insight_mod
@@ -10757,6 +10780,22 @@ def _follow(a: argparse.Namespace, held: Any, given: dict[str, str], unused: set
     follower = follow.Follower(held, say, time.monotonic, wall, a.again, a.silence, given)
     follower.say(first)
     return follow.run(follower, source, ending)
+
+
+def _start(a: argparse.Namespace, s: Settings, fmt: str) -> int:
+    """`kube-noob start` (G688)."""
+    from kube_noob import gate, start
+
+    folder = Path(a.folder)
+    if not folder.is_dir():
+        raise ConfigError(f"{a.folder}: not a folder; for one file, kube-noob audit -f FILE")
+    platform = a.platform or (s.default_platform if s.default_platform != "kubernetes" else None)
+    try:
+        report = start.report(folder, platform=platform, version=a.pversion)
+    except gate.GateError as exc:
+        raise ConfigError(str(exc)) from exc
+    _tprint(start.text(report)) if a.format == "text" else _emit(report, fmt)
+    return start.exit_code(report)
 
 
 def _posture_incidents(a: argparse.Namespace, fmt: str) -> int:

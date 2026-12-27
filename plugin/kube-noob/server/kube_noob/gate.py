@@ -17,6 +17,7 @@ import hashlib
 import os
 import re
 import shlex
+from collections.abc import Callable
 from dataclasses import dataclass
 from dataclasses import replace as _replace
 from pathlib import Path
@@ -249,7 +250,11 @@ def _unresolved_uri(path: Path) -> str:
 
 
 def walk(
-    root: Path, also: tuple[Path, ...] = (), *, any_dangling: bool = False
+    root: Path,
+    also: tuple[Path, ...] = (),
+    *,
+    any_dangling: bool = False,
+    enter: Callable[[Path], bool] | None = None,
 ) -> tuple[list[Path], list[tuple[Path, str]]]:
     """Every file under ``root`` in sorted order, and every entry the walk could not go into, with the reason.
 
@@ -284,6 +289,9 @@ def walk(
     real name, so it is not a gap -- which is what makes the remedy in the message work: `gate -f k8s -f base`
     for `k8s/base -> ../base`.
 
+    ``enter``: asked about every directory before the walk goes in, in sorted order; one it refuses is left out, and
+    the caller says so. Only `start` gives one (G688): it looks at a whole checkout, and a verdict is not its answer.
+
     Every gap's reason starts with `NOT_OPENED_PREFIX`, which forbids a verdict (`SKIP_REASONS`).
     """
     files: list[Path] = []
@@ -302,6 +310,8 @@ def walk(
         )
 
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False, onerror=unlisted):
+        if enter is not None:
+            dirnames[:] = [n for n in sorted(dirnames) if Path(dirpath, n).is_symlink() or enter(Path(dirpath, n))]
         for name in dirnames:
             entry = Path(dirpath, name)
             if entry.is_symlink() and not any(_resolves_inside(entry, r) for r in (real_root, *read_elsewhere)):
@@ -628,6 +638,13 @@ def _where(sources: list[Source], line: int | None, chart_path: str | None) -> t
     return sources[-1].uri, None
 
 
+def local_message(message: str, line: int | None, local: int | None) -> str:
+    """The message with the line of the file in it, where it says the line of all the files read as one (KN-V018)."""
+    if line is None or local is None:
+        return message
+    return message.replace(f"(second occurrence on line {line})", f"(second occurrence on line {local})")
+
+
 def _template_for(text: str, line: int, chart_path: str) -> str | None:
     """The chart template a rendered line came from (``helm template`` writes ``# Source: <chart>/<path>``)."""
     source = None
@@ -840,7 +857,7 @@ def run(
                 "ruleId": f.rule_id,
                 "title": f.title,
                 "severity": f.severity.name.lower(),
-                "message": f.message,
+                "message": local_message(f.message, f.line, line),
                 "resource": f.resource,
                 "path": f.path,
                 "uri": uri,

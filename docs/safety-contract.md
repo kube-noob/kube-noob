@@ -458,6 +458,8 @@ Where it is applied (found in the code):
 - `kube_noob/sources/db_bundle.py` `build` calls `sanitize.loads_bounded`
 - `kube_noob/sources/jira.py` `insights_markdown` calls `sanitize.visible_lines`
 - `kube_noob/sources/jira.py` `load_state` calls `sanitize.loads_bounded`
+- `kube_noob/start.py` `_documents` calls `sanitize.safe_load_all_bounded`
+- `kube_noob/start.py` `_word` calls `sanitize.one_line`
 - `kube_noob/ticket_changes.py` `sync_state` calls `sanitize.loads_bounded`
 - `kube_noob/tickets.py` `_clip` calls `sanitize.visible`
 - `kube_noob/tickets.py` `_ticket_shards` calls `sanitize.loads_bounded`
