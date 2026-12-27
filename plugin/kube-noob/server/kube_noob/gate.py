@@ -17,6 +17,7 @@ import hashlib
 import os
 import re
 import shlex
+from collections.abc import Callable
 from dataclasses import dataclass
 from dataclasses import replace as _replace
 from pathlib import Path
@@ -36,7 +37,7 @@ from kube_noob.audit.model import (
     open_unread,
     unread_rows,
 )
-from kube_noob.yamlio import json_document, load_documents
+from kube_noob.yamlio import is_list_kind, json_document, load_documents
 
 MAX_FILES = 2_000
 #: Bytes of manifest text in all the files of one run: the command line's limit (`kube_noob.limits`).
@@ -85,6 +86,7 @@ NEAR_MISS_PREFIX = "a Kubernetes manifest whose key "
 #: A candidate manifest the walk did not open. The sentence names the rule that excluded it and what to
 #: pass instead, because the fix is the caller's: name the file, or point `-f` at the directory that holds it.
 NOT_OPENED_PREFIX = "not opened by the directory walk"
+OUT_OF_REACH = f"{NOT_OPENED_PREFIX}: it cannot be looked at"
 #: Every reason `_classify` gives for not auditing a YAML file found in a directory walk, and whether that reason
 #: forbids a verdict. A reason that forbids one makes the gate fail, report `incomplete`, and exit 5: the walk
 #: declined to read the file, which is neither a policy violation (1) nor a clean result (0). A reason that does
@@ -248,8 +250,25 @@ def _unresolved_uri(path: Path) -> str:
     return _uri(path.parent) + "/" + path.name if _uri(path.parent) != "." else path.name
 
 
+def _out_of_reach(entry: Path) -> str | None:
+    """Why nobody can say what an entry is: its folder may be listed and not entered, or it is gone by now. A link
+    that points at nothing is not one of these."""
+    try:
+        entry.lstat()
+        entry.stat()
+    except PermissionError as exc:
+        return exc.__class__.__name__
+    except OSError as exc:
+        return None if entry.is_symlink() else exc.__class__.__name__
+    return None
+
+
 def walk(
-    root: Path, also: tuple[Path, ...] = (), *, any_dangling: bool = False
+    root: Path,
+    also: tuple[Path, ...] = (),
+    *,
+    any_dangling: bool = False,
+    enter: Callable[[Path], bool] | None = None,
 ) -> tuple[list[Path], list[tuple[Path, str]]]:
     """Every file under ``root`` in sorted order, and every entry the walk could not go into, with the reason.
 
@@ -284,6 +303,10 @@ def walk(
     real name, so it is not a gap -- which is what makes the remedy in the message work: `gate -f k8s -f base`
     for `k8s/base -> ../base`.
 
+    ``enter``: asked about every directory, and every link to one, before the walk goes in, in sorted order. One it
+    refuses is left out, and the caller says so. Only `start` gives one (G688): it looks at a whole checkout, and a
+    verdict is not its answer.
+
     Every gap's reason starts with `NOT_OPENED_PREFIX`, which forbids a verdict (`SKIP_REASONS`).
     """
     files: list[Path] = []
@@ -302,6 +325,14 @@ def walk(
         )
 
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False, onerror=unlisted):
+        for names in (dirnames, filenames):
+            for name in list(names):
+                entry = Path(dirpath, name)
+                if (why := _out_of_reach(entry)) is not None:
+                    names.remove(name)
+                    gaps.append((entry, f"{OUT_OF_REACH} ({why}), so it was not read"))
+        if enter is not None:
+            dirnames[:] = [n for n in sorted(dirnames) if enter(Path(dirpath, n))]
         for name in dirnames:
             entry = Path(dirpath, name)
             if entry.is_symlink() and not any(_resolves_inside(entry, r) for r in (real_root, *read_elsewhere)):
@@ -381,7 +412,9 @@ def _classify(path: Path | None, text: str) -> str | None:
         return str(exc)
     except (yaml.YAMLError, RecursionError):
         return None  # audited, so the parse error is reported
-    if not any(isinstance(d, dict) and "apiVersion" in d and "kind" in d for d in docs):
+    # A list that does not say its own version holds objects that do, and the reader opens it (G688).
+    listed = [i for d in docs if is_list_kind(d) and isinstance(d.get("items"), list) for i in d["items"]]
+    if not any(isinstance(d, dict) and "apiVersion" in d and "kind" in d for d in [*docs, *listed]):
         # A key that differs from `apiVersion` or `kind` only in shape is a typo in a manifest, not a file that is
         # no manifest: the two answers shared one sentence and one exit code, so `apiversion: v1` on a privileged
         # pod read exactly like a CI workflow and the gate passed (G325). The document is NOT normalised and
@@ -560,7 +593,12 @@ def collect(paths: list[str], read: Any) -> list[Source]:
                 for f in every:
                     hidden = any(part.startswith(".") for part in f.relative_to(p).parts)  # .git, .github, ..data
                     if f.suffix in {".yaml", ".yml"} and not hidden:
-                        text = f.read_text(encoding="utf-8", errors="replace")
+                        try:
+                            text = f.read_text(encoding="utf-8", errors="replace")
+                        except OSError as exc:
+                            shut = f"{NOT_OPENED_PREFIX}: it cannot be opened ({exc.__class__.__name__})"
+                            items.append((_uri(f), "", shut))
+                            continue
                         items.append((_uri(f), text, _classify(f, text)))
                         continue
                     # Everything else the walk leaves alone, and a file it left alone is recorded only if it is
@@ -606,7 +644,8 @@ def _combine(sources: list[Source]) -> str:
     parts: list[str] = []
     line = 1
     for s in sources:
-        text = s.text if s.text.endswith("\n") else s.text + "\n"
+        text = sanitize.unmarked(s.text)
+        text = text if text.endswith("\n") else text + "\n"
         s.start, s.lines = line, text.count("\n")
         parts.append(text)
         line += s.lines + 1  # the separator line
@@ -626,6 +665,13 @@ def _where(sources: list[Source], line: int | None, chart_path: str | None) -> t
                     return tpl, None
             return s.uri, local
     return sources[-1].uri, None
+
+
+def local_message(message: str, line: int | None, local: int | None) -> str:
+    """The message with the line of the file in it, where it says the line of all the files read as one (KN-V018)."""
+    if line is None or local is None:
+        return message
+    return message.replace(f"(second occurrence on line {line})", f"(second occurrence on line {local})")
 
 
 def _template_for(text: str, line: int, chart_path: str) -> str | None:
@@ -840,7 +886,7 @@ def run(
                 "ruleId": f.rule_id,
                 "title": f.title,
                 "severity": f.severity.name.lower(),
-                "message": f.message,
+                "message": local_message(f.message, f.line, line),
                 "resource": f.resource,
                 "path": f.path,
                 "uri": uri,

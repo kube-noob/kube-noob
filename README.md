@@ -61,8 +61,8 @@ protocol for designs; [runtime containment](docs/runtime-security.md). All of it
 brew tap kube-noob/kube-noob https://github.com/kube-noob/kube-noob
 brew trust --formula kube-noob/kube-noob/kube-noob
 brew install kube-noob
+cd your-project && kube-noob start
 kube-noob demo --list
-kube-noob audit -f your-manifests/
 kube-noob doctor
 ```
 
