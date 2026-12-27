@@ -197,19 +197,28 @@ def test_an_openshift_project_is_read_as_one_unless_told_otherwise(
     assert out["platform"] == "kubernetes" and "platformFrom" not in out
 
 
-def test_a_folder_that_is_too_large_says_where_it_stopped(
+def test_what_there_is_no_room_for_is_named_and_the_smaller_is_read(
     folder: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(inside, "MAX_MANIFESTS", 2)
-    _write(folder, {f"m{n}.yaml": QUIET.replace("settings", f"s{n}") for n in range(4)})
+    monkeypatch.setattr(inside, "MAX_TEXT", 2_000)
+    large = QUIET.replace("fast", "x" * 1_500)
+    _write(folder, {"a.yaml": large, "b.yaml": large.replace("settings", "b"), "web.yaml": _web()})
     rc, out = _run(capsys)
-    assert rc == 5 and out["manifests"] == 2 and "m2.yaml" in str(out["stopped"])
-    assert not any(" -f " in c for c in _commands(out))
+    assert rc == 1 and out["first"][0]["file"] == "web.yaml"  # type: ignore[index]
+    assert [r["path"] for r in out["notLookedAt"]] == ["b.yaml"]  # type: ignore[attr-defined]
+    monkeypatch.setattr(inside, "MAX_MANIFESTS", 1)
+    _, out = _run(capsys)
+    assert [r["path"] for r in out["notLookedAt"]] == ["b.yaml", "web.yaml"]  # type: ignore[attr-defined]
+
+
+def test_too_many_folders_are_not_entered_and_that_is_said(
+    folder: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.setattr(inside, "MAX_DIRECTORIES", 1)
     _write(folder, {"a/x.yaml": QUIET, "b/x.yaml": QUIET})
-    monkeypatch.setattr(inside, "MAX_MANIFESTS", 50)
     rc, out = _run(capsys)
-    assert rc == 5 and "folders" in str(out["stopped"])
+    assert rc == 5 and out["manifests"] == 1 and "folders" in str(out["stopped"])
+    assert not any(" -f " in c for c in _commands(out))
 
 
 def test_a_link_out_of_the_folder_is_not_followed(
@@ -443,14 +452,19 @@ def test_a_folder_that_may_be_listed_and_not_entered_is_named(
     assert "cannot be looked at" in json.loads(capsys.readouterr().out)["skipped"][0]["why"]
 
 
-def test_files_that_are_too_much_together_are_judged_in_parts(folder: Path, capsys: pytest.CaptureFixture[str]) -> None:
+def test_files_that_are_too_much_together_take_no_answer_away(
+    folder: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
     ten = ", ".join(["*a"] * 10)
     knot = "apiVersion: v1\nkind: ConfigMap\nmetadata: {{name: k{n}}}\nx: &a [1, 2, 3, 4, 5, 6, 7, 8, 9, 0]\n"
     knot += f"y: &b [{ten}]\nz: &c [{ten.replace('a', 'b')}]\nw: [{', '.join(['*c'] * 100)}]\n"
-    _write(folder, {"web.yaml": BAD, **{f"k{n}.yaml": knot.format(n=n) for n in range(6)}})
+    _write(folder, {"web.yaml": BAD, **{f"z{n}.yaml": knot.format(n=n) for n in range(5)}})
+    asked = _run(capsys)[1]
+    assert [r["path"] for r in asked["notLookedAt"]] == ["z3.yaml", "z4.yaml"]  # type: ignore[attr-defined]
+    monkeypatch.setattr(inside, "MAX_NODES", 10_000_000)
     rc, out = _run(capsys)
-    assert rc == 1 and out["first"][0]["ruleId"] == "KN-S001"  # type: ignore[index]
-    assert "in parts" in str(out["stopped"])
+    assert rc == 1 and "in parts" in str(out["stopped"])
+    assert out["counts"]["critical"] == asked["counts"]["critical"]  # type: ignore[index]
 
 
 def test_a_list_with_nothing_in_it_takes_nothing_away(folder: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -462,10 +476,12 @@ def test_a_list_with_nothing_in_it_takes_nothing_away(folder: Path, capsys: pyte
 def test_what_is_read_as_yaml_is_bounded_whatever_it_is(
     folder: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    read = []
+    real = inside.load_documents
+    monkeypatch.setattr(inside, "load_documents", lambda text: (read.append(text), real(text))[1])  # type: ignore[func-returns-value]
     monkeypatch.setattr(inside, "MAX_TEXT", 1_000)
     _write(folder, {f"v{n}.yaml": f'a: "\\n{"x" * 400}"\n' for n in range(5)})
-    rc, out = _run(capsys)
-    assert rc == 5 and "v2.yaml" in str(out["stopped"])
+    assert _run(capsys)[0] == 5 and len(read) == 2
 
 
 def test_a_dashboard_in_json_is_not_read_as_yaml(
@@ -554,3 +570,142 @@ def test_a_field_of_the_wrong_type_is_no_crash(
     _write(folder, {"p.yaml": lines, "web.yaml": BAD, "k/kustomization.yaml": kustomization})
     rc, out = _run(capsys)
     assert rc == 1 and out["first"][0]["ruleId"] == "KN-S001"  # type: ignore[index]
+
+
+@pytest.mark.parametrize(
+    "items",
+    [
+        "[{kind: Pod, metadata: {name: p, namespace: n}, "
+        "spec: {containers: [{name: a, image: x, securityContext: {privileged: true}}]}}]",
+        "[{metadata: {name: p}}]",
+        "[null, 1]",
+        "[{apiVersion: v1, kind: List, items: [{kind: Pod}]}]",
+    ],
+)
+def test_a_list_is_read_as_the_gate_reads_it(folder: Path, capsys: pytest.CaptureFixture[str], items: str) -> None:
+    _write(folder, {"l.yaml": f"apiVersion: v1\nkind: List\nitems: {items}\n", "settings.yaml": QUIET})
+    rc, out = _run(capsys)
+    assert rc != 0
+    said = cli.main(["gate", "-f", "."])
+    capsys.readouterr()
+    assert said != 0 and (rc == 1) == ("privileged" in items)
+
+
+@pytest.mark.parametrize(
+    "files",
+    [
+        {"o/kustomization.yaml": "patches: [{path: ../k/web.yaml}]\n"},
+        {"k/kustomization.yaml": "resources: [web.yaml]\npatches: [{path: web.yaml}]\n"},
+        {
+            "o/kustomization.yaml": "resources: [../k/web.yaml]\n",
+            "k/kustomization.yaml": "patches: [{path: web.yaml}]\n",
+        },
+    ],
+)
+def test_an_object_is_not_hidden_by_calling_it_a_patch(
+    folder: Path, capsys: pytest.CaptureFixture[str], files: dict[str, str]
+) -> None:
+    _write(folder, {"k/web.yaml": BAD, **files})
+    rc, out = _run(capsys)
+    assert rc == 1 and out["first"][0]["file"] == "k/web.yaml"  # type: ignore[index]
+
+
+def test_what_was_left_out_as_a_patch_is_named(folder: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    _write(folder, {"k/kustomization.yaml": "patches: [{path: web.yaml}]\n", "k/web.yaml": BAD})
+    rc, out = _run(capsys)
+    assert rc == 5 and out["patches"] == ["k/web.yaml"]
+    cli.main(["start"])
+    assert "are none: k/web.yaml" in capsys.readouterr().out
+
+
+def test_a_second_name_that_is_a_part_of_something_hides_nothing(
+    folder: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _write(folder, {"z/web.yaml": BAD, "c/Chart.yaml": "", "c/templates/x": ""})
+    _write(folder, {"a/kustomization.yaml": "patches: [{path: p.yaml}]"})
+    (folder / "c/templates/w.yaml").symlink_to("../../z/web.yaml")
+    (folder / "a/p.yaml").symlink_to("../z/web.yaml")
+    rc, out = _run(capsys)
+    assert rc == 1 and out["first"][0]["file"] == "z/web.yaml"  # type: ignore[index]
+
+
+@pytest.mark.parametrize(("link", "to"), [("b.yaml", "a.yaml"), ("b.yml", "a.yaml"), ("prod/b.yaml", "../a.yaml")])
+def test_the_gate_command_does_not_read_a_file_twice(
+    folder: Path, capsys: pytest.CaptureFixture[str], link: str, to: str
+) -> None:
+    _write(folder, {"a.yaml": QUIET, "prod/c.yaml": QUIET.replace("settings", "c")})
+    (folder / link).symlink_to(to)
+    rc, out = _run(capsys)
+    assert rc == 0 and _gate(capsys, out)["passed"]
+
+
+@pytest.mark.parametrize(
+    ("name", "text"),
+    [
+        ("roles/app/templates/deployment.j2", BAD),
+        ("web.tmpl", BAD),
+        ("helmfile.yaml.gotmpl", "releases: []\n"),
+        ("helmfile.d/00-base.yaml", "releases: []\n"),
+    ],
+)
+def test_a_template_is_known_by_its_last_name_too(
+    folder: Path, capsys: pytest.CaptureFixture[str], name: str, text: str
+) -> None:
+    _write(folder, {"settings.yaml": QUIET, name: text})
+    rc, out = _run(capsys)
+    assert rc == 5 and [r["path"] for r in out["notLookedAt"]] == [name]  # type: ignore[attr-defined]
+
+
+def test_what_is_no_manifest_withholds_nothing(folder: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    _write(folder, {"settings.yaml": QUIET})
+    for name, data in {
+        "openapi.json.gz": b"\x1f\x8b\x08\x00\\\xff\x00",
+        ".Dockerfile.swp": b"b0VIM\x00\nFROM x\n",
+        "fr.json": '{"mot": "\xe9t\xe9"}'.encode("latin-1"),
+        "main.tpl": b"{{ define }}",
+    }.items():
+        (folder / name).write_bytes(data)
+    rc, out = _run(capsys)
+    assert rc == 0, out["notLookedAt"]
+
+
+def test_old_line_ends_do_not_move_a_finding(folder: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    (folder / "a.yaml").write_bytes(QUIET.replace("\n", "\r").encode())
+    (folder / "b.yaml").write_bytes(BAD.replace("\n", "\r\n").encode())
+    _, out = _run(capsys)
+    top = out["first"][0]  # type: ignore[index]
+    assert (top["file"], top["line"]) == ("b.yaml", 13)
+
+
+def test_an_object_twice_in_a_file_is_a_mistake_beside_a_kustomization_too(
+    folder: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _write(folder, {"k/kustomization.yaml": "resources: [a.yaml]\n", "k/a.yaml": f"{QUIET}---\n{QUIET}"})
+    rc, out = _run(capsys)
+    assert rc == 1 and not out["objectsTwice"]
+
+
+def test_each_place_is_named_where_the_command_is_about_one(folder: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    names = [f"s{n}" for n in range(8)]
+    _write(folder, {f"{n}/a.yaml": QUIET.replace("settings", n) for n in names})
+    _write(folder, {"s5/web.yaml": BAD, "c/Chart.yaml": "", "c/templates/a.yaml": "", "Dockerfile": "FROM a\n"})
+    _, out = _run(capsys)
+    assert out["places"] == names and "kube-noob gate -f s5" in _commands(out)
+    assert "kube-noob gate --containerfile Dockerfile" in _commands(out)
+
+
+def test_verify_names_a_folder_that_may_be_listed_and_not_entered(
+    folder: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """It ended in "a bug in kube-noob" (G688)."""
+    _write(folder, {"shut/a.yaml": QUIET, "ok.yaml": QUIET})
+    real = Path.lstat
+
+    def lstat(self: Path) -> os.stat_result:
+        if self.parent.name == "shut":
+            raise PermissionError(13, "Permission denied", str(self))
+        return real(self)
+
+    monkeypatch.setattr(Path, "lstat", lstat)
+    assert cli.main(["verify", "-f", "."]) == 5
+    assert "shut/a.yaml" in capsys.readouterr().out

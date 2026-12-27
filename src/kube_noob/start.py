@@ -32,7 +32,7 @@ SERIOUS = SEVERITIES[:2]  # what `gate` fails at unless it is told otherwise
 def _word(path: str) -> str | None:
     """The path as one word of a shell command, or None for a name that would not survive being shown and pasted."""
     shown = sanitize.defuse_workflow_commands(sanitize.defuse_service_messages(sanitize.one_line(path)))
-    if shown != path or not path.isprintable():
+    if shown != path or sanitize.has_invisible(path):
         return None
     return shlex.quote(f"./{path}" if path.startswith("-") else path)
 
@@ -142,16 +142,24 @@ def _next(
     builds = [] if found.stopped else [c for c, _ in found.containerfiles]
     if paths or builds:
         why = "everything that was found, and the check for a pipeline: exit code 1 fails it"
-        some = report["objectsTwice"] or len(paths) > MAX_PATHS
+        some = len(paths) > 1 and (report["objectsTwice"] or len(paths) > MAX_PATHS)
         if some:
-            why = f"all that was found in one place, and the check for a pipeline: one of {len(paths)} places"
+            report["places"] = paths
+            why = (
+                "all that was found in one place, and the check for a pipeline: "
+                f"one of {len(paths)} places (--format json names each)"
+            )
             worst = os.path.abspath(report["first"][0]["file"]) + "/" if report["first"] else ""
             paths = [p for p in paths if worst.startswith(os.path.abspath(p) + "/")] or paths[:1]
         elif len(builds) > MAX_PATHS:
             why += f" (with {MAX_PATHS} of the {len(builds)} Containerfiles)"
-        builds = [] if some and paths else builds[:MAX_PATHS]
-        words = " -f {}" * len(paths) + " --containerfile {}" * len(builds)
-        add(why, _command(f"kube-noob gate{{flags}}{words}", *paths, *builds, flags=flags))
+        builds = builds[:MAX_PATHS]
+        words, build_words = " -f {}" * len(paths), " --containerfile {}" * len(builds)
+        if some and builds:
+            add(why, _command(f"kube-noob gate{{flags}}{words}", *paths, flags=flags))
+            add("the same for the Containerfiles", _command(f"kube-noob gate{build_words}", *builds))
+        else:
+            add(why, _command(f"kube-noob gate{{flags}}{words}{build_words}", *paths, *builds, flags=flags))
     if open_ := [a for a in there if a not in guarded]:
         names = " and ".join(AGENTS[a] for a in open_)
         flag = "".join(f" --{a}" for a in open_) + " --user" if guarded else ""
@@ -261,6 +269,7 @@ def report(
         "undecided": judged.get("undetermined"),
         "assumptions": judged.get("assumptions") or [],
         "leftOut": sorted(found.left_out),
+        "patches": sorted(found.patches_here),
         "stopped": found.stopped,
     }
     try:
@@ -364,4 +373,8 @@ def _unseen(out: dict[str, Any], say: Callable[[str], str]) -> list[str]:
             by_name.setdefault(PurePosixPath(p).name, []).append(p)
         named = [say(ps[0]) if len(ps) == 1 else f"{len(ps)} of {name}" for name, ps in sorted(by_name.items())]
         lines += ["", f"left out: {', '.join(named)}"]
+    if out["patches"]:
+        some = ", ".join(say(p) for p in out["patches"][:SHOWN])
+        more = f" and {len(out['patches']) - SHOWN} more" if len(out["patches"]) > SHOWN else ""
+        lines += ["", f"patches, which change an object and are none: {some}{more}"]
     return lines

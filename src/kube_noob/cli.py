@@ -163,7 +163,7 @@ def _manifest_sources(a: argparse.Namespace) -> tuple[str, list[dict[str, str]],
         # replaces. `sep.join(parts)` alone is not that text -- joining one part inserts no separator.
         before = (sep.join(parts) + sep) if parts else ""
         sources.append((path, before.count("\n") + 1))
-        parts.append(text.removeprefix("\ufeff"))  # the mark is for the start of a file; in between it is a letter
+        parts.append(sanitize.unmarked(text))
     return sep.join(parts), bad, sources
 
 

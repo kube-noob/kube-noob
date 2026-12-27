@@ -86,6 +86,7 @@ NEAR_MISS_PREFIX = "a Kubernetes manifest whose key "
 #: A candidate manifest the walk did not open. The sentence names the rule that excluded it and what to
 #: pass instead, because the fix is the caller's: name the file, or point `-f` at the directory that holds it.
 NOT_OPENED_PREFIX = "not opened by the directory walk"
+OUT_OF_REACH = f"{NOT_OPENED_PREFIX}: it cannot be looked at"
 #: Every reason `_classify` gives for not auditing a YAML file found in a directory walk, and whether that reason
 #: forbids a verdict. A reason that forbids one makes the gate fail, report `incomplete`, and exit 5: the walk
 #: declined to read the file, which is neither a policy violation (1) nor a clean result (0). A reason that does
@@ -328,7 +329,7 @@ def walk(
                 entry = Path(dirpath, name)
                 if (why := _out_of_reach(entry)) is not None:
                     names.remove(name)
-                    gaps.append((entry, f"{NOT_OPENED_PREFIX}: it cannot be looked at ({why}), so it was not read"))
+                    gaps.append((entry, f"{OUT_OF_REACH} ({why}), so it was not read"))
         if enter is not None:
             dirnames[:] = [n for n in sorted(dirnames) if Path(dirpath, n).is_symlink() or enter(Path(dirpath, n))]
         for name in dirnames:
@@ -635,7 +636,7 @@ def _combine(sources: list[Source]) -> str:
     parts: list[str] = []
     line = 1
     for s in sources:
-        text = s.text.removeprefix("\ufeff")  # the mark is for the start of a file, and in between it is a letter
+        text = sanitize.unmarked(s.text)
         text = text if text.endswith("\n") else text + "\n"
         s.start, s.lines = line, text.count("\n")
         parts.append(text)

@@ -622,6 +622,12 @@ def visible(text: str, *, replacement: str = " ", keep: str = "", mark: bool = T
     return _core(text, replacement, keep, mark)
 
 
+def unmarked(text: str) -> str:
+    """The text of a file without the byte order mark that Windows tools put at its start. Files are read one after
+    the other as one text, and there it is a letter in front of the first key (G688)."""
+    return text.removeprefix("\ufeff")
+
+
 def replace_surrogates(text: str) -> str:
     """``text`` with every lone surrogate replaced by U+FFFD. A JSON or YAML escape such as ``\\ud800`` decodes to
     one, and it is not text: encoding it to UTF-8 raises, which made one such name fail a whole audit (G279)."""

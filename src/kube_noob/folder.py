@@ -36,6 +36,7 @@ MAX_MANIFESTS = 500
 MAX_OBJECTS = 900  # the audit refuses more than 1,000 documents
 MAX_BYTES = 4_000_000  # of one file
 MAX_TEXT = 1_000_000  # of all that is read as YAML: about half a minute
+MAX_NODES = 400_000  # with what an alias stands for counted each time, as the audit counts them
 #: API groups that only OpenShift serves, of objects that a team writes for itself.
 OPENSHIFT = tuple(f"{g}.openshift.io/" for g in ("route", "apps", "build", "image", "project", "security", "template"))
 #: Objects that have something deployed which is written elsewhere: a chart, a repository.
@@ -47,12 +48,12 @@ DEPLOYS = {
     ("helm.cattle.io", "HelmChart"),
     ("fleet.cattle.io", "GitRepo"),
 }
-HELMFILES = frozenset({"helmfile.yaml", "helmfile.yml"})
+_HELMFILE = re.compile(r"(^|/)(helmfile[^/]*|helmfile\.d/[^/]+)\.ya?ml(\.gotmpl)?$")
 _BUILD_FILE = re.compile(r"(^|[-_.])(dockerfile|containerfile)([-_.]|$)", re.IGNORECASE)
 _TEMPLATE = frozenset({".j2", ".jinja", ".jinja2", ".tmpl", ".tpl", ".gotmpl", ".erb", ".in", ".template"})
 _NOT_A_BUILD = frozenset(
     (".dockerignore", ".containerignore", ".md", ".txt", ".go", ".py", ".js", ".ts", ".rb", ".rs", ".java", ".sh")
-    + (".toml", ".lock", ".lua", ".vim", ".html", ".css", ".png", ".svg")
+    + (".toml", ".lock", ".lua", ".vim", ".html", ".css", ".png", ".svg", ".swp", ".swo")
 )
 
 
@@ -73,15 +74,17 @@ class Found:
         self.charts: set[Path] = set()
         self.kustomizations: dict[Path, set[Path]] = {}
         self.patches: set[Path] = set()
+        self.patches_here: list[str] = []
+        self.second_names: list[str] = []  # of a file that was looked at under another
         self.unread: list[Unread] = []
         self.left_out: list[str] = []
         self.stopped: str | None = None
         self.openshift: str | None = None
         #: The files each object is in, one entry for each time.
         self.objects: dict[str, list[str]] = {}
-        self.full = False
         self.size = 0
         self.count = 0
+        self.nodes = 0
 
     def stop(self, why: str) -> None:
         self.stopped = self.stopped or why
@@ -119,7 +122,7 @@ def _role(name: str) -> str | None:
         return "template"
     if _BUILD_FILE.search(name) and suffix not in _NOT_A_BUILD:
         return "build"
-    return None
+    return "template" if suffix in _TEMPLATE else None
 
 
 def _documents(text: str) -> list[dict[str, Any]]:
@@ -130,7 +133,8 @@ def _documents(text: str) -> list[dict[str, Any]]:
 
 
 def _kustomization(folder: Path, text: str) -> tuple[set[Path], set[Path]]:
-    """The folders it builds on, which are rendered with it, and the patches, which are no objects."""
+    """The folders it builds on, which are rendered with it, and its own patches, which are no objects. A file of
+    another folder, or one that is also a resource, is an object whatever a patch says."""
     builds: set[Path] = set()
     patches: set[Path] = set()
 
@@ -145,7 +149,7 @@ def _kustomization(folder: Path, text: str) -> tuple[set[Path], set[Path]]:
         for key in ("patches", "patchesStrategicMerge", "patchesJson6902"):
             for entry in doc[key] if isinstance(doc.get(key), list) else []:
                 add(patches, entry.get("path") if isinstance(entry, dict) else entry)
-    return builds, patches
+    return builds, {p for p in patches - builds if p.is_relative_to(os.path.normpath(folder))}
 
 
 def _outermost(chart: Path) -> Path:
@@ -192,17 +196,27 @@ def look(root: Path) -> Found:
     roles = [(role, f) for f in files if (role := _role(f.name)) is not None]
     found.charts = {_outermost(f.parent) for _, f in roles if f.name == "Chart.yaml"}
     # The kustomizations first, since they say which files are patches. Then what is deployed before what is there to
-    # show: a look that has to stop has then read what matters.
+    # show: a look that has to stop has then read what matters. Of two names of a file, the one that is no link.
     seen: set[tuple[str, tuple[int, int]]] = set()
-    for role, f in sorted(roles, key=lambda r: (r[0] != "kustomization", for_show(str(r[1]), str(root)))):
-        who, read_as = gate._identity(f), f.suffix.lower() if role == "manifest" else role
-        if who is not None and (read_as, who) in seen:
-            continue  # the same file under a second name
-        if who is not None:
-            seen.add((read_as, who))
+
+    def order(row: tuple[str, Path]) -> tuple[bool, bool, bool]:
+        role, f = row
+        return role != "kustomization", for_show(str(f), str(root)), f.is_symlink()
+
+    resources: set[Path] = set()
+    for role, f in sorted(roles, key=order):
+        if role != "kustomization" and not resources:
+            resources = set().union(*found.kustomizations.values())
+            found.patches -= resources
+        who = gate._identity(f)
+        kind = "yaml" if f.suffix in (".yaml", ".yml") else f.suffix.lower() if role == "manifest" else role
+        if who is not None and (kind, who) in seen:
+            found.second_names.append(uri_of(f))
+            continue
         text = _text(found, f, role)
-        if text is not None:
-            _one(found, f, role, text, for_show(str(f), str(root)))
+        # A name that leaves the file out, such as that of a patch, says nothing about its other names.
+        if (text is None or _one(found, f, role, text, for_show(str(f), str(root)))) and who is not None:
+            seen.add((kind, who))
     for entry, why in gaps:
         found.unread.append(Unread(uri_of(entry), why.removeprefix(f"{gate.NOT_OPENED_PREFIX}: ")))
     return found
@@ -222,13 +236,17 @@ def _text(found: Found, f: Path, role: str) -> str | None:
         text = data.decode("utf-8")
     except UnicodeDecodeError:
         text = "\0"
-    if "\0" in text:
-        found.unread.append(Unread(uri, "it is not UTF-8 text (PowerShell's `>` writes UTF-16)"))
-        return None
-    return text.removeprefix("\ufeff")
+    if "\0" not in text:
+        return sanitize.unmarked(text).replace("\r\n", "\n").replace("\r", "\n")
+    letters = data.replace(b"\0", b"").decode("latin-1")
+    if role == "kustomization" or _both_keys(letters) or (role == "build" and "FROM" in letters.upper()):
+        utf16 = " (PowerShell's `>` writes UTF-16, which has to be converted)" if b"\0" in data else ""
+        found.unread.append(Unread(uri, f"it is not UTF-8 text{utf16}"))
+    return None
 
 
-def _one(found: Found, f: Path, role: str, text: str, show: bool) -> None:
+def _one(found: Found, f: Path, role: str, text: str, show: bool) -> bool:
+    """Whether the file was looked at. It was not under a name that says it is a part of something else."""
     uri = uri_of(f)
     if role == "build":
         if any(words and words[0].upper() == "FROM" for words in map(str.split, text.splitlines())):
@@ -238,33 +256,34 @@ def _one(found: Found, f: Path, role: str, text: str, show: bool) -> None:
                 found.containerfiles.append((uri, text))
         elif f.name.lower() in ("dockerfile", "containerfile"):
             found.unread.append(Unread(uri, "there is no FROM in it"))
-        return
+        return True
     if (chart := gate.chart_of(f)) is not None:
         found.charts.add(chart)
-        return
-    if f.name in HELMFILES:
+        return False
+    if _HELMFILE.search(f"{f.parent.name}/{f.name}"):
         how = "helmfile template -f {} | kube-noob gate{flags} -f -"
         found.unread.append(Unread(uri, "a helmfile: it has charts filled in and deployed", how))
-        return
+        return True
     if role == "kustomization" and (gate.KUSTOMIZE_GROUP in text or gate.unrendered_reason(f, text) is not None):
         builds, patches = _kustomization(f.parent, text)
         found.kustomizations[Path(os.path.normpath(f.parent))] = builds
         found.patches |= patches
-        return
-    if Path(os.path.normpath(f)) in found.patches or not _maybe_manifest(text):
-        return
+        return True
+    if Path(os.path.normpath(f)) in found.patches:
+        found.patches_here.append(uri)
+        return False
+    if not _maybe_manifest(text):
+        return True
     if role == "template":
         if _both_keys(text):
             found.unread.append(Unread(uri, "a template or a copy of a manifest: only .yaml and .yml are read"))
-        return
-    if f.name.startswith(FIXED):
+    elif f.name.startswith(FIXED):
         found.unread.append(Unread(uri, "written by `kube-noob fix`: a copy of another file", GATE))
-        return
-    if f.suffix.lower() == ".json":
+    elif f.suffix.lower() == ".json":
         _json(found, uri, text)
-        return
-    if not found.full:
+    else:
         _yaml(found, f, uri, text, show)
+    return True
 
 
 def _json(found: Found, uri: str, text: str) -> None:
@@ -280,58 +299,56 @@ def _json(found: Found, uri: str, text: str) -> None:
 
 def _yaml(found: Found, f: Path, uri: str, text: str, show: bool) -> None:
     size = limits.utf8_len(text)
-    if size > MAX_TEXT:
+    no_room = Unread(uri, "there is no room for it in this look: too large, or too much before it", GATE)
+    # What does not fit is named, and what is smaller is still read.
+    if len(found.sources) >= MAX_MANIFESTS or found.size + size > MAX_TEXT or found.nodes >= MAX_NODES:
         if _both_keys(text):
-            found.unread.append(Unread(uri, "too large for this look", GATE))
-        return
-    if len(found.sources) >= MAX_MANIFESTS or found.size + size > MAX_TEXT:
-        _full(found, uri)
+            found.unread.append(no_room)
         return
     found.size += size  # also of a file that turns out to be something else: reading it is what takes the time
     try:
         loaded = load_documents(text)
     except ManifestError as exc:
+        found.nodes += MAX_NODES // 4 if "node budget" in str(exc) else 0
         broken = gate.unreadable_reason(text)
         if (broken and _both_keys(text)) or (not broken and gate._holds_a_manifest(f)):
             found.unread.append(Unread(uri, broken or str(exc)))
         return
-    docs = [d for d in loaded if isinstance(d.data, dict) and "apiVersion" in d.data and "kind" in d.data]
-    if not docs:
-        if (why := gate._near_miss_reason([d.data for d in loaded])) is not None:
+    nodes = sum(len(d.lines) for d in loaded)
+    found.nodes += nodes
+    # In a list the keys may be those of the list alone, so then the file is asked for as the gate asks for it.
+    whole = any(isinstance(d.data, dict) and "apiVersion" in d.data and "kind" in d.data for d in loaded)
+    if (why := None if whole else gate._classify(None, text)) is not None:
+        if gate.forbids_verdict(why):
             found.unread.append(Unread(uri, why))
         return
     if f.suffix not in (".yaml", ".yml"):
         found.unread.append(Unread(uri, "a manifest: a folder is read for .yaml and .yml in small letters", GATE))
         return
-    if len(loaded) > MAX_OBJECTS:
-        found.unread.append(Unread(uri, "too large for this look", GATE))
-        return
-    if found.count + len(loaded) > MAX_OBJECTS:
-        _full(found, uri)
+    if found.count + len(loaded) > MAX_OBJECTS or found.nodes > MAX_NODES:
+        found.unread.append(no_room)
         return
     if all(is_empty_list(d.data) for d in loaded):
         return  # read, and there is no object in it
     found.count += len(loaded)
     found.sources.append(gate.Source(uri, text))
-    for d in docs:
+    for d in loaded:
         found.objects.setdefault(d.ref(), []).append(uri)
-        version = str(d.data.get("apiVersion"))
+        data = d.data if isinstance(d.data, dict) else {}
+        version = str(data.get("apiVersion"))
         if found.openshift is None and not show and version.startswith(OPENSHIFT):
             found.openshift = uri
-        if (version.partition("/")[0], str(d.data.get("kind"))) in DEPLOYS:
+        if (version.partition("/")[0], str(data.get("kind"))) in DEPLOYS:
             found.unread.append(Unread(uri, f"{d.ref()} has something deployed that is written elsewhere"))
-
-
-def _full(found: Found, uri: str) -> None:
-    found.stop(f"there is more here than one look takes, and from {uri} on no manifest was read")
-    found.full = True
 
 
 def together(found: Found, uri: str, ref: str) -> bool:
     """Whether an object is there twice in one folder, where both are applied: in one file, or in two side by side.
-    A kustomization puts together what is beside it, so there it is no mistake."""
+    A kustomization puts together what is beside it, so of two files there it is no mistake."""
     folder = os.path.dirname(uri)
     beside = [u for u in found.objects.get(ref, []) if os.path.dirname(u) == folder]
+    if len(beside) != len(set(beside)):
+        return True
     return len(beside) > 1 and Path(os.path.normpath(os.path.abspath(folder))) not in found.kustomizations
 
 
@@ -343,6 +360,7 @@ def cover(found: Found) -> list[str]:
     unread = [u.path for u in found.unread if _role(os.path.basename(u.path)) not in ("template", "build")]
     apart = {os.path.abspath(p) for p in (*found.left_out, *unread)}
     apart -= {os.path.abspath(s.uri) for s in found.sources}  # read, and it has something else deployed
+    apart |= {os.path.abspath(p) for p in found.second_names}
     apart |= {str(p) for p in (*found.charts, *found.kustomizations, *found.patches)}
     # The same object in two folders: `gate` on the folder above both calls it a duplicate.
     for files in found.objects.values():

@@ -3270,13 +3270,19 @@ def collect(paths: list[str], read: Any) -> list[Any]:
             # one was in `dirnames`, which this loop sorts and never reads, so `verify -f k8s/` answered `allow`
             # with a privileged Pod behind `sub -> ../outside` (G444). A link to a FILE is listed by the loop
             # below, in `verify`'s own words, so it is not listed twice.
+            gone = set()
             for entry, gap in gate.walk(p, named)[1]:
-                if not (entry.is_symlink() and os.path.splitext(entry.name)[1] in KUBECTL_EXTENSIONS):
+                if gap.startswith(gate.OUT_OF_REACH):
+                    gone.add(entry)
+                    out.append(gate.Source(gate._unresolved_uri(entry), "", unreadable=gap))
+                elif not (entry.is_symlink() and os.path.splitext(entry.name)[1] in KUBECTL_EXTENSIONS):
                     out.append(gate.Source(gate._unresolved_uri(entry), "", unreadable=gap))
             for dirpath, dirnames, filenames in os.walk(p, followlinks=False):
                 dirnames.sort()
                 for name in sorted(filenames):
                     f = Path(dirpath) / name
+                    if f in gone:
+                        continue
                     if name == "Kustomization" and not f.is_symlink():
                         # kustomize's third file name has no extension, so kubectl's filter never reaches it:
                         # the directory is an overlay, and the files beside it are not what is deployed (G446).

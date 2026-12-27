@@ -322,6 +322,7 @@ Where it is applied (found in the code):
 - `kube_noob/cli.py` `_code_cmd` calls `sanitize.one_line`
 - `kube_noob/cli.py` `_dispatch` calls `sanitize.defuse_workflow_commands`
 - `kube_noob/cli.py` `_error_line` calls `sanitize.clean`
+- `kube_noob/cli.py` `_manifest_sources` calls `sanitize.unmarked`
 - `kube_noob/cli.py` `_memory` calls `sanitize.defuse_workflow_commands`
 - `kube_noob/cli.py` `_plan_cmd` calls `sanitize.visible`
 - `kube_noob/cli.py` `_policy_admit` calls `sanitize.one_line`
@@ -379,12 +380,14 @@ Where it is applied (found in the code):
 - `kube_noob/firstseen.py` `report` calls `sanitize.visible`
 - `kube_noob/folder.py` `_documents` calls `sanitize.safe_load_all_bounded`
 - `kube_noob/folder.py` `_json` calls `sanitize.loads_all_bounded`
+- `kube_noob/folder.py` `_text` calls `sanitize.unmarked`
 - `kube_noob/follow.py` `text` calls `sanitize.defuse_service_messages`
 - `kube_noob/follow.py` `text` calls `sanitize.visible`
 - `kube_noob/gate.py` `_annotation_data` calls `sanitize.defuse_service_messages`
 - `kube_noob/gate.py` `_annotation_data` calls `sanitize.visible_lines`
 - `kube_noob/gate.py` `_cell` calls `sanitize.visible_squeezed`
 - `kube_noob/gate.py` `_classify` calls `sanitize.safe_load_all_bounded`
+- `kube_noob/gate.py` `_combine` calls `sanitize.unmarked`
 - `kube_noob/gate.py` `_holds_a_manifest` calls `sanitize.safe_load_all_bounded`
 - `kube_noob/gate.py` `_holds_a_manifest` calls `sanitize.yaml_keys`
 - `kube_noob/gate.py` `_json_stream` calls `sanitize.loads_all_bounded`
@@ -463,6 +466,7 @@ Where it is applied (found in the code):
 - `kube_noob/start.py` `_say` calls `sanitize.one_line`
 - `kube_noob/start.py` `_word` calls `sanitize.defuse_service_messages`
 - `kube_noob/start.py` `_word` calls `sanitize.defuse_workflow_commands`
+- `kube_noob/start.py` `_word` calls `sanitize.has_invisible`
 - `kube_noob/start.py` `_word` calls `sanitize.one_line`
 - `kube_noob/ticket_changes.py` `sync_state` calls `sanitize.loads_bounded`
 - `kube_noob/tickets.py` `_clip` calls `sanitize.visible`
