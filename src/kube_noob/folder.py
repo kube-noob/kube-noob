@@ -15,7 +15,7 @@ import yaml
 
 from kube_noob import gate, limits, sanitize
 from kube_noob.errors import ManifestError
-from kube_noob.yamlio import is_empty_list, load_documents
+from kube_noob.yamlio import continuation, expanded_nodes, is_empty_list, load_documents
 
 #: Folders that hold other people's code, a tool's cache or the history of the repository. They are not entered, and
 #: the answer names the ones that were there.
@@ -37,6 +37,7 @@ MAX_OBJECTS = 900  # the audit refuses more than 1,000 documents
 MAX_BYTES = 4_000_000  # of one file
 MAX_TEXT = 1_000_000  # of all that is read as YAML: about half a minute
 MAX_NODES = 400_000  # with what an alias stands for counted each time, as the audit counts them
+MAX_ALIASED = 50_000  # of one file that has aliases
 #: API groups that only OpenShift serves, of objects that a team writes for itself.
 OPENSHIFT = tuple(f"{g}.openshift.io/" for g in ("route", "apps", "build", "image", "project", "security", "template"))
 #: Objects that have something deployed which is written elsewhere: a chart, a repository.
@@ -49,6 +50,7 @@ DEPLOYS = {
     ("fleet.cattle.io", "GitRepo"),
 }
 _HELMFILE = re.compile(r"(^|/)(helmfile[^/]*|helmfile\.d/[^/]+)\.ya?ml(\.gotmpl)?$")
+_RELEASES = re.compile(r"^(releases|helmfiles|bases)\s*:", re.MULTILINE)
 _BUILD_FILE = re.compile(r"(^|[-_.])(dockerfile|containerfile)([-_.]|$)", re.IGNORECASE)
 _TEMPLATE = frozenset({".j2", ".jinja", ".jinja2", ".tmpl", ".tpl", ".gotmpl", ".erb", ".in", ".template"})
 _NOT_A_BUILD = frozenset(
@@ -75,7 +77,8 @@ class Found:
         self.kustomizations: dict[Path, set[Path]] = {}
         self.patches: set[Path] = set()
         self.patches_here: list[str] = []
-        self.second_names: list[str] = []  # of a file that was looked at under another
+        #: What the gate would say something else about: links to a folder, the second name of a file, an empty list.
+        self.apart: list[str] = []
         self.unread: list[Unread] = []
         self.left_out: list[str] = []
         self.stopped: str | None = None
@@ -186,6 +189,9 @@ def look(root: Path) -> Found:
         if folder.name in LEFT_OUT:
             found.left_out.append(uri_of(folder))
             return False
+        if folder.is_symlink():
+            found.apart.append(uri_of(folder))
+            return True  # the walk does not follow it, and says so when it leads out of here
         entered += 1
         if entered > MAX_DIRECTORIES:
             found.stop(f"there are more than {MAX_DIRECTORIES} folders here, and the rest was not entered")
@@ -211,7 +217,7 @@ def look(root: Path) -> Found:
         who = gate._identity(f)
         kind = "yaml" if f.suffix in (".yaml", ".yml") else f.suffix.lower() if role == "manifest" else role
         if who is not None and (kind, who) in seen:
-            found.second_names.append(uri_of(f))
+            found.apart.append(uri_of(f))
             continue
         text = _text(found, f, role)
         # A name that leaves the file out, such as that of a patch, says nothing about its other names.
@@ -260,7 +266,7 @@ def _one(found: Found, f: Path, role: str, text: str, show: bool) -> bool:
     if (chart := gate.chart_of(f)) is not None:
         found.charts.add(chart)
         return False
-    if _HELMFILE.search(f"{f.parent.name}/{f.name}"):
+    if _HELMFILE.search(f"{f.parent.name}/{f.name}") and _RELEASES.search(text) and not _both_keys(text):
         how = "helmfile template -f {} | kube-noob gate{flags} -f -"
         found.unread.append(Unread(uri, "a helmfile: it has charts filled in and deployed", how))
         return True
@@ -305,17 +311,18 @@ def _yaml(found: Found, f: Path, uri: str, text: str, show: bool) -> None:
         if _both_keys(text):
             found.unread.append(no_room)
         return
+    if re.search(r"[\s,\[{]\*\S", text) and expanded_nodes(text) > MAX_ALIASED:
+        found.unread.append(Unread(uri, "its aliases stand for more than one look takes", GATE))
+        return
     found.size += size  # also of a file that turns out to be something else: reading it is what takes the time
     try:
         loaded = load_documents(text)
     except ManifestError as exc:
-        found.nodes += MAX_NODES // 4 if "node budget" in str(exc) else 0
         broken = gate.unreadable_reason(text)
         if (broken and _both_keys(text)) or (not broken and gate._holds_a_manifest(f)):
             found.unread.append(Unread(uri, broken or str(exc)))
         return
-    nodes = sum(len(d.lines) for d in loaded)
-    found.nodes += nodes
+    found.nodes += sum(len(d.lines) for d in loaded)
     # In a list the keys may be those of the list alone, so then the file is asked for as the gate asks for it.
     whole = any(isinstance(d.data, dict) and "apiVersion" in d.data and "kind" in d.data for d in loaded)
     if (why := None if whole else gate._classify(None, text)) is not None:
@@ -328,7 +335,8 @@ def _yaml(found: Found, f: Path, uri: str, text: str, show: bool) -> None:
     if found.count + len(loaded) > MAX_OBJECTS or found.nodes > MAX_NODES:
         found.unread.append(no_room)
         return
-    if all(is_empty_list(d.data) for d in loaded):
+    if all(is_empty_list(d.data) and not continuation(d.data) for d in loaded):
+        found.apart.append(uri)
         return  # read, and there is no object in it
     found.count += len(loaded)
     found.sources.append(gate.Source(uri, text))
@@ -360,7 +368,7 @@ def cover(found: Found) -> list[str]:
     unread = [u.path for u in found.unread if _role(os.path.basename(u.path)) not in ("template", "build")]
     apart = {os.path.abspath(p) for p in (*found.left_out, *unread)}
     apart -= {os.path.abspath(s.uri) for s in found.sources}  # read, and it has something else deployed
-    apart |= {os.path.abspath(p) for p in found.second_names}
+    apart |= {os.path.abspath(p) for p in found.apart}
     apart |= {str(p) for p in (*found.charts, *found.kustomizations, *found.patches)}
     # The same object in two folders: `gate` on the folder above both calls it a duplicate.
     for files in found.objects.values():

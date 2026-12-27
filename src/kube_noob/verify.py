@@ -3300,6 +3300,9 @@ def collect(paths: list[str], read: Any) -> list[Any]:
                             )
                         )
                         continue
+                    if not f.is_file():  # a pipe: opening it waits for somebody who writes
+                        out.append(gate.Source(gate._uri(f), "", unreadable="not a regular file, so it was not read"))
+                        continue
                     try:
                         data = f.read_bytes()
                     except OSError as exc:

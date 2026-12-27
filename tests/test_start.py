@@ -459,9 +459,12 @@ def test_files_that_are_too_much_together_take_no_answer_away(
     knot = "apiVersion: v1\nkind: ConfigMap\nmetadata: {{name: k{n}}}\nx: &a [1, 2, 3, 4, 5, 6, 7, 8, 9, 0]\n"
     knot += f"y: &b [{ten}]\nz: &c [{ten.replace('a', 'b')}]\nw: [{', '.join(['*c'] * 100)}]\n"
     _write(folder, {"web.yaml": BAD, **{f"z{n}.yaml": knot.format(n=n) for n in range(5)}})
+    _write(folder, {"a.yaml": knot.format(n=9)})
     asked = _run(capsys)[1]
-    assert [r["path"] for r in asked["notLookedAt"]] == ["z3.yaml", "z4.yaml"]  # type: ignore[attr-defined]
+    named = [r["path"] for r in asked["notLookedAt"]]  # type: ignore[attr-defined]
+    assert named == ["a.yaml", *(f"z{n}.yaml" for n in range(5))] and asked["manifests"] == 1
     monkeypatch.setattr(inside, "MAX_NODES", 10_000_000)
+    monkeypatch.setattr(inside, "MAX_ALIASED", 10_000_000)
     rc, out = _run(capsys)
     assert rc == 1 and "in parts" in str(out["stopped"])
     assert out["counts"]["critical"] == asked["counts"]["critical"]  # type: ignore[index]
@@ -585,10 +588,8 @@ def test_a_field_of_the_wrong_type_is_no_crash(
 def test_a_list_is_read_as_the_gate_reads_it(folder: Path, capsys: pytest.CaptureFixture[str], items: str) -> None:
     _write(folder, {"l.yaml": f"apiVersion: v1\nkind: List\nitems: {items}\n", "settings.yaml": QUIET})
     rc, out = _run(capsys)
-    assert rc != 0
-    said = cli.main(["gate", "-f", "."])
-    capsys.readouterr()
-    assert said != 0 and (rc == 1) == ("privileged" in items)
+    said = _gate(capsys, out)
+    assert rc == 1 and out["counts"] == {s: said["counts"].get(s, 0) for s in start.SEVERITIES}  # type: ignore[attr-defined]
 
 
 @pytest.mark.parametrize(
@@ -646,14 +647,24 @@ def test_the_gate_command_does_not_read_a_file_twice(
         ("web.tmpl", BAD),
         ("helmfile.yaml.gotmpl", "releases: []\n"),
         ("helmfile.d/00-base.yaml", "releases: []\n"),
+        ("page.yaml", "apiVersion: v1\nkind: PodList\nmetadata: {continue: abc, remainingItemCount: 4}\nitems: []\n"),
     ],
 )
-def test_a_template_is_known_by_its_last_name_too(
+def test_what_is_not_the_whole_of_it_is_no_pass(
     folder: Path, capsys: pytest.CaptureFixture[str], name: str, text: str
 ) -> None:
     _write(folder, {"settings.yaml": QUIET, name: text})
     rc, out = _run(capsys)
-    assert rc == 5 and [r["path"] for r in out["notLookedAt"]] == [name]  # type: ignore[attr-defined]
+    assert rc == 5
+    if name != "page.yaml":  # the gate says that one
+        assert [r["path"] for r in out["notLookedAt"]] == [name]  # type: ignore[attr-defined]
+
+
+def test_a_name_like_a_helmfile_is_not_enough(folder: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    _write(folder, {".github/workflows/helmfile.yml": "on: push\n", "settings.yaml": QUIET})
+    assert _run(capsys)[0] == 0
+    _write(folder, {"helmfile-operator.yaml": BAD})
+    assert _run(capsys)[0] == 1
 
 
 def test_what_is_no_manifest_withholds_nothing(folder: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -692,6 +703,41 @@ def test_each_place_is_named_where_the_command_is_about_one(folder: Path, capsys
     _, out = _run(capsys)
     assert out["places"] == names and "kube-noob gate -f s5" in _commands(out)
     assert "kube-noob gate --containerfile Dockerfile" in _commands(out)
+
+
+def test_a_link_to_a_folder_is_not_in_the_gate_command(folder: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    _write(folder, {"base/a.yaml": QUIET, "b.yaml": QUIET.replace("settings", "b"), "node_modules/x": ""})
+    (folder / "base/up").symlink_to("..")
+    rc, out = _run(capsys)
+    assert rc == 0 and "kube-noob gate -f b.yaml -f base/a.yaml" in _commands(out)
+
+
+def test_the_gate_reads_a_list_without_a_version_and_names_what_it_may_not_open(
+    folder: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pod = json.dumps({"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "p"}, "spec": {"hostPID": True}})
+    _write(folder, {"k/l.yaml": f"kind: PodList\nitems: [{pod}]\n", "k/ok.yaml": QUIET})
+    assert cli.main(["gate", "-f", "k"]) == 1
+    (folder / "k/l.yaml").unlink()
+    _write(folder, {"k/shut.yaml": QUIET})
+    real = Path.read_text
+
+    def read_text(self: Path, *args: object, **kwargs: object) -> str:
+        if self.name == "shut.yaml":
+            raise PermissionError(13, "Permission denied", str(self))
+        return real(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(Path, "read_text", read_text)
+    capsys.readouterr()
+    assert cli.main(["gate", "-f", "k", "--format", "json"]) == 5
+    assert "PermissionError" in capsys.readouterr().out
+
+
+def test_verify_does_not_wait_for_a_pipe(folder: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    _write(folder, {"ok.yaml": QUIET})
+    os.mkfifo(folder / "f.yaml")
+    assert cli.main(["verify", "-f", "."]) == 5
+    assert "f.yaml" in capsys.readouterr().out
 
 
 def test_verify_names_a_folder_that_may_be_listed_and_not_entered(

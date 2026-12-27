@@ -271,6 +271,41 @@ def load_documents(text: str, *, as_kubectl: bool = False) -> list[Document]:
     return _flatten_lists(docs)
 
 
+def expanded_nodes(text: str) -> int:
+    """How many nodes the text stands for, with what an alias names counted each time, and 0 for text that is not
+    YAML. Each anchor is looked at once, so a text of a few lines that stands for millions is told in no time."""
+    counts: dict[int, int] = {}
+
+    def count(node: yaml.Node, depth: int) -> int:
+        if id(node) in counts:
+            return counts[id(node)]
+        if depth > MAX_DEPTH:
+            return 0
+        counts[id(node)] = 0  # an alias to a node that it is in: refused when it is read
+        if isinstance(node, yaml.MappingNode):
+            n = 1 + sum(count(k, depth + 1) + count(v, depth + 1) for k, v in node.value)
+        elif isinstance(node, yaml.SequenceNode):
+            n = 1 + sum(count(v, depth + 1) for v in node.value)
+        else:
+            n = 1
+        counts[id(node)] = n
+        return n
+
+    total = 0
+    try:
+        loader = yaml.SafeLoader(text)
+        try:
+            while loader.check_node():
+                node = loader.get_node()
+                total += count(node, 0) if node is not None else 0
+                counts.clear()
+        finally:
+            loader.dispose()
+    except (yaml.YAMLError, RecursionError, ValueError):
+        return 0
+    return total
+
+
 def _from_json(value: Any, depth: int, budget: list[int]) -> Any:
     """``value`` as ``load_documents`` would have built it from its JSON text: the same node budget and depth
     limit as ``_walk``, lone surrogates replaced, a fresh structure the audit may write to."""

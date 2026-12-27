@@ -37,7 +37,7 @@ from kube_noob.audit.model import (
     open_unread,
     unread_rows,
 )
-from kube_noob.yamlio import json_document, load_documents
+from kube_noob.yamlio import is_list_kind, json_document, load_documents
 
 MAX_FILES = 2_000
 #: Bytes of manifest text in all the files of one run: the command line's limit (`kube_noob.limits`).
@@ -303,8 +303,9 @@ def walk(
     real name, so it is not a gap -- which is what makes the remedy in the message work: `gate -f k8s -f base`
     for `k8s/base -> ../base`.
 
-    ``enter``: asked about every directory before the walk goes in, in sorted order; one it refuses is left out, and
-    the caller says so. Only `start` gives one (G688): it looks at a whole checkout, and a verdict is not its answer.
+    ``enter``: asked about every directory, and every link to one, before the walk goes in, in sorted order. One it
+    refuses is left out, and the caller says so. Only `start` gives one (G688): it looks at a whole checkout, and a
+    verdict is not its answer.
 
     Every gap's reason starts with `NOT_OPENED_PREFIX`, which forbids a verdict (`SKIP_REASONS`).
     """
@@ -331,7 +332,7 @@ def walk(
                     names.remove(name)
                     gaps.append((entry, f"{OUT_OF_REACH} ({why}), so it was not read"))
         if enter is not None:
-            dirnames[:] = [n for n in sorted(dirnames) if Path(dirpath, n).is_symlink() or enter(Path(dirpath, n))]
+            dirnames[:] = [n for n in sorted(dirnames) if enter(Path(dirpath, n))]
         for name in dirnames:
             entry = Path(dirpath, name)
             if entry.is_symlink() and not any(_resolves_inside(entry, r) for r in (real_root, *read_elsewhere)):
@@ -411,7 +412,9 @@ def _classify(path: Path | None, text: str) -> str | None:
         return str(exc)
     except (yaml.YAMLError, RecursionError):
         return None  # audited, so the parse error is reported
-    if not any(isinstance(d, dict) and "apiVersion" in d and "kind" in d for d in docs):
+    # A list that does not say its own version holds objects that do, and the reader opens it (G688).
+    listed = [i for d in docs if is_list_kind(d) and isinstance(d.get("items"), list) for i in d["items"]]
+    if not any(isinstance(d, dict) and "apiVersion" in d and "kind" in d for d in [*docs, *listed]):
         # A key that differs from `apiVersion` or `kind` only in shape is a typo in a manifest, not a file that is
         # no manifest: the two answers shared one sentence and one exit code, so `apiversion: v1` on a privileged
         # pod read exactly like a CI workflow and the gate passed (G325). The document is NOT normalised and
@@ -590,7 +593,12 @@ def collect(paths: list[str], read: Any) -> list[Source]:
                 for f in every:
                     hidden = any(part.startswith(".") for part in f.relative_to(p).parts)  # .git, .github, ..data
                     if f.suffix in {".yaml", ".yml"} and not hidden:
-                        text = f.read_text(encoding="utf-8", errors="replace")
+                        try:
+                            text = f.read_text(encoding="utf-8", errors="replace")
+                        except OSError as exc:
+                            shut = f"{NOT_OPENED_PREFIX}: it cannot be opened ({exc.__class__.__name__})"
+                            items.append((_uri(f), "", shut))
+                            continue
                         items.append((_uri(f), text, _classify(f, text)))
                         continue
                     # Everything else the walk leaves alone, and a file it left alone is recorded only if it is
