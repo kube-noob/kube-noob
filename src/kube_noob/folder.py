@@ -244,7 +244,7 @@ def _text(found: Found, f: Path, role: str) -> str | None:
         text = "\0"
     if "\0" not in text:
         return sanitize.unmarked(text).replace("\r\n", "\n").replace("\r", "\n")
-    letters = data.replace(b"\0", b"").decode("latin-1")
+    letters = bytes(filter(None, data)).decode("latin-1")
     if role == "kustomization" or _both_keys(letters) or (role == "build" and "FROM" in letters.upper()):
         utf16 = " (PowerShell's `>` writes UTF-16, which has to be converted)" if b"\0" in data else ""
         found.unread.append(Unread(uri, f"it is not UTF-8 text{utf16}"))
