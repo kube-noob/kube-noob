@@ -249,6 +249,19 @@ def _unresolved_uri(path: Path) -> str:
     return _uri(path.parent) + "/" + path.name if _uri(path.parent) != "." else path.name
 
 
+def _out_of_reach(entry: Path) -> str | None:
+    """Why nobody can say what an entry is: its folder may be listed and not entered, or it is gone by now. A link
+    that points at nothing is not one of these."""
+    try:
+        entry.lstat()
+        entry.stat()
+    except PermissionError as exc:
+        return exc.__class__.__name__
+    except OSError as exc:
+        return None if entry.is_symlink() else exc.__class__.__name__
+    return None
+
+
 def walk(
     root: Path,
     also: tuple[Path, ...] = (),
@@ -310,6 +323,12 @@ def walk(
         )
 
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False, onerror=unlisted):
+        for names in (dirnames, filenames):
+            for name in list(names):
+                entry = Path(dirpath, name)
+                if (why := _out_of_reach(entry)) is not None:
+                    names.remove(name)
+                    gaps.append((entry, f"{NOT_OPENED_PREFIX}: it cannot be looked at ({why}), so it was not read"))
         if enter is not None:
             dirnames[:] = [n for n in sorted(dirnames) if Path(dirpath, n).is_symlink() or enter(Path(dirpath, n))]
         for name in dirnames:
@@ -616,7 +635,8 @@ def _combine(sources: list[Source]) -> str:
     parts: list[str] = []
     line = 1
     for s in sources:
-        text = s.text if s.text.endswith("\n") else s.text + "\n"
+        text = s.text.removeprefix("\ufeff")  # the mark is for the start of a file, and in between it is a letter
+        text = text if text.endswith("\n") else text + "\n"
         s.start, s.lines = line, text.count("\n")
         parts.append(text)
         line += s.lines + 1  # the separator line

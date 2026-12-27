@@ -48,9 +48,11 @@ One screen: the three findings to look at first with file and line, how many the
 and what to run next. It uses the rules of `gate`, so a pipeline says the same. Nothing is changed, sent or run.
 
 A Helm chart and a kustomization are not manifests yet, so `start` names them with the command that checks what they
-become (`kube-noob gate --chart DIR`, `kubectl kustomize DIR | kube-noob gate -f -`). `node_modules`, `vendor` and
-caches are left out, and named. The same object in `dev/` and in `prod/` is counted and is no finding; `gate` on both
-folders together does call it one, so give it one environment at a time.
+become (`kube-noob gate --chart DIR`, `kubectl kustomize DIR | kube-noob gate -f -`). So it does with a helmfile, a
+`HelmRelease`, an Argo CD `Application`, a template such as `pod.yaml.j2`, a manifest in JSON and a file that it cannot
+read. `node_modules`, `vendor` and caches are left out, and named. A file whose name says nothing of a manifest, such as
+`notes.txt`, is not opened. The same object in `dev/` and in `prod/` is counted and is no finding; `gate` on both folders
+together does call it one, so the command it prints is about one of them.
 
 Exit codes: 0 nothing at high or above, and everything was read; 1 a finding at high or above; 5 something was not
 looked at, or there was nothing to read.

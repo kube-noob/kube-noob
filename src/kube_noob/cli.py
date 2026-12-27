@@ -163,7 +163,7 @@ def _manifest_sources(a: argparse.Namespace) -> tuple[str, list[dict[str, str]],
         # replaces. `sep.join(parts)` alone is not that text -- joining one part inserts no separator.
         before = (sep.join(parts) + sep) if parts else ""
         sources.append((path, before.count("\n") + 1))
-        parts.append(text)
+        parts.append(text.removeprefix("\ufeff"))  # the mark is for the start of a file; in between it is a letter
     return sep.join(parts), bad, sources
 
 
@@ -3544,8 +3544,8 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         "Containerfiles in it with the rules of `gate`, shows the three findings to look at first, names what it did "
         "not look at (a chart, a kustomization, a file it cannot read) with the command that does, and says what to "
         "run next. Offline: it starts no program, writes nothing and asks no cluster. Exit codes: 0 nothing at high "
-        "or above and everything was read, 1 a finding at high or above, 2 a usage error, 4 refused, 5 something was "
-        "not looked at. Example: kube-noob start",
+        "or above, and every file that is named like a manifest or a Containerfile was read; 1 a finding at high or "
+        "above; 2 a usage error; 4 refused; 5 something was not looked at. Example: kube-noob start",
     )
     stt.add_argument("folder", nargs="?", default=".", metavar="FOLDER", help="the project (default: this folder)")
     stt.add_argument("--platform", choices=PLATFORMS, help="default: openshift when an object of it is there")
@@ -10789,9 +10789,8 @@ def _start(a: argparse.Namespace, s: Settings, fmt: str) -> int:
     folder = Path(a.folder)
     if not folder.is_dir():
         raise ConfigError(f"{a.folder}: not a folder; for one file, kube-noob audit -f FILE")
-    platform = a.platform or (s.default_platform if s.default_platform != "kubernetes" else None)
     try:
-        report = start.report(folder, platform=platform, version=a.pversion)
+        report = start.report(folder, platform=a.platform, version=a.pversion, default=s.default_platform)
     except gate.GateError as exc:
         raise ConfigError(str(exc)) from exc
     _tprint(start.text(report)) if a.format == "text" else _emit(report, fmt)

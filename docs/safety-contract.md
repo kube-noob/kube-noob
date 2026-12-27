@@ -377,6 +377,8 @@ Where it is applied (found in the code):
 - `kube_noob/evals/problems.py` `parse` calls `sanitize.safe_load_bounded`
 - `kube_noob/firstseen.py` `_load` calls `sanitize.loads_bounded`
 - `kube_noob/firstseen.py` `report` calls `sanitize.visible`
+- `kube_noob/folder.py` `_documents` calls `sanitize.safe_load_all_bounded`
+- `kube_noob/folder.py` `_json` calls `sanitize.loads_all_bounded`
 - `kube_noob/follow.py` `text` calls `sanitize.defuse_service_messages`
 - `kube_noob/follow.py` `text` calls `sanitize.visible`
 - `kube_noob/gate.py` `_annotation_data` calls `sanitize.defuse_service_messages`
@@ -458,7 +460,9 @@ Where it is applied (found in the code):
 - `kube_noob/sources/db_bundle.py` `build` calls `sanitize.loads_bounded`
 - `kube_noob/sources/jira.py` `insights_markdown` calls `sanitize.visible_lines`
 - `kube_noob/sources/jira.py` `load_state` calls `sanitize.loads_bounded`
-- `kube_noob/start.py` `_documents` calls `sanitize.safe_load_all_bounded`
+- `kube_noob/start.py` `_say` calls `sanitize.one_line`
+- `kube_noob/start.py` `_word` calls `sanitize.defuse_service_messages`
+- `kube_noob/start.py` `_word` calls `sanitize.defuse_workflow_commands`
 - `kube_noob/start.py` `_word` calls `sanitize.one_line`
 - `kube_noob/ticket_changes.py` `sync_state` calls `sanitize.loads_bounded`
 - `kube_noob/tickets.py` `_clip` calls `sanitize.visible`
