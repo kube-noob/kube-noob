@@ -1,0 +1,92 @@
+# kube-noob-watch: compare a running image id with the one a change named.
+# This is a contract, not a release. The image is not published. Do not apply this until that
+# image exists. It does not scan packages, walk layers, or read a container runtime.
+# It may get, list and watch pods, services, ingresses and network policies. Nothing else.
+# Budget: 100m CPU, 128Mi. No hostPath, no host namespaces, no privilege, no Secret.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: kube-noob-watch
+  namespace: kube-noob
+  labels:
+    app.kubernetes.io/name: kube-noob-watch
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: kube-noob-watch
+  labels:
+    app.kubernetes.io/name: kube-noob-watch
+rules:
+  - apiGroups: [""]
+    resources: ["pods", "services"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["ingresses", "networkpolicies"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: kube-noob-watch
+  labels:
+    app.kubernetes.io/name: kube-noob-watch
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: kube-noob-watch
+subjects:
+  - kind: ServiceAccount
+    name: kube-noob-watch
+    namespace: kube-noob
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: kube-noob-watch
+  namespace: kube-noob
+  labels:
+    app.kubernetes.io/name: kube-noob-watch
+  annotations:
+    kube-noob.com/watch: read-only image id comparison; does not scan packages
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: kube-noob-watch
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: kube-noob-watch
+    spec:
+      serviceAccountName: kube-noob-watch
+      automountServiceAccountToken: true
+      hostNetwork: false
+      hostPID: false
+      hostIPC: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: watch
+          image: example.invalid/kube-noob-watch:not-released
+          imagePullPolicy: IfNotPresent
+          args: ["watch", "--api-only"]
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65534
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            privileged: false
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 20m
+              memory: 64Mi
+            limits:
+              cpu: 100m
+              memory: 128Mi
+          volumeMounts: []
+      volumes: []
