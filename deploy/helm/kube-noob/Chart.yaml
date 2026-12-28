@@ -22,6 +22,7 @@ annotations:
     - name: website
       url: https://kube-noob.com
   artifacthub.io/changes: |
+    - "A byte order mark in front of an alert let the alert's own text choose the namespace of a suggested command (G689)."
     - "`kube-noob posture incidents` says which alerts are one incident, and who began it (G687)."
     - "`kube-noob posture detections --follow` tells of an attack while it happens (G686)."
     - "`kube-noob withdrawn` names the answers of released versions that were wrong (G685)."
