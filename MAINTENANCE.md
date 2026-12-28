@@ -9,7 +9,7 @@ everything else.
 
 ## Project status
 
-**Pre-1.0.** The first release (v0.1.0) was tagged 2026-10-27 and v0.15.0 on 2026-12-18: 24 releases in fifty-two days.
+**Pre-1.0.** The first release (v0.1.0) was tagged 2026-10-27 and v0.18.0 on 2026-12-28: 27 releases in sixty-two days.
 That pace means active development, not a stable contract. Until 1.0:
 
 - Rule ids are stable once published. A rule is deprecated, never silently repurposed.
