@@ -499,6 +499,7 @@ Where it is applied (found in the code):
 - `kube_noob/vuln/layers.py` `instruction` calls `sanitize.one_line`
 - `kube_noob/vuln/layers.py` `read` calls `sanitize.loads_bounded`
 - `kube_noob/vuln/layers.py` `text` calls `sanitize.one_line`
+- `kube_noob/vuln/ledger.py` `Ledger.open` calls `sanitize.loads_bounded`
 - `kube_noob/vuln/osv.py` `build` calls `sanitize.loads_bounded`
 - `kube_noob/vuln/reports.py` `_s` calls `sanitize.visible_squeezed`
 - `kube_noob/vuln/reports.py` `parse` calls `sanitize.loads_bounded`

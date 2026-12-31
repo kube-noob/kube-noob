@@ -112,7 +112,7 @@ MAX_FILES = 512
 BINARY_ALLOWED = frozenset({Path(".claude-plugin/icon.png")})
 _SKIP_PARTS = frozenset({"__pycache__", ".venv", ".pytest_cache"})
 #: Data that only a command of the CLI reads. The server has no such tool, and the plugin directory takes text only.
-CLI_DATA = (Path("data") / "recordings", Path("data") / "rhacs")
+CLI_DATA = (Path("data") / "recordings", Path("data") / "rhacs", Path("data") / "product_names.tsv")
 _NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*")
 
 

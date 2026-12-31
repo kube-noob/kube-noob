@@ -137,7 +137,7 @@ def test_githubs_own_way_to_write_versions_is_read(tmp_path: Path, capsys: pytes
 def test_a_name_alone_is_to_check_and_never_affected(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     r1 = rec("CVE-2026-1000", [below("8.23.4", vendor="websockets", product="ws")])
     code, r = ask(tmp_path, capsys, sbom("pkg:npm/ws@8.16.0"), r1)
-    assert (code, one(r)["answer"], one(r)["matchedBy"]) == (5, "open", "name")
+    assert (code, one(r)["answer"], one(r)["matchedBy"]) == (5, "open", "known name")
     code, r = ask(
         tmp_path,
         capsys,

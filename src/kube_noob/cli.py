@@ -2094,20 +2094,71 @@ def _policy_images(a: argparse.Namespace, fmt: str) -> int:
     return gate.exit_code(told)
 
 
+def _programs_of(paths: list[str], named: list[tuple[str, Any]]) -> tuple[list[tuple[str, Any]], list[Any]]:
+    """The images given as such, each beside its report where there is one (`kube-noob vuln early --image`)."""
+    import json as _j
+    from datetime import UTC, datetime
+
+    from kube_noob.build import oci
+    from kube_noob.vuln import reports as rep
+    from kube_noob.vuln import scan
+
+    out = list(named)
+    programs: list[Any] = [None] * len(named)
+    for path in paths:
+        with scan.layout(Path(path)) as root:
+            for fs in oci.each(root, keep=scan._keep, platform=None, absent=[]):
+                image = scan.read(fs, fs.annotations.get("io.containerd.image.name") or Path(path).name)
+                mine = [
+                    i for i, (_, r) in enumerate(named) if {x.rpartition("@")[2] for x in r.image.digests} & fs.digests
+                ]
+                for i in mine:
+                    programs[i] = image.languages
+                if not mine:
+                    listed = scan.trivy(scan.Result(image, [], image.gaps, [], {}, {}), datetime.now(UTC))
+                    one = rep.parse(_j.dumps(listed), path)
+                    one.sbom = True  # its packages were read, and no scanner was asked
+                    out.append((path, one))
+                    programs.append(image.languages)
+    return out, programs
+
+
 def _vuln_early(a: argparse.Namespace, found: list[Any], fmt: str) -> int:
     """`kube-noob vuln early` (G696)."""
-    from kube_noob.vuln import coverage, early
+    from kube_noob import running as running_
+    from kube_noob.build.oci import LayoutError
+    from kube_noob.vuln import coverage, early, scan
+    from kube_noob.vuln.ledger import Ledger, LedgerError
+    from kube_noob.yamlio import load_documents
 
-    if a.report.count("-") > 1:
+    if [*a.report, *(a.running or [])].count("-") > 1:
         raise ConfigError("only one input can come from stdin")
+    if not (a.report or a.image or a.running):
+        raise ConfigError("give an image: its report or SBOM (-r), the image itself (--image), or the pods (--running)")
     after = None
     if a.published_since:
         day = a.published_since if len(a.published_since) > 10 else f"{a.published_since}T00:00:00Z"
         if (after := coverage.moment(day)) is None:
             raise ConfigError("--published-since: give a day (2026-12-20) or a time (2026-12-20T14:00:00Z)")
     try:
-        told = early.report(list(zip(a.report, found, strict=True)), [Path(p) for p in a.cve_list], after)
-    except early.EarlyError as exc:
+        named = list(zip(a.report, found, strict=True))
+        ledger = Ledger.open(Path(a.ledger)) if a.ledger else None
+        read, programs = _programs_of(a.image, named)
+        running = []
+        if a.running:
+            with _whole_cluster("vuln early"):
+                docs = [d.data for _, text in _yaml_files(a.running) for d in load_documents(text)]
+                refs = running_.boxes([o for o in docs if isinstance(o, dict)], running_._Report())[0]
+                running = [(b.asked, b.ran, b.where) for b in refs]
+        euvd = early.euvd_ids(_read(a.euvd).splitlines()) if a.euvd else None
+        if euvd is not None and not euvd:
+            raise ConfigError(f"{a.euvd}: no line has a CVE id and an EUVD id")
+        told = early.report(
+            read, [Path(p) for p in a.cve_list], after, programs=programs, running=running, euvd=euvd, ledger=ledger
+        )
+        if ledger is not None:
+            ledger.save(Path(a.ledger))
+    except (early.EarlyError, LedgerError, LayoutError, scan.ScanError, OSError) as exc:
         raise ConfigError(str(exc)) from exc
     _tprint(early.text(told)) if a.format == "text" else _emit(told, fmt)
     return early.exit_code(told)
@@ -3965,8 +4016,21 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         "app.cdx.json --cve-list 2026-12-31_delta_CVEs_at_0500Z.zip --format text",
     )
     ve.add_argument(
-        "-r", "--report", action="append", required=True, help="an image's report or SBOM (JSON), - for stdin; repeat"
+        "-r", "--report", action="append", default=[], help="an image's report or SBOM (JSON), - for stdin; repeat"
     )
+    ve.add_argument(
+        "--image", action="append", default=[], help="the image itself (an OCI layout or archive): says also what its "
+        "Go programs hold, so a hole in what they do not hold is left out; repeat",
+    )  # fmt: skip
+    ve.add_argument(
+        "--running", action="append", help="the pods (kubectl get pods -A -o json): holds Red Hat's own images to what "
+        "Red Hat says of them, also without a report; repeat",
+    )  # fmt: skip
+    ve.add_argument(
+        "--ledger", default=None, help="a file that is kept between two runs: says what is new and what is gone, "
+        "how many hours ahead of each scanner this was, and learns which package a product name means",
+    )  # fmt: skip
+    ve.add_argument("--euvd", default=None, help="ENISA's list of EUVD and CVE ids, to name both")
     ve.add_argument(
         "--cve-list", action="append", required=True, help="records of the CVE List: a .zip, folder or file; repeat"
     )

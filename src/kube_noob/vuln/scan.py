@@ -29,6 +29,7 @@ from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from functools import cmp_to_key
+from itertools import zip_longest
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -62,23 +63,70 @@ class ScanError(ValueError):
 
 # -- versions ----------------------------------------------------------------------------------------------------------
 
-_MAVEN = {"alpha": 0, "a": 0, "beta": 1, "b": 1, "milestone": 2, "m": 2, "rc": 3, "cr": 3, "snapshot": 4, "": 5,
-          "final": 5, "ga": 5, "release": 5, "sp": 6}  # fmt: skip
+_MAVEN = ("alpha", "beta", "milestone", "rc", "snapshot", "", "sp")
+_SHORT = {"a": "alpha", "b": "beta", "m": "milestone"}  # where a number follows
+_SAME = {"ga": "", "final": "", "release": "", "cr": "rc"}
 
 
-def _maven(text: str) -> list[tuple[int, int, str]]:
-    """The parts of a version as Maven orders them: words by their meaning, then unknown words, then numbers."""
-    out: list[tuple[int, int, str]] = []
-    for part in re.findall(r"\d+|[a-z]+", text.lower()):
-        if part.isdigit():
-            out.append((8, int(part), ""))
+def _maven(text: str) -> list[Any]:
+    """A version as Maven's ComparableVersion reads it: numbers, words by their rank, and lists for what is behind a
+    hyphen or where digits and letters meet."""
+    top: list[Any] = []
+    now, lists = top, [top]
+
+    def deeper() -> None:
+        nonlocal now
+        if now:
+            now.append([])
+            now = now[-1]
+            lists.append(now)
+
+    pieces = re.findall(r"\d+|[^\d.-]+|[.-]", text.lower())
+    for i, p in enumerate(pieces):
+        after = pieces[i + 1] if i + 1 < len(pieces) else ""
+        if p in ".-":
+            if i == 0 or pieces[i - 1] in ".-":
+                now.append(0)
+            if p == "-":
+                deeper()
+            continue
+        if p.isdigit():
+            now.append(int(p))
         else:
-            while out and out[-1] == (8, 0, ""):  # 2.0-rc1 is 2-rc1
-                out.pop()
-            out.append((_MAVEN[part], 0, "") if part in _MAVEN else (7, 0, part))
-    while out and out[-1] in ((8, 0, ""), (5, 0, "")):
-        out.pop()
-    return out
+            if i and pieces[i - 1] == ".":  # 1.x is 1-x
+                deeper()
+            word = _SHORT.get(p, p) if after.isdigit() else p
+            word = _SAME.get(word, word)
+            now.append(str(_MAVEN.index(word)) if word in _MAVEN else f"{len(_MAVEN)}-{word}")
+        if after and after not in ".-":
+            deeper()
+    for one in reversed(lists):
+        for k in range(len(one) - 1, -1, -1):
+            if one[k] in (0, "5", []):
+                del one[k]
+            elif not isinstance(one[k], list):
+                break
+    return top
+
+
+def _maven_order(a: Any, b: Any) -> int:
+    """Maven's own order of two parts, None for one that is not there."""
+    if a is None:
+        return 0 if b is None else -_maven_order(b, None)
+    if isinstance(a, list):
+        if b is None:
+            return next((o for x in a if (o := _maven_order(x, None))), 0)
+        if not isinstance(b, list):
+            return -1 if isinstance(b, int) else 1
+        return next((o for x, y in zip_longest(a, b) if (o := _maven_order(x, y))), 0)
+    if isinstance(a, int):
+        if b is None:
+            return int(a != 0)
+        return int(a > b) - int(a < b) if isinstance(b, int) else 1
+    if b is None or isinstance(b, str):
+        other = "5" if b is None else b
+        return int(a > other) - int(a < other)
+    return -1
 
 
 def _gem(text: str) -> list[tuple[int, int, str]]:
@@ -96,9 +144,10 @@ def order(kind: str, a: str, b: str) -> int | None:
     if kind in {"maven", "gem"}:
         if not re.match(r"\d", a) or not re.match(r"\d", b) or max(len(a), len(b)) > 200:
             return None
-        x, y = (_maven if kind == "maven" else _gem)(a), (_maven if kind == "maven" else _gem)(b)
-        end = (5, 0, "") if kind == "maven" else (1, 0, "")
-        size = max(len(x), len(y))
+        if kind == "maven":
+            return _maven_order(_maven(a), _maven(b))
+        x, y = _gem(a), _gem(b)
+        size, end = max(len(x), len(y)), (1, 0, "")
         x, y = x + [end] * (size - len(x)), y + [end] * (size - len(y))
         return (x > y) - (x < y)
     if kind == "golang":
@@ -124,12 +173,13 @@ def _sorted(kind: str) -> Any:
 
 def speaks(kind: str, ours: str, adv: osv.Advisory) -> tuple[bool | None, str]:
     """Whether an advisory's ranges hold a version, None when that cannot be told; and the version that has the fix."""
-    if ours in adv.versions:
-        inside: bool | None = True
-    else:
-        inside = False
-    fixes: list[str] = []
+    inside = ours in adv.versions
     unclear = False
+    if not inside:  # 2.0 is 2.0.0, and v1.0 is 1.0
+        listed = [order(kind, ours, v) for v in adv.versions]
+        inside = 0 in listed
+        unclear = None in listed
+    fixes: list[str] = []
     for r in adv.ranges:
         if r["type"] == "GIT":
             continue
@@ -144,6 +194,7 @@ def speaks(kind: str, ours: str, adv: osv.Advisory) -> tuple[bool | None, str]:
         fixes += [v for v, o in ends if o is not None and o < 0]
         if any(o is not None and o >= 0 for o in limits):
             continue
+        unclear = unclear or not held["introduced"]
         for start in held["introduced"]:
             began = 1 if start == "0" else order(kind, ours, start)
             if began is None:
@@ -262,6 +313,25 @@ def _since(fs: oci.ImageFiles, kind: str) -> dict[tuple[str, str], int]:
     return out
 
 
+def _grouped(found: Iterable[lang.Found]) -> Iterable[Row]:
+    """One row for each package and version, with every file that it is in."""
+    grouped: dict[tuple[str, str, str], Row] = {}
+    for f in found:
+        at = f"{f.path}!{f.inside}" if f.inside else f.path
+        one = grouped.setdefault((f.ecosystem, f.name, f.version), Row(f.ecosystem, f.name, f.version, f.purl))
+        one.paths.append(at)
+        one.layer = min(one.layer or f.layer, f.layer)
+    return grouped.values()
+
+
+def _of_others(image: Image, data: osv.Data) -> set[str]:
+    """The files of packages that no advisory of the distribution speaks of. A vendor's own package looks like the
+    distribution's in the records, and nobody there looks after the jars and modules that it brings."""
+    owned = image.languages.owned
+    known = {by: data.speaks_of(image.kind, by) for by in set(owned.values())}
+    return {path for path, by in owned.items() if not known[by]}
+
+
 def read(fs: oci.ImageFiles, label: str) -> Image:
     system = contents._os(fs)
     if system.get("ID") in {"redhat"}:
@@ -292,14 +362,13 @@ def read(fs: oci.ImageFiles, label: str) -> Image:
             row.arch, row.layer = p.arch, at_layer
             out.rows.append(row)
     owners = held.owner if held else None
-    out.languages = lang.collect(fs, lambda path: owners is not None and path in owners)
-    grouped: dict[tuple[str, str, str], Row] = {}
-    for f in out.languages.packages:
-        at = f"{f.path}!{f.inside}" if f.inside else f.path
-        one = grouped.setdefault((f.ecosystem, f.name, f.version), Row(f.ecosystem, f.name, f.version, f.purl))
-        one.paths.append(at)
-        one.layer = min(one.layer or f.layer, f.layer)
-    out.rows += grouped.values()
+
+    def owner(path: str) -> str:
+        by = owners.get(path) if owners else None
+        return (by.source or by.name) if by else ""
+
+    out.languages = lang.collect(fs, owner)
+    out.rows += _grouped(f for f in out.languages.packages if f.path not in out.languages.owned)
     # A program from nowhere but Go modules is what an image without a system is made of, and it says what it holds.
     whole = bool(out.languages.packages) and not system and held is None
     out.gaps += [f["title"] + ": " + f["detail"] for f in said.findings]
@@ -411,20 +480,32 @@ def _once(hits: list[Hit]) -> list[Hit]:
     return out
 
 
-def _go(
-    row: Row, hits: list[Hit], data: osv.Data, holds: dict[str, frozenset[str] | None]
-) -> tuple[list[Hit], int, list[str]]:
+def reached(held: lang.Languages, paths: Iterable[str], package: str, functions: Sequence[str]) -> bool:
+    """Whether one of the Go programs holds the package, and one of the functions where they are named."""
+    low = osv.plain("golang", package)
+    for path in paths:
+        packages, calls = held.holds.get(path), held.calls.get(path)
+        if packages is None:
+            return True
+        if any(osv.plain("golang", x) == low for x in packages) and (
+            not functions or calls is None or any(lang.mark(package, f) in calls for f in functions)
+        ):
+            return True
+    return False
+
+
+def _go(row: Row, hits: list[Hit], data: osv.Data, held_by: lang.Languages) -> tuple[list[Hit], int, list[str]]:
     """What of a Go module's holes is in the programs: a module is named whole, and a program holds the packages of it
     that it uses. The names of its functions say which. Returns the hits, how many are in code that no program holds,
     and what cannot be told."""
-    tables = [holds.get(p) for p in row.paths]
+    tables = [held_by.holds.get(p) for p in row.paths]
     known = [t for t in tables if t is not None]
     held = {osv.plain("golang", x) for t in known for x in t}
     whole = len(known) == len(tables)
     kept, absent = [], 0
     for h in hits:
         named = [i for a in h.advisories for i in a.imports] if all(a.imports for a in h.advisories) else []
-        if named and whole and not any(osv.plain("golang", i) in held for i in named):
+        if named and whole and not any(reached(held_by, row.paths, i, f) for i, f in named):
             absent += 1
         else:
             kept.append(h)
@@ -481,7 +562,8 @@ def layout(path: Path) -> Iterator[Path]:
             raise ScanError(f"{path.name}: not an archive that can be read: {str(exc)[:100]}") from exc
         if not Path(tmp, "index.json").is_file():
             raise ScanError(
-                f"{path.name}: holds no OCI layout. Write one with `skopeo copy docker-daemon:NAME:TAG oci:FOLDER`"
+                f"{path.name}: holds no OCI layout. Write one with `skopeo copy docker-daemon:NAME:TAG oci:FOLDER` or "
+                "`podman save --format oci-archive`"
             )
         yield Path(tmp)
 
@@ -527,6 +609,18 @@ def judge(
                 f"the advisories of {b} come with a fix, so a hole that {b} has not fixed is in none of them"
                 for b in sorted(asked & osv.FIXED_ONLY)
             ]
+    others = _of_others(image, data)
+    if others:
+        image.rows += _grouped(f for f in image.languages.packages if f.path in others)
+    left = sum(f.path in image.languages.owned and f.path not in others for f in image.languages.packages)
+    if left:
+        image.notes.append(f"{left} packages of a language are in files of the system's packages, and judged as those")
+    std = any(r.name == "stdlib" and r.kind == "golang" for r in image.rows)
+    if std and "Go" in data.ecosystems and not data.speaks_of("golang", "stdlib"):
+        gaps.append(
+            "the data hold no advisories for Go's standard library, which GitHub's do not have. Go's own are in "
+            "https://osv-vulnerabilities.storage.googleapis.com/Go/all.zip"
+        )
     kinds = {r.kind for r in image.rows} - {"deb", "rpm", "apk"}
     for kind in sorted(kinds):
         if _NEEDS[kind] in data.ecosystems:
@@ -552,7 +646,7 @@ def judge(
         elif _NEEDS[row.kind] in data.ecosystems:
             got, open_ = ask(row, data, [_NEEDS[row.kind]])
             if row.kind == "golang":
-                got, gone, more = _go(row, got, data, image.languages.holds)
+                got, gone, more = _go(row, got, data, image.languages)
                 absent += gone
                 open_ += more
         else:
@@ -561,8 +655,8 @@ def judge(
         unsure += open_
     if absent:
         image.notes.append(
-            f"{absent} advisories are left out: they are about Go packages that no program here holds, going by the "
-            "names of its functions"
+            f"{absent} advisories are left out: they are about Go packages or functions that no program here holds, "
+            "going by the names of its functions"
         )
     for h in hits:
         entry = kev.get(h.cve) if kev and h.cve else None
@@ -582,6 +676,8 @@ def judge(
         why = " of no package, which does not say what it is made of" if what in {"a program", "a library"} else ""
         gaps.append(f"{what}{why}: {_brief(paths)}")
     for path, names in sorted(image.languages.versionless.items()):
+        if path in image.languages.owned and path not in others:
+            continue
         spoken = [n for n in names if data.speaks_of("golang", n)]
         if spoken and not taken(path):
             gaps.append(

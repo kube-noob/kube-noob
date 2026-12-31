@@ -168,12 +168,18 @@ def test_a_language_package_of_the_system_is_the_distributions_to_judge(
         adv("GHSA-1", "PyPI", "requests", ("introduced", "0"), ("fixed", "2.31.0"), aliases=["CVE-2023-1001"]),
         adv("GHSA-2", "PyPI", "jinja2", ("introduced", "0"), ("fixed", "3.1.3"), aliases=["CVE-2024-1002"]),
         adv("PYSEC-2", "PyPI", "Jinja2", ("introduced", "0"), ("fixed", "3.1.3"), aliases=["CVE-2024-1002", "GHSA-2"]),
-        adv("DEBIAN-CVE-2024-1002", "Debian:12", "other", ("introduced", "0")),
+        adv("DEBIAN-CVE-2024-1002", "Debian:12", "requests", ("introduced", "0"), ("fixed", "2.1")),
     )
     _, r = ask(tmp_path, capsys, image(tmp_path / "i", files), *advs)
     assert [(f["id"], f["package"], sorted(f["advisories"])) for f in r["findings"]] == [
         ("CVE-2024-1002", "Jinja2", ["GHSA-2", "PYSEC-2"])
     ]
+    assert "1 packages of a language are in files of the system's packages" in " ".join(r["notes"])
+    # A vendor's own package stands in the same records, and no advisory of the distribution speaks of it.
+    _, r = ask(
+        tmp_path, capsys, image(tmp_path / "i2", files), *advs[:3], adv("D-1", "Debian:12", "x", ("introduced", "0"))
+    )
+    assert {f["package"] for f in r["findings"]} == {"Jinja2", "requests"}
 
 
 def go(mods: str, functions: list[str] | None, version: str = "go1.24.4") -> bytes:
@@ -197,6 +203,7 @@ def go(mods: str, functions: list[str] | None, version: str = "go1.24.4") -> byt
     return out
 
 
+STD = adv("GO-0", "Go", "stdlib", ("introduced", "0"), ("fixed", "1.2.0"))
 OTEL = "path\texample.com/app\nmod\texample.com/app\t(devel)\t\ndep\tgo.example.com/otel\tv1.0.0\th1:x=\n"
 
 
@@ -218,23 +225,45 @@ def test_go_says_which_packages_a_program_holds(tmp_path: Path, capsys: pytest.C
     }
     want = {"both": ["CVE-2026-1001", "CVE-2026-1002"], "none": [], "deeper": []}
     for what, functions in held.items():
-        code, r = ask(tmp_path, capsys, image(tmp_path / what, {"app": go(OTEL, functions)}), inner, named)
+        code, r = ask(tmp_path, capsys, image(tmp_path / what, {"app": go(OTEL, functions)}), inner, named, STD)
         assert sorted(f["id"] for f in r["findings"]) == want[what], what
         assert code == (1 if want[what] else 0), r
         assert want[what] or "2 advisories are left out" in " ".join(r["notes"])
-    code, r = ask(tmp_path, capsys, image(tmp_path / "gone", {"app": go(OTEL, None)}), inner, named)
+    code, r = ask(tmp_path, capsys, image(tmp_path / "gone", {"app": go(OTEL, None)}), inner, named, STD)
     assert [f["id"] for f in r["findings"]] == ["CVE-2026-1002"] and "GHSA-1" in " ".join(r["notDetermined"])
+
+
+def test_go_says_which_functions_a_program_holds(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    where = [{"path": "go.example.com/otel/trace", "symbols": ["Tracer.Start", "Parse"]}]
+    entry = {"ecosystem_specific": {"imports": where}}
+    about = adv("GO-1", "Go", "go.example.com/otel", ("introduced", "0"), entry=entry)
+    held = {
+        "a method": (["(*Tracer).Start"], 1), "a closure in it": (["(*Tracer).Start.func1"], 1),
+        "of a value": (["Tracer.Start"], 1), "a generic function": (["Parse[...]"], 1),
+        "a bound method": (["(*Tracer).Start-fm"], 1), "another method": (["(*Tracer).End"], 0),
+        "another function": (["ParseAll"], 0),
+    }  # fmt: skip
+    for n, (what, (functions, want)) in enumerate(held.items()):
+        names = [f"go.example.com/otel/trace.{f}" for f in functions]
+        code, r = ask(tmp_path, capsys, image(tmp_path / str(n), {"app": go(OTEL, names)}), about, STD)
+        assert (code, len(r["findings"])) == (want, want), what
+    entry["ecosystem_specific"]["imports"] = [*where, {"path": "go.example.com/otel/trace"}]
+    whole = adv("GO-1", "Go", "go.example.com/otel", ("introduced", "0"), entry=entry)
+    layout = image(tmp_path / "all", {"app": go(OTEL, ["go.example.com/otel/trace.Other"])})
+    assert ask(tmp_path, capsys, layout, whole, STD)[0] == 1, (
+        "a package that is named whole is not narrowed by another entry"
+    )
 
 
 def test_a_go_program_built_from_a_folder_has_no_version(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     mods = "mod\tgo.example.com/etcd\t(devel)\t\ndep\tgo.example.com/a\tv1.0.0\n=>\t./a\t(devel)\t\n"
     layout = image(tmp_path / "i", {"etcd": go(mods, [])})
     about = adv("GHSA-1", "Go", "go.example.com/etcd", ("introduced", "0"), ("fixed", "3.5.0"))
-    code, r = ask(tmp_path, capsys, layout, about)
+    code, r = ask(tmp_path, capsys, layout, about, STD)
     assert code == 5 and "/etcd was built from a folder" in r["notDetermined"][0]
     other = adv("GHSA-2", "Go", "go.example.com/other", ("introduced", "0"))
-    assert ask(tmp_path, capsys, layout, other)[0] == 0
-    assert ask(tmp_path, capsys, layout, about, more=("--accept", "etc*"))[0] == 0
+    assert ask(tmp_path, capsys, layout, other, STD)[0] == 0
+    assert ask(tmp_path, capsys, layout, about, STD, more=("--accept", "etc*"))[0] == 0
 
 
 def test_go_before_1_18_is_named_and_not_called_clean(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -247,7 +276,8 @@ def test_go_before_1_18_is_named_and_not_called_clean(tmp_path: Path, capsys: py
 
 def test_the_table_of_functions_is_the_one_go_reads() -> None:
     held = lang._packages(go("", ["a.b/c%2ed/e.F", "net/http.(*S).Go", "main.main"]))
-    assert held == ["a.b/c.d/e", "main", "net/http", "runtime"]
+    assert held is not None and held[0] == ["a.b/c.d/e", "main", "net/http", "runtime"]
+    assert {lang.mark("net/http", "S.Go"), lang.mark("a.b/c.d/e", "F")} <= set(held[1])
     assert lang._packages(b"\xf1\xff\xff\xff\x00\x00\x01\x08" + b"\xff" * 80) is None
 
 
@@ -456,3 +486,63 @@ def test_an_advisory_of_ones_own_is_held_to_the_image(tmp_path: Path, capsys: py
     at = image(tmp_path / "img", {"app/node_modules/ws/package.json": b'{"name": "ws", "version": "8.1.0"}'})
     cli.main(["vuln", "scan", str(at), "--db", str(tmp_path / "own.db"), "--format", "text"])
     assert "ACME-2026-1" in capsys.readouterr().out
+
+
+def test_gos_standard_library_needs_gos_own_advisories(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    layout = image(tmp_path / "i", {"app": go(OTEL, [])})
+    code, r = ask(tmp_path, capsys, layout, adv("GHSA-1", "Go", "a.b/c", ("introduced", "0")))
+    assert code == 5 and "Go's standard library" in r["notDetermined"][0]
+
+
+def test_a_gem_that_comes_with_ruby_is_found(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    at = "usr/local/lib/ruby/gems/3.2.0/specifications/default/uri-0.12.0.gemspec"
+    about = adv("GHSA-1", "RubyGems", "uri", ("introduced", "0"), ("fixed", "0.12.1"))
+    assert ask(tmp_path, capsys, image(tmp_path / "i", {at: b"x"}), about)[0] == 1
+
+
+def test_a_list_of_versions_is_held_by_order_and_a_range_without_a_start_is_open(tmp_path: Path) -> None:
+    def said(kind: str, eco: str, ours: str, versions: list[str], events: list[Obj] | None) -> bool | None:
+        doc = adv("X-1", eco, "p", ("introduced", "0"))
+        entry = doc["affected"][0]
+        entry["versions"] = versions
+        entry["ranges"] = [{"type": "ECOSYSTEM", "events": events}] if events is not None else []
+        (tmp_path / "a.json").write_text(json.dumps(doc))
+        osv.build([tmp_path / "a.json"], tmp_path / "a.db")
+        data = osv.Data.open(tmp_path / "a.db")
+        (one,) = data.about(kind, ["p"], [eco])
+        data.close()
+        return scan.speaks(kind, ours, one)[0]
+
+    assert said("pypi", "PyPI", "2.0.0", ["2.0", "2.1"], None) is True
+    assert said("composer", "Packagist", "v1.2.0", ["1.2.0"], None) is True
+    assert said("pypi", "PyPI", "2.2", ["2.0", "2.1"], None) is False
+    assert said("npm", "npm", "1.0.0", [], []) is None
+
+
+def test_maven_orders_as_maven_does() -> None:
+    """The lists of ComparableVersionTest in Maven itself."""
+    words = (
+        "1-alpha2 1-alpha-123 1-beta-2 1-beta123 1-m2 1-m11 1-rc 1-snapshot 1 1-sp 1-sp2 1-sp123 1-abc 1-def 1-pom-1"
+    )
+    words += " 1-1-snapshot 1-1 1-2 1-123"
+    numbers = (
+        "2.0 2.0.a 2-1 2.0.2 2.0.123 2.1.0 2.1-a 2.1b 2.1-c 2.1-1 2.1.0.1 2.2 2.123 11.a2 11.a11 11.b2 11.b11 11.m2"
+    )
+    numbers += " 11.m11 11 11.a 11b 11c 11m"
+    for row in (words.split(), numbers.split()):
+        for i, a in enumerate(row):
+            for b in row[i + 1 :]:
+                assert (scan.order("maven", a, b), scan.order("maven", b, a)) == (-1, 1), (a, b)
+    for a, b in (("1", "1.0"), ("1", "1-ga"), ("1a1", "1-alpha-1"), ("1.x", "1-x"), ("1.0.0x", "1-x"), ("1rc", "1-cr")):
+        assert scan.order("maven", a, b) == 0, (a, b)
+    assert scan.order("maven", "1.0-1", "1.0.1") == -1
+
+
+def test_a_file_that_is_made_to_take_long_does_not() -> None:
+    """Counted in work and not in seconds: a line is read once, and a table is looked for a set number of times."""
+    said = lang._python(io.BytesIO(b"Version: 1\nName: x" + b" " * 60_000 + b"y"))
+    assert json.loads(said)["p"][0][1].endswith("y")
+    head = b"\xf1\xff\xff\xff\x00\x00\x01\x08" + struct.pack("<8Q", 3, 1, 0, 72, 80, 0, 0, 0)
+    good = go("", ["a.b/c.F"])
+    assert lang._packages(head * (lang._TABLES - 1) + good) is not None
+    assert lang._packages(head * (lang._TABLES + 1) + good) is None, "not known, and so nothing is left out"

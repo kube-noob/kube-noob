@@ -14,14 +14,16 @@ jars are opened in memory to a fixed depth.
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import re
 import struct
 import zipfile
 import zlib
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
+from itertools import islice
 from typing import IO, Any
 from urllib.parse import quote, unquote
 
@@ -65,12 +67,15 @@ class Languages:
     unnamed: dict[str, str] = field(default_factory=dict)
     #: Files that say what they are and could not be read
     broken: dict[str, str] = field(default_factory=dict)
-    #: How many packages lie in files of the operating system's own packages, which are the distribution's to judge
-    of_system: int = 0
+    #: path -> the package of the operating system that its records say it is from. What is in there is the
+    #: distribution's to judge, where the distribution knows that package at all.
+    owned: dict[str, str] = field(default_factory=dict)
     #: A Go program -> its modules that were built from a folder, itself among them, and so have no version
     versionless: dict[str, list[str]] = field(default_factory=dict)
     #: A Go program -> the packages whose functions it holds, None where its table of functions was not found
     holds: dict[str, frozenset[str] | None] = field(default_factory=dict)
+    #: A Go program -> `mark` of each function that it holds
+    calls: dict[str, frozenset[str]] = field(default_factory=dict)
 
 
 Row = list[str]  # ecosystem, name, version, inside
@@ -80,12 +85,12 @@ def _answer(
     rows: Iterable[Row] = (),
     unnamed: str = "",
     broken: str = "",
-    go: list[str] | None = None,
+    go: tuple[list[str], list[str]] | None = None,
     own: Iterable[str] = (),
 ) -> bytes:
     held: dict[str, Any] = {"p": list(rows)}
     if go is not None:
-        held["g"] = go
+        held["g"], held["f"] = go
     if own:
         held["o"] = sorted(set(own))
     if unnamed:
@@ -112,8 +117,12 @@ def _whole(f: IO[bytes], most: int) -> bytes | None:
 
 def _python(f: IO[bytes]) -> bytes:
     head = f.read(65_536).decode("utf-8", "replace").replace("\r\n", "\n").partition("\n\n")[0]
-    said = dict(re.findall(r"^(Name|Version):[ \t]*(\S[^\n]*?)[ \t]*$", head, re.MULTILINE)[::-1])
-    if "Name" not in said or "Version" not in said:
+    said: dict[str, str] = {}
+    for line in head.split("\n"):
+        key, _, value = line.partition(":")
+        if key in ("Name", "Version") and value.strip():
+            said.setdefault(key, value.strip())
+    if len(said) != 2:
         return _answer(broken="a Python package that does not say its name and version")
     return _answer([["pypi", said["Name"], said["Version"], ""]])
 
@@ -266,13 +275,35 @@ def _go(data: bytes) -> tuple[str, str] | None:
 
 #: What the table of functions begins with, as Go 1.18 and 1.20 write it, in both orders of bytes
 _TABLE = re.compile(rb"(?:[\xf0\xf1]\xff\xff\xff|\xff\xff\xff[\xf0\xf1])\x00\x00[\x01\x02\x04][\x04\x08]")
+_TABLES = 100  # beginnings that are tried: a program has one, and a made-up file can have a million
 _FUNCTION = re.compile(rb"(?:[\w.~%+-]+/)*[\w~%+-]+(?=\.)")
 
 
-def _packages(data: bytes) -> list[str] | None:
-    """The packages whose functions a Go program holds. The runtime needs the names to print a stack, so they stay when
-    a program is stripped, and what the linker left out is not among them. None where the table is not found."""
-    for m in _TABLE.finditer(data):
+def mark(package: str, function: str) -> str:
+    """A function under a short name: a program holds a hundred thousand. Two that share one read as being there."""
+    return hashlib.blake2b(f"{package.lower()}\0{function}".encode(), digest_size=6).hexdigest()
+
+
+def _marks(names: Iterable[bytes]) -> Iterator[str]:
+    """What the linker calls net/http.(*Server).Serve.func1 is in Go's advisories Server.Serve. Both that and Server
+    are kept, since T.Method and Function.func1 look alike: one too many is held to be there, and never one too few."""
+    for n in names:
+        m = _FUNCTION.match(n)
+        if not m:
+            continue
+        package = unquote(m[0].decode("ascii", "replace"))
+        rest = re.sub(r"\[.*\]", "", n[m.end() + 1 :].decode("utf-8", "replace")).replace("(*", "").replace(")", "")
+        parts = rest.removesuffix("-fm").split(".")
+        yield mark(package, parts[0])
+        if len(parts) > 1:
+            yield mark(package, f"{parts[0]}.{parts[1]}")
+
+
+def _packages(data: bytes) -> tuple[list[str], list[str]] | None:
+    """The packages whose functions a Go program holds, and the functions. The runtime needs the names to print a
+    stack, so they stay when a program is stripped, and what the linker left out is not among them. None where the
+    table is not found."""
+    for m in islice(_TABLE.finditer(data), _TABLES):
         at = m.start()
         end, wide = ("<" if data[at] in (0xF0, 0xF1) else ">"), data[at + 7]
         try:
@@ -282,11 +313,11 @@ def _packages(data: bytes) -> list[str] | None:
         first, last = said[3], said[4]  # after the number of functions and of files, and the start of the code
         if not 0 < first < last <= len(data) - at or last - first > 100_000_000:
             continue
-        names = data[at + first : at + last].split(b"\0")
-        if not any(n.startswith(b"runtime.") for n in names):
+        if data.find(b"\0runtime.", at + first, at + last) < 0:
             continue
+        names = data[at + first : at + last].split(b"\0")
         held = {f[0] for n in names if (f := _FUNCTION.match(n))}
-        return sorted(unquote(x.decode("ascii", "replace")) for x in held)
+        return sorted(unquote(x.decode("ascii", "replace")) for x in held), sorted(set(_marks(names)))
     return None
 
 
@@ -404,7 +435,7 @@ def reader(path: str) -> Callable[[IO[bytes]], bytes] | None:
             up[2] and up[0].rpartition("/")[2].startswith("@") and up[0].rpartition("/")[0].endswith("node_modules")
         )
         return _node if up[0].endswith("node_modules") or scoped else None
-    if name.endswith(".gemspec") and folder.endswith("/specifications"):
+    if name.endswith(".gemspec") and folder.endswith(("/specifications", "/specifications/default")):
         m = _GEM.fullmatch(name)
         gone = _answer(broken="a gemspec whose name holds no version")
         said = _answer([["gem", m["name"], m["version"], ""]]) if m else gone
@@ -420,24 +451,27 @@ def reader(path: str) -> Callable[[IO[bytes]], bytes] | None:
     return _program
 
 
-def collect(fs: Any, owned: Callable[[str], bool]) -> Languages:
-    """The packages in the final filesystem of an image. ``owned`` says of a path whether the operating system's own
-    records name it: what is in there is patched and judged by the distribution, under its own version."""
+def collect(fs: Any, owner: Callable[[str], str]) -> Languages:
+    """The packages in the final filesystem of an image. ``owner`` says of a path which package of the operating system
+    it is from, by the system's own records, and nothing where none is."""
     out = Languages()
     for path in sorted(fs.files):
         raw = fs.kept.get(path)
         if not raw or not raw.startswith(b'{"p"') or reader(path) is None:
             continue
         held = json.loads(raw)
-        if owned(path):
-            out.of_system += len(held["p"])
-            continue
+        if by := owner(path):
+            out.owned[path] = by
         layer = fs.layer_of.get(path, 0)
         out.packages += [Found(e, n, v, path, layer, inside) for e, n, v, inside in held["p"]]
         if any(e == "golang" for e, *_ in held["p"]):
             out.holds[path] = frozenset(held["g"]) if held.get("g") is not None else None
+            if held.get("f") is not None:
+                out.calls[path] = frozenset(held["f"])
         if held.get("o"):
             out.versionless[path] = held["o"]
+        if by:
+            continue
         if held.get("u"):
             out.unnamed[path] = held["u"]
         if held.get("b"):

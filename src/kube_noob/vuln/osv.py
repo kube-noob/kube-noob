@@ -25,7 +25,7 @@ from kube_noob import sanitize
 from kube_noob.vuln.reports import SEVERITY_RANK, _dict, _dicts, _list, _s
 
 Obj = dict[str, Any]
-FORMAT = 1
+FORMAT = 2
 MAX_RECORD = 32_000_000
 MAX_RECORDS = 2_000_000
 MAX_TOTAL = 40_000_000_000
@@ -257,10 +257,18 @@ def build(paths: Iterable[Path], target: Path) -> Obj:
     return {**said, "file": str(target), "unreadFiles": unread[:20], "otherEcosystems": skipped}
 
 
-def _imports(entry: Obj) -> list[str]:
-    """The Go packages the hole is in, which Go's own database names."""
+def _imports(entry: Obj) -> list[list[Any]]:
+    """The Go packages the hole is in and the functions of each, which Go's own database names."""
     rows = _dicts(_dict(entry.get("ecosystem_specific")).get("imports"))
-    return sorted({p for r in rows if isinstance(p := r.get("path"), str) and p})[:500]
+    out: dict[str, set[str] | None] = {}
+    for r in rows:
+        if not isinstance(path := r.get("path"), str) or not path:
+            continue
+        symbols = {x for x in _list(r.get("symbols")) if isinstance(x, str) and x}
+        # A package that is named without a function is in it as a whole, whatever another entry says.
+        whole = not symbols or (path in out and out[path] is None)
+        out[path] = None if whole else (out.get(path) or set()) | symbols
+    return [[p, sorted(f or ())[:2000]] for p, f in sorted(out.items())][:500]
 
 
 def _binaries(entry: Obj) -> list[str]:
@@ -287,7 +295,7 @@ class Advisory:
     ranges: tuple[Obj, ...]
     versions: tuple[str, ...]
     binaries: tuple[str, ...]
-    imports: tuple[str, ...]
+    imports: tuple[tuple[str, tuple[str, ...]], ...]  # a Go package, and its functions where they are named
 
 
 @dataclass
@@ -334,7 +342,8 @@ class Data:
                     continue
                 yield Advisory(
                     ident, eco, tuple(b["cves"]), tuple(b["aliases"]), b["title"], e["severity"], e["score"],
-                    tuple(e["ranges"]), tuple(e["versions"]), tuple(e["binaries"]), tuple(e["imports"]),
+                    tuple(e["ranges"]), tuple(e["versions"]), tuple(e["binaries"]),
+                    tuple((p, tuple(f)) for p, f in e["imports"]),
                 )  # fmt: skip
 
     def speaks_of(self, kind: str, name: str) -> bool:

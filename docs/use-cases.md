@@ -86,8 +86,8 @@ kube-noob --format json audit -f k8s/ --platform openshift --compact
 
 Each rule's constant fields -- title, severity, remediation, citations, controls and the rest -- are collected
 once into a `ruleInfo` map keyed by rule id instead of being repeated on every finding that rule produced. On
-this repository's `examples/` directory that is 683 findings over 26 rules, and the JSON goes from 861 268 to
-314 650 bytes with nothing dropped: `kube_noob.audit.compact.expand_report` turns it back into the flat report
+this repository's `examples/` directory that is 684 findings over 26 rules, and the JSON goes from 862 214 to
+315 223 bytes with nothing dropped: `kube_noob.audit.compact.expand_report` turns it back into the flat report
 exactly. The MCP and HTTP tool takes the same thing as `compact: true`, off by default so the flat shape stays
 what it was. The exit code is the audit's either way, so a gate reads the same verdict with the flag as without.
 
@@ -1716,7 +1716,7 @@ HIGH registry.example.com/web:1.4 has CVE-2026-1234
 
 ### Can we scan an image with nothing installed and nothing sent out?
 
-`vuln scan` reads the image as a folder or an archive (`docker save`, `skopeo copy`, `podman save`) and needs one file
+`vuln scan` reads the image as a folder or an archive (`docker save` from version 25, `skopeo copy`, `podman save --format oci-archive`) and needs one file
 of advisories. OSV publishes them for free and without an account, one archive for each system:
 
 ```bash
@@ -1731,14 +1731,15 @@ kube-noob vuln scan web.tar --db osv.db -o web.json --format text
   and other tools read it.
 - A folder with advisories of your own in OSV's format is read like the others. Nothing of it leaves the machine.
 - Exit 5 where the answer is not whole: the file has no advisories for the image's system, a program could not be read,
-  or the data are older than `--max-age` (7 days). It never says clean then.
+  or the data are older than `--max-age` (7 days). For Go take OSV's own archive: GitHub's has no advisories for Go's
+  standard library.
 - In a Go program the names of the functions say which packages are in it, also after `strip`. A hole in a package that
   is not in it is left out, and the report counts those.
 
 ### Can the cluster refuse images with known holes, without a webhook that can be down?
 
 ```bash
-kubectl get pods -A -o json > pods.json
+kubectl get pods,deployments,statefulsets,daemonsets,cronjobs -A -o json > pods.json
 kube-noob policy images -r web.json -r api.json --running pods.json --grace 14 -o gate.yaml --format text
 ```
 
@@ -1760,6 +1761,8 @@ exemptions:
 - `--only-scanned` also refuses images without a report, and `--max-scan-age 7` lets a scan count for seven days. With
   both, write the list again on each scan, or nothing new starts.
 - `kube-system` is left out. On OpenShift add `--openshift`.
+- The list has to be there: without the ConfigMap or its namespace nothing new starts. To take the gate away, delete
+  the binding first (`kubectl delete validatingadmissionpolicybinding kube-noob-images`).
 
 ### Which CVE of today touches our images, before the scanner says so?
 
@@ -1783,8 +1786,18 @@ CVE-2026-33818 high (CISA-ADP 7.5), public since 2026-08-13 21:58
 
 - It is affected where the record names the package itself (a package URL, a registry, a Go module's repository) and the
   version is in its range, or where Red Hat says in the record which build of its package has the fix.
-- Most records name only a product. A package of that name is listed to check, exit 5, and never called affected. One
-  that goes by another name is missed, so this is a warning ahead of the scanner and does not replace it.
+- Most records name only a product. A package of that name is listed to check, exit 5, and never called affected. For
+  1,685 names earlier CVEs have shown which package is meant ("isaacs node-tar" is npm's `tar`), and those are found
+  too. One that goes by another name is missed, so this is a warning ahead of the scanner and does not replace it.
+- `--ledger early.json` keeps one file between runs. Each run then says what is new, gone, rated anew or withdrawn, and
+  how many hours after the record each scanner's report had it. It learns names from what your scanner finds.
+- `--running pods.json` (`kubectl get pods -A -o json`) holds the Red Hat images in the cluster to what Red Hat says of
+  each in the record, by the build in its tag. No report is needed for that.
+- `--image web.tar` reads the image itself. A hole in a Go package or function that no program in it holds is left out.
+- Where CISA, Red Hat and the author rate it differently, it says on which question. What nobody has rated is listed
+  apart, since a gate on severity lets it through. `--euvd` takes ENISA's list and names the European id as well.
+- To have it run each hour for free, copy
+  [examples/early-warning/early-warning.yml](../examples/early-warning/early-warning.yml). It is off until you turn it on.
 - A few records do not say what they are about at all. Their number is in the summary, and they do not change the exit
   code unless there is nothing else.
 - Each CVE comes with everyone who rated it, whether it is used in attacks (CISA) and when Red Hat got to know of it,

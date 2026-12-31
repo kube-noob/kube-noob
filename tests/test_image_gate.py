@@ -97,7 +97,7 @@ def test_what_a_rule_refuses(
 def test_an_empty_scan_is_no_clean_image(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     empty = scan(tmp_path / "a.json", A, whole=False)
     code, r = run(capsys, "-r", empty)
-    assert code == 5 and r["count"]["ok"] == 0 and "not scanned whole" in r["notDetermined"][0]
+    assert code == 5 and r["count"]["ok"] == 0 and "not decided" in r["notDetermined"][0]
     out = tmp_path / "gate.yaml"
     run(capsys, "-r", empty, "--only-scanned", "-o", str(out))
     assert held(out)[f"sha256-{A}"].startswith("no;")
@@ -195,3 +195,35 @@ def test_a_hole_let_through_does_not_let_the_next_one_through(
 def test_a_list_that_a_configmap_does_not_hold_is_refused() -> None:
     with pytest.raises(gate.GateError, match="ConfigMap"):
         gate.params(gate.Verdict(f"{i:064x}", "x", "deny", "y" * 100) for i in range(9000))
+
+
+def test_a_hole_that_nobody_rated_is_not_decided(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    dull = scan(tmp_path / "a.json", A, "UNKNOWN")
+    code, r = run(capsys, "-r", dull)
+    assert code == 5 and r["images"][0]["verdict"] == "unknown" and "no severity" in r["images"][0]["why"]
+    assert run(capsys, "-r", scan(tmp_path / "b.json", A, "UNKNOWN", fixed=""))[0] == 0, "the rule asks for a fix"
+    assert run(capsys, "-r", dull, "--refuse", "exploited")[0] == 0
+
+
+def test_a_list_without_a_pod_is_no_list_of_what_runs(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    good = scan(tmp_path / "a.json", A)
+    for text in ("{}", '{"apiVersion": "v1", "kind": "List", "items": []}'):
+        (tmp_path / "p.json").write_text(text)
+        assert run(capsys, "-r", good, "--deny", "--running", str(tmp_path / "p.json"))[0] == 2
+
+
+def test_what_has_no_pod_now_is_looked_at_too(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    template = {"spec": {"containers": [{"name": "c", "image": "busybox:1"}]}}
+    job = {"apiVersion": "batch/v1", "kind": "CronJob", "metadata": {"name": "j", "namespace": "shop"},
+           "spec": {"schedule": "@daily", "jobTemplate": {"spec": {"template": template}}}}  # fmt: skip
+    bad = {"spec": {"containers": [{"name": "c", "image": f"r.example.com/shop@sha256:{A}"}]}}
+    deploy = {"apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"name": "d", "namespace": "shop"},
+              "spec": {"replicas": 0, "template": bad}}  # fmt: skip
+    made = {**deploy, "kind": "ReplicaSet"}
+    made["metadata"] = {"name": "d-1", "namespace": "shop", "ownerReferences": [{"kind": "Deployment", "name": "d"}]}
+    (tmp_path / "w.yaml").write_text(yaml.safe_dump_all([job, deploy, made]))
+    report = scan(tmp_path / "a.json", A, "CRITICAL")
+    live = pods(tmp_path / "p.json", f"r.example.com/other@sha256:{B}")
+    code, r = run(capsys, "-r", report, "--running", live, "--running", str(tmp_path / "w.yaml"), "--deny")
+    assert code == 1
+    assert [s["container"] for s in r["couldNotStartAgain"]] == ["CronJob shop/j[c]", "Deployment shop/d[c]"]

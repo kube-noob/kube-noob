@@ -18,6 +18,14 @@ from typing import Any
 Obj = dict[str, Any]
 KUBECTL = sys.argv[1:]
 WRONG: list[str] = []
+#: A cluster in which one pod runs, whose image has a digest and no scan
+RUNS = {
+    "apiVersion": "v1",
+    "kind": "Pod",
+    "metadata": {"name": "x", "namespace": "shop"},
+    "spec": {"containers": [{"name": "c", "image": f"r.example.com/x@sha256:{'f' * 64}"}]},
+    "status": {"containerStatuses": [{"name": "c", "imageID": f"r.example.com/x@sha256:{'f' * 64}"}]},
+}
 BAD, GOOD, NEW, SOON, LATE = (
     f"r.example.com/{n}@sha256:{c * 64}" for n, c in zip(("bad", "good", "new", "soon", "late"), "abcde", strict=True)
 )
@@ -117,7 +125,7 @@ def main() -> int:
             {"image": LATE, "owner": "bob", "ticket": "SEC-2", "until": (end + timedelta(days=9)).strftime("%Y-%m-%d")},
         ]
         (t / "e.yaml").write_text(json.dumps({"exemptions": rows}))
-        (t / "pods.json").write_text(json.dumps({"apiVersion": "v1", "kind": "List", "items": []}))
+        (t / "pods.json").write_text(json.dumps(RUNS))
         reports = [x for n in ("bad", "good", "soon", "late") for x in ("-r", str(t / f"{n}.json"))]
         code, text = noob(
             "policy",

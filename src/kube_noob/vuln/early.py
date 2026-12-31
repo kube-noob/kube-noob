@@ -10,7 +10,12 @@ A record is written by whoever assigned it, and says what is affected in one of 
 - by a package URL, or a package's name and its registry;
 - by a repository on GitHub, which is the name of a Go module;
 - by Red Hat, in its own part of the record (``redhat-SADP``), with the builds that have the fix for each release;
+- by Red Hat again, with the build of its own images that has the fix;
 - by the name of a product. That is a name and no package: what has it is asked about, and never called affected.
+  Earlier CVEs show which package many of those names mean (`kube_noob.vuln.names`).
+
+A record about Go names the package and often the functions, and a program says which of them it holds. With the image
+itself, or a report of ``vuln scan``, what no program holds is left out.
 
 Offline: the archive is fetched by whoever runs this.
 """
@@ -22,15 +27,20 @@ import zipfile
 import zlib
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
+from functools import cmp_to_key
 from pathlib import Path
+from statistics import median
 from typing import Any
 
 from kube_noob import sanitize
-from kube_noob.vuln import affected, coverage, rpmver, vex
+from kube_noob.build import lang
+from kube_noob.vuln import affected, coverage, names, rpmver, vex
+from kube_noob.vuln.ledger import Image, Ledger, update
 from kube_noob.vuln.reports import (
     ECOSYSTEM_BY_PURL,
     SEVERITY_RANK,
+    ImageInfo,
     Package,
     ScanReport,
     _list,
@@ -42,6 +52,7 @@ from kube_noob.vuln.reports import (
 from kube_noob.vuln.reports import _dict as _d
 from kube_noob.vuln.reports import _dicts as _ds
 from kube_noob.vuln.sbom_diff import compare
+from kube_noob.vuln.scan import reached
 
 Obj = dict[str, Any]
 
@@ -67,11 +78,12 @@ _YES, _NO, _OPEN = "affected", "clean", "open"
 
 LIMITS = [
     "A record says what its author wrote. One that names only a product is looked for by that name, so a package that "
-    "goes by another name is missed.",
+    "goes by another name is missed, unless an earlier CVE showed it.",
     "A name that is the same is not the same package: such a match is for you to check, and is not called affected.",
     "A distribution takes a fix into an older version, so its package is only called affected where Red Hat says which "
     "build has the fix.",
-    "Whether the code that has the hole is used is not looked at.",
+    "Whether the code that has the hole is used is not looked at, but for Go: with --image, a hole in a package or "
+    "function that no program holds is left out.",
     "The Linux kernel is left out: a container runs on the kernel of its node.",
 ]
 
@@ -310,10 +322,12 @@ class _Shelf:
     modules: dict[str, list[Package]] = field(default_factory=dict)  # Go: without the /v2 of a later line
     listed: dict[tuple[str, str], str] = field(default_factory=dict)  # (CVE, package) -> the scanner's severity
     cves: set[str] = field(default_factory=set)
+    programs: lang.Languages | None = None  # what the image's Go programs hold, where the image was given
+    known: names.Names = field(default_factory=names.Names)
 
     @classmethod
-    def of(cls, r: ScanReport) -> _Shelf:
-        s = cls(r)
+    def of(cls, r: ScanReport, programs: lang.Languages | None = None, known: names.Names | None = None) -> _Shelf:
+        s = cls(r, programs=programs, known=known or names.Names())
         for p in {q.key: q for q in [*r.packages, *(f.package for f in (*r.findings, *r.suppressed))]}.values():
             full = _full(p)
             s.exact.setdefault((p.ecosystem, full), []).append(p)
@@ -373,6 +387,18 @@ def _repository(entry: Obj, links: set[str]) -> tuple[str, bool]:
     return (guess if guess in links else ""), False
 
 
+def _in_a_program(shelf: _Shelf, known: tuple[str, str], e: Obj) -> bool:
+    """Whether a Go program of the image holds what the record is about, True where that is not known."""
+    if known[0] != "golang" or shelf.programs is None or not shelf.programs.holds:
+        return True
+    package = _s(e.get("packageName"), 300)
+    functions = [_s(f.get("name"), 300) for f in _ds(e.get("programRoutines")) if f.get("name")]
+    # Where the name is the module's, all of it can be meant, and that says nothing of a package.
+    if not package or (known[1] in shelf.modules and known[1] != "stdlib"):
+        return True
+    return reached(shelf.programs, shelf.programs.holds, package, functions)
+
+
 def _majors(entry: Obj) -> int:
     """The highest first number of a version that an entry speaks of."""
     ends = [b for v in _ds(entry.get("versions")) for r in _bounds(v) or [] for _, b in r]
@@ -420,6 +446,90 @@ def _by_name(shelf: _Shelf, entry: Obj, known: str = "") -> Iterator[_Hit]:
         elif fix:
             why += f"; the product has the fix in {fix}"
         yield _Hit(p, _OPEN, "name", why)
+
+
+def _by_meaning(shelf: _Shelf, entry: Obj, cve: str) -> Iterator[_Hit]:
+    """The packages that an earlier CVE of this vendor and product was about."""
+    vendor, product = _s(entry.get("vendor"), 200), _s(entry.get("product"), 200)
+    for n in shelf.known.meant(vendor, product):
+        for p in shelf.exact.get((n.kind, _plain(n.kind, n.package)), []):
+            answer, fix = held(p.ecosystem, p.version, entry)
+            if answer == _NO:
+                continue
+            if n.cve == cve and answer == _YES:
+                yield _Hit(p, _YES, "known name", "", fix)
+                continue
+            times = f"{n.seen} earlier CVEs, such as {n.cve}, were" if n.seen > 1 else f"an earlier CVE, {n.cve}, was"
+            why = f"the record names {vendor} {product}, and {times} about this package under that name"
+            if answer == _OPEN:
+                why += "; whether this version is affected cannot be told"
+            yield _Hit(p, _OPEN, "known name", why, fix)
+
+
+# Red Hat's own images: catalog.redhat.com is the collection, and the name is that of the repository.
+_IMAGE = re.compile(r"(?:(?P<host>[^/]+)/)?(?P<path>[^@]+?)(?::(?P<tag>[\w][\w.-]*))?(?:@sha256:[0-9a-f]+)?\Z")
+_BUILD = re.compile(r"v?(\d+)\.(\d+)(?:\.[\w.]+)*-\w[\w.]*\Z")
+_HOSTS = ("registry.redhat.io", "registry.access.redhat.com", "registry.connect.redhat.com")
+
+
+def _line(version: str) -> str:
+    m = re.match(r"v?(\d+)\.(\d+)", version)
+    return f"{m[1]}.{m[2]}" if m else ""
+
+
+def _images(shelf: _Shelf, part: Obj) -> Iterator[_Hit]:
+    """What Red Hat says of this very image, by the repository's name and the build in its tag."""
+    refs = [m for n in (*shelf.report.image.names, *shelf.report.image.digests) if (m := _IMAGE.match(n))]
+    for path in dict.fromkeys(m["path"] for m in refs):
+        mine = [m for m in refs if m["path"] == path]
+        entries = [
+            e
+            for e in _ds(part.get("affected"))
+            if "/" in (name := _s(e.get("packageName"), 200).lower())
+            and ":" not in name
+            and "/containers" in _s(e.get("collectionURL"))
+            and f"/{path.lower()}".endswith(f"/{name}")
+        ]
+        if not entries:
+            continue
+        tag = next((m["tag"] for m in mine if m["tag"]), "")
+        build = tag.lstrip("v") if _BUILD.match(tag) else ""
+        p = Package(path, tag or "no tag", "image")
+        yield _of_image(p, build, tag, entries, any(m["host"] in _HOSTS for m in mine))
+
+
+def _of_image(p: Package, build: str, tag: str, entries: list[Obj], red_hats: bool) -> _Hit:
+    fixes = [
+        _s(v.get("version"), 200).lstrip("v")
+        for e in entries
+        for v in _ds(e.get("versions"))
+        if v.get("status") == "unaffected"
+    ]
+    if all(e.get("defaultStatus") == "unaffected" for e in entries):
+        return _Hit(p, _NO, "Red Hat", "")
+    same = [f for f in fixes if _line(f) and _line(f) == _line(tag)]
+    said = (
+        f"Red Hat has the fix in {', '.join(sorted(same or fixes)[:4])}" if fixes else "Red Hat has no build with a fix"
+    )
+    if not red_hats:
+        return _Hit(p, _OPEN, "Red Hat", f"an image of Red Hat has this name, and this is another registry; {said}")
+    if not fixes and any(e.get("defaultStatus") == "affected" for e in entries):
+        lines = {
+            m[1] for e in entries for c in _list(e.get("cpes")) if (m := re.search(r":(\d+\.\d+)(?::|\Z)", str(c)))
+        }
+        if not lines or _line(tag) in lines:
+            return _Hit(p, _YES, "Red Hat", said)
+    if not build or not same:
+        return _Hit(p, _OPEN, "Red Hat", f"which build this is cannot be told from its name; {said}")
+    orders = [compare("rpm", build, f) for f in same]
+    if any(o is not None and o >= 0 for o in orders):
+        return _Hit(p, _NO, "Red Hat", "")
+    first = sorted(same, key=cmp_to_key(_rpm))[0]
+    return _Hit(p, _OPEN if None in orders else _YES, "Red Hat", "", first)
+
+
+def _rpm(a: str, b: str) -> int:
+    return compare("rpm", a, b) or 0
 
 
 _REBUILDS = {"rocky", "rockylinux", "alma", "almalinux", "centos", "ol", "oracle", "oraclelinux"}
@@ -581,6 +691,7 @@ def hits(shelf: _Shelf, cve: str, doc: Obj) -> list[_Hit]:
     red_hat = _red_hat_part(doc)
     out = {h.package.key: h for h in _red_hat(shelf, cve, red_hat)} if red_hat else {}
     settled = set(out)  # what Red Hat says of its build goes before what others say of the product
+    out |= {h.package.key: h for h in (_images(shelf, red_hat) if red_hat else [])}
     by_name: list[_Hit] = []
     others = [x for x in _ds(doc["containers"].get("adp")) if x is not red_hat]
     for e in (e for x in [cna, *others] for e in _ds(x.get("affected"))):
@@ -588,7 +699,7 @@ def hits(shelf: _Shelf, cve: str, doc: Obj) -> list[_Hit]:
             continue
         new: list[_Hit] = []
         if known := _named(e):
-            new = list(_exact(shelf, known, e))
+            new = list(_exact(shelf, known, e)) if _in_a_program(shelf, known, e) else []
         else:
             repo, part = _repository(e, links)
             new = [h for p in shelf.repos.get(repo, []) if repo and (h := _of_module(repo, part, p, e))]
@@ -596,6 +707,8 @@ def hits(shelf: _Shelf, cve: str, doc: Obj) -> list[_Hit]:
             kinds = {*_SYSTEMS, "generic"} if known else set()
             found = _by_name(shelf, e, known[1] if known else "")
             by_name += [h for h in found if not kinds or h.package.ecosystem in kinds]
+        if not known:
+            by_name = [*_by_meaning(shelf, e, cve), *by_name]
         rank = {_NO: 0, _OPEN: 1, _YES: 2}
         for h in new:
             old = out.get(h.package.key)
@@ -621,12 +734,48 @@ def _ratings(doc: Obj) -> list[Obj]:
                 if not key.startswith("cvss") or not isinstance(value, dict):
                     continue
                 score = _score(value.get("baseScore"))
-                got = {"by": by, "severity": severity(value.get("baseSeverity")), "score": score}
+                got = {"by": by, "severity": severity(value.get("baseSeverity")), "score": score,
+                       "vector": _s(value.get("vectorString"), 200)}  # fmt: skip
                 if best is None or (score or 0) > (best["score"] or 0):
                     best = got
         if best:
             out.append(best)
     return out
+
+
+_METRICS = {
+    "AV": (
+        "how near the attacker has to be",
+        {"N": "network", "A": "the same network", "L": "local", "P": "at the device"},
+    ),
+    "AC": ("how hard it is", {"L": "easy", "H": "hard"}),
+    "PR": ("the rights it needs", {"N": "none", "L": "some", "H": "many"}),
+    "UI": ("whether somebody has to help", {"N": "no", "R": "yes", "P": "yes", "A": "yes"}),
+    "S": ("whether it reaches beyond the program", {"U": "no", "C": "yes"}),
+    "C": ("what can be read", {"N": "nothing", "L": "some", "H": "all"}),
+    "I": ("what can be changed", {"N": "nothing", "L": "some", "H": "all"}),
+    "A": ("what can be stopped", {"N": "nothing", "L": "some", "H": "all"}),
+}
+
+
+def _dispute(ratings: list[Obj]) -> list[Obj]:
+    """Where those who rated a hole do not agree, and on which question. Empty when they give it one severity."""
+    if len({r["severity"] for r in ratings if r["severity"] != "unknown"}) < 2:
+        return []
+    said: dict[str, dict[str, str]] = {}
+    versions = set()
+    for r in ratings:
+        head, *rest = r["vector"].split("/")
+        if not head.startswith("CVSS:3"):
+            versions.add(head or "?")
+            continue
+        for k, _, v in (x.partition(":") for x in rest):
+            if k in _METRICS and v in _METRICS[k][1]:
+                said.setdefault(k, {})[r["by"]] = _METRICS[k][1][v]
+    out: list[Obj] = [
+        {"question": _METRICS[k][0], "answers": said[k]} for k in _METRICS if len(set(said.get(k, {}).values())) > 1
+    ]
+    return out or [{"question": "the severity", "answers": {r["by"]: r["severity"] for r in ratings}}]
 
 
 def _in_use(doc: Obj) -> tuple[str, str]:
@@ -667,12 +816,15 @@ def _about(cve: str, doc: Obj) -> Obj:
         "title": title,
         "severity": top,
         "ratings": ratings,
+        "dispute": _dispute(ratings),
         "exploited": bool(listed) or used == "active",
         "exploitPublic": used == "poc",
         "published": _s(meta.get("datePublished"), 40),
         "changed": _s(meta.get("dateUpdated"), 40),
         "assignedBy": _s(meta.get("assignerShortName"), 60),
         "reportedToRedHat": _red_hat_knew(doc) or None,
+        # The GCVE counts the CVE Program as its number 0, so this one follows from the CVE id.
+        "ids": [f"GCVE-0-{cve.removeprefix('CVE-')}"],
         "url": f"https://www.cve.org/CVERecord?id={cve}",
     }
 
@@ -688,6 +840,7 @@ class _Kept:
     about: Obj
     rows: list[Obj]
     named: bool
+    shown: list[tuple[str, str, str, str]] = field(default_factory=list)
 
 
 def _look(shelves: Sequence[_Shelf], cve: str, doc: Obj) -> _Kept:
@@ -718,11 +871,80 @@ def _look(shelves: Sequence[_Shelf], cve: str, doc: Obj) -> _Kept:
                     "scanner": s.listed.get((cve, p.name)) or s.listed.get((cve, p.source)),
                 }
             )
-    return _Kept(changed, False, _about(cve, doc) if rows else {}, rows, named or any(r["answer"] for r in rows))
+    shown = [x for s in shelves if cve in s.cves for x in _shows(s, cve, doc)]
+    about = _about(cve, doc) if rows else {}
+    return _Kept(changed, False, about, rows, named or any(r["answer"] for r in rows), list(dict.fromkeys(shown)))
 
 
-def report(reports: Sequence[tuple[str, ScanReport]], paths: Iterable[Path], since: datetime | None = None) -> Obj:
-    shelves = [_Shelf.of(r) for _, r in reports]
+def _shows(shelf: _Shelf, cve: str, doc: Obj) -> Iterator[tuple[str, str, str, str]]:
+    """What a scanner's finding teaches: the record has one product and no package, the scanner names one package of a
+    language for the same CVE, and both name the same version with the fix."""
+    entries = [e for e in _ds(doc["containers"]["cna"].get("affected")) if not _named(e)]
+    called = {(_s(e.get("vendor"), 200).strip().lower(), _s(e.get("product"), 200).strip().lower()) for e in entries}
+    found = [f for f in shelf.report.findings if cve in {f.cve, f.vuln_id, *f.aliases}]
+    packages = {(f.package.ecosystem, _full(f.package)) for f in found}
+    if len(called) != 1 or len(packages) != 1:
+        return
+    (vendor, product), (kind, package) = next(iter(called)), next(iter(packages))
+    ends = {b.lstrip("v") for e in entries for v in _ds(e.get("versions")) for r in _bounds(v) or [] for _, b in r}
+    fixes = {x.lstrip("v") for f in found for x in f.fix_versions}
+    plain = not any(map(sanitize.has_invisible, (vendor, product, package))) and not {vendor, product} & _NO_NAME
+    if kind in names.KINDS and plain and ends & fixes:
+        yield vendor, product, kind, package
+
+
+def euvd_ids(lines: Iterable[str]) -> dict[str, list[str]]:
+    """The European ids of CVEs, from ENISA's list: any text that has both on one line."""
+    out: dict[str, list[str]] = {}
+    for line in lines:
+        ours, theirs = (
+            re.findall(r"CVE-\d{4}-\d{4,19}", line[:10_000]),
+            re.findall(r"EUVD-\d{4}-\d{1,19}", line[:10_000]),
+        )
+        if len(set(ours)) == 1 and len(set(theirs)) == 1:
+            out.setdefault(ours[0], []).append(theirs[0])
+    return out
+
+
+@dataclass
+class _Running:
+    """The images that run, for what Red Hat says of its own. They have no list of packages."""
+
+    refs: Sequence[tuple[str, str, str]] = ()  # as the pod asks for it, the digest, the container
+
+    def shelves(self, reports: Sequence[tuple[str, ScanReport]]) -> tuple[list[_Shelf], list[str]]:
+        known = {x.rpartition("@")[2] for _, r in reports for x in r.image.digests} | {
+            x for _, r in reports for x in r.image.names
+        }
+        out: dict[str, _Shelf] = {}
+        where: dict[str, list[str]] = {}
+        for ref, digest, who in self.refs:
+            name = ref if "@" in ref or not digest else f"{ref.partition('@')[0]}@{digest}"
+            if digest in known or ref in known:
+                continue
+            where.setdefault(ref, []).append(who)
+            image = ImageInfo(names=[ref], digests=[name] if "@" in name else [])
+            out.setdefault(ref, _Shelf.of(ScanReport("pods", image, [], [], sbom=False)))
+        return list(out.values()), sorted(where)
+
+
+def report(
+    reports: Sequence[tuple[str, ScanReport]],
+    paths: Iterable[Path],
+    since: datetime | None = None,
+    *,
+    programs: Sequence[lang.Languages | None] = (),
+    running: Sequence[tuple[str, str, str]] = (),
+    euvd: dict[str, list[str]] | None = None,
+    ledger: Ledger | None = None,
+    now: datetime | None = None,
+) -> Obj:
+    now = now or datetime.now(UTC)
+    known_names = names.Names.of(names.shipped(), ledger.names() if ledger else ())
+    held_by = list(programs) or [None] * len(reports)
+    scanned = [_Shelf.of(r, p, known_names) for (_, r), p in zip(reports, held_by, strict=True)]
+    bare, unscanned = _Running(running).shelves(reports)
+    shelves = [*scanned, *bare]
     source = Records()
     kept: dict[str, _Kept] = {}
     old = undated = 0
@@ -743,6 +965,9 @@ def report(reports: Sequence[tuple[str, ScanReport]], paths: Iterable[Path], sin
             before = kept.get(cve)
             if before is None or _s(doc["cveMetadata"].get("dateUpdated"), 40) > before.changed:
                 kept[cve] = _look(shelves, cve, doc)
+    for cve, k in kept.items():
+        if k.about:
+            k.about["ids"] += (euvd or {}).get(cve, [])
     early: list[Obj] = []
     known = 0
     unrated: list[Obj] = []
@@ -761,30 +986,36 @@ def report(reports: Sequence[tuple[str, ScanReport]], paths: Iterable[Path], sin
             early.append({**k.about, "answer": _YES if sure else _OPEN, "where": new})
     early.sort(key=lambda e: (e["answer"] != _YES, not e["exploited"], -SEVERITY_RANK[e["severity"]], e["cve"]))
     unrated.sort(key=lambda u: (-SEVERITY_RANK[u["severity"]], u["cve"], u["image"], u["package"]))
+    rejected = [c for c, k in kept.items() if k.rejected]
     withdrawn = sorted(
-        (
-            {"cve": c, "image": s.report.image.label}
-            for c, k in kept.items()
-            if k.rejected
-            for s in shelves
-            if c in s.cves
-        ),
+        ({"cve": c, "image": s.report.image.label} for c in rejected for s in shelves if c in s.cves),
         key=lambda w: (w["cve"], w["image"]),
     )
     gaps = [f"{len(source.unread)} files could not be read, such as {source.unread[0]}"] if source.unread else []
-    for (where, scan), s in zip(reports, shelves, strict=True):
-        if whole := affected._of_report(where, scan, "").whole:
+    images = []
+    for (where, scan), s in zip(reports, scanned, strict=True):
+        whole = affected._of_report(where, scan, "").whole
+        if whole:
             gaps.append(f"{s.report.image.label}: {whole}")
         elif any(p.ecosystem in {"deb", "rpm"} for p in scan.packages) and not any(p.source for p in scan.packages):
             gaps.append(
                 f"{s.report.image.label}: it does not say from which source its packages were built, and records name "
                 "the source"
             )
+        look = coverage.of_report(where, scan)
+        packages = frozenset((p.name, p.version) for ps in s.loose.values() for p in ps)
+        tool = "" if scan.sbom else "kube-noob" if scan.says.get("own") else look.tool
+        images.append(Image(s.report.image.label, tool, look.made, frozenset(s.cves), packages, not whole))
+    if unscanned:
+        gaps.append(
+            f"{len(unscanned)} images run and have no report here, such as {unscanned[0]}: only what Red Hat says of "
+            "its own images was looked for"
+        )
     nameless = sum(not k.named for k in kept.values())
     if nameless and nameless == len(kept):
         gaps.append("no record says what it is about")
     hit = sum(e["answer"] == _YES for e in early)
-    return {
+    out: Obj = {
         "command": "vuln early",
         "images": [
             {"image": s.report.image.label, "packages": len({p.key for ps in s.loose.values() for p in ps})}
@@ -799,6 +1030,8 @@ def report(reports: Sequence[tuple[str, ScanReport]], paths: Iterable[Path], sin
             "alreadyListed": known,
             "withoutName": nameless,
             "withoutDate": undated,
+            "ratedByNobody": sum(not e["ratings"] for e in early),
+            "ratedDifferently": sum(bool(e["dispute"]) for e in early),
         },
         "early": early,
         "unrated": unrated,
@@ -806,6 +1039,17 @@ def report(reports: Sequence[tuple[str, ScanReport]], paths: Iterable[Path], sin
         "notDetermined": gaps,
         "limits": LIMITS,
     }
+    if ledger is not None:
+        entries = {c: {**k.about, "answer": _best(k.rows), "where": k.rows} for c, k in kept.items() if k.rows}
+        out |= update(ledger, now, images, entries, rejected)
+        for cve, k in kept.items():
+            for what in k.shown:
+                ledger.learn(*what, cve)
+    return out
+
+
+def _best(rows: list[Obj]) -> str:
+    return _YES if any(r["answer"] == _YES for r in rows) else _OPEN
 
 
 def exit_code(r: Obj) -> int:
@@ -815,29 +1059,73 @@ def exit_code(r: Obj) -> int:
 
 
 def _entry(e: Obj, most: int) -> list[str]:
-    by = ", ".join(f"{x['by']} {x['score'] or x['severity']}" for x in e["ratings"]) or "nobody has rated it"
+    by = ", ".join(f"{x['by']} {x['score'] or x['severity']}" for x in e["ratings"]) or "nobody has rated it yet"
     use = ", used in attacks" if e["exploited"] else ", an exploit is public" if e["exploitPublic"] else ""
-    out = [f"{e['cve']} {e['severity']} ({by}){use}, public since {e['published'][:16].replace('T', ' ') or '?'}"]
+    ids = [i for i in e["ids"] if i.startswith("EUVD-")]
+    also = f" ({', '.join(ids)})" if ids else ""
+    public = e["published"][:16].replace("T", " ") or "?"
+    out = [f"{e['cve']}{also} {e['severity']} ({by}){use}, public since {public}"]
     if e["title"]:
         out.append(f"    {e['title']}")
-    for w in e["where"][:most]:
-        fix = f", fixed in {w['fixedIn']}" if w["fixedIn"] else ""
-        why = f" ({w['why']})" if w["why"] else ""
-        out.append(f"    {w['image']}: {w['package']} {w['installed']}{fix}{why}")
-    if len(e["where"]) > most:
-        out.append(f"    and {len(e['where']) - most} more packages")
+    same: dict[tuple[str, str, str, str], list[str]] = {}
+    for w in e["where"]:
+        same.setdefault((w["image"], w["installed"], w["fixedIn"] or "", w["why"]), []).append(w["package"])
+    for (image, version, fixed, why), packages in list(same.items())[:most]:
+        more = f" and {len(packages) - most} more" if len(packages) > most else ""
+        out.append(
+            f"    {image}: {', '.join(packages[:most])}{more} {version}" + (f", fixed in {fixed}" if fixed else "")
+        )
+        out += [f"        {why}"] if why else []
+    if len(same) > most:
+        out.append(f"    and {len(same) - most} more")
+    for d in e["dispute"][:3]:
+        out.append(
+            f"    they do not agree on {d['question']}: {', '.join(f'{b} {v}' for b, v in d['answers'].items())}"
+        )
     return out
+
+
+def _since(r: Obj) -> list[str]:
+    s = r["since"]
+    if not s["last"]:
+        return ["The ledger is new: the next run says what is different."]
+    rows = [f"    new: {x['cve']} {x['severity']}" + (f" in {x['in']}" if "in" in x else "") for x in s["new"]]
+    rows += [f"    rated anew: {x['cve']} was {x['was']} and is {x['is']}" for x in s["rated"]]
+    rows += [f"    gone: {x['cve']}, {x['image']} no longer has {x['package']} {x['was']}" for x in s["gone"]]
+    rows += [f"    {x['scanner']} has it now: {x['cve']}" for x in s["listed"]]
+    rows += [f"    withdrawn: {x['cve']}" for x in s["withdrawn"]]
+    return [f"Since {s['last'][:16].replace('T', ' ')}:", *(rows[:30] or ["    nothing is different"])] + (
+        [f"    and {len(rows) - 30} more"] if len(rows) > 30 else []
+    )
+
+
+def _lead(r: Obj) -> list[str]:
+    by: dict[str, list[float]] = {}
+    for a in r["ahead"]:
+        for s in a["scanners"]:
+            if s["hadItAfterHours"] is not None and s["notYetAfterHours"] is not None:
+                by.setdefault(s["scanner"], []).append(s["hadItAfterHours"] - a["toldHereAfterHours"])
+    return [
+        f"{tool} had {len(late)} of them later than this said so, by {median(late):.0f} hours in the middle"
+        for tool, all_ in sorted(by.items())
+        if (late := [x for x in all_ if x > 0])
+    ]
 
 
 def text(r: Obj, most: int = 5) -> str:
     s = r["summary"]
+    one, few = s["affected"] == 1, sum(i["packages"] for i in r["images"])
     out = [
-        f"{s['affected']} CVEs affect these images and are not in the scanner's report, {s['toCheck']} more are to "
-        f"check, of {s['records']} records and {sum(i['packages'] for i in r['images'])} packages",
+        f"{s['affected']} {'CVE affects' if one else 'CVEs affect'} these images and {'is' if one else 'are'} not in a "
+        f"scanner's report here, {s['toCheck']} more to check, of {s['records']} records and {few} packages",
     ]
+    if "since" in r:
+        out += [*_since(r), *_lead(r)]
     for answer, head in ((_YES, "Affected:"), (_OPEN, "To check:")):
         if some := [e for e in r["early"] if e["answer"] == answer]:
             out += [head, *(line for e in some for line in _entry(e, most))]
+    if some := [e["cve"] for e in r["early"] if not e["ratings"]]:
+        out.append(f"Rated by nobody yet, so a gate on severity lets them through: {', '.join(some[:20])}")
     if r["unrated"]:
         out.append("Listed by the scanner without a severity, and rated in the record:")
         out += [f"    {u['cve']} {u['severity']}: {u['package']} in {u['image']}" for u in r["unrated"]]
@@ -848,4 +1136,4 @@ def text(r: Obj, most: int = 5) -> str:
         out.append(f"note: {s['withoutName']} records do not name what they are about, and nothing could be looked for")
     out += [f"not determined: {x}" for x in r["notDetermined"]]
     out += [f"note: {x}" for x in r["limits"]]
-    return "\n".join(("    " if x.startswith("    ") else "") + sanitize.one_line(x) for x in out)
+    return "\n".join(" " * (len(x) - len(x.lstrip(" "))) + sanitize.one_line(x.lstrip(" ")) for x in out)

@@ -562,6 +562,8 @@ def _trivy(doc: dict[str, Any], where: str) -> ScanReport:
     # `kube-noob vuln scan` writes this format, and says beside it what it could not tell (G697).
     own = _list(_dict(doc.get("KubeNoob")).get("notDetermined"))
     gaps = [_s(g, 500) for g in own[:200]]
+    if isinstance(doc.get("KubeNoob"), dict):
+        says["own"] = True
     return ScanReport("trivy", image, findings, packages, sbom=False, suppressed=suppressed, says=says, incomplete=gaps)
 
 

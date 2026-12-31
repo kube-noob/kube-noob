@@ -34,7 +34,7 @@ NAME = "kube-noob-images"
 NAMESPACE = "kube-noob"
 MAX_BYTES = 950_000  # of a ConfigMap, whose limit is 1 MiB with everything
 _DIGEST = re.compile(r"sha256:([0-9a-f]{64})\Z")
-_LABEL = re.compile(r"[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?\Z")
+_RATED = {"critical", "high", "medium", "low", "negligible", "none"}
 #: Namespaces without which the cluster does not stand up
 SPARED = ("kube-system",)
 RULES = {
@@ -46,6 +46,9 @@ RULES = {
 }
 LIMITS = [
     "Whoever may change the ConfigMap or the policy decides what runs. Ask with: kubectl auth can-i update configmaps",
+    "Without the ConfigMap or its namespace nothing new starts outside kube-system. To take it all away, delete the "
+    "binding first: kubectl delete validatingadmissionpolicybinding kube-noob-images",
+    "What has no pod now, such as a CronJob or a Deployment at zero, is only looked at when it is in --running too.",
     "A policy is asked when an object is made or changed. What runs already goes on.",
     "A static pod is started by the kubelet from a file on the node, and no policy is asked.",
     "The images of a kind of its own (an Argo Rollout, a Knative Service) are asked about when its pods are made.",
@@ -147,6 +150,12 @@ def _breaks(f: Finding, rules: Sequence[str], exploited: frozenset[str]) -> str:
     return ""
 
 
+def _unrated(f: Finding, rules: Sequence[str]) -> bool:
+    """A hole that nobody has rated can be one that a rule refuses."""
+    levels = [r for r in rules if r != "exploited"]
+    return f.severity not in _RATED and any(f.fix_versions or not r.endswith("-fixable") for r in levels)
+
+
 def digests(r: ScanReport) -> set[str]:
     return {m[1] for d in r.image.digests if (m := _DIGEST.search(d))}
 
@@ -186,6 +195,9 @@ def judge(
         for f in r.findings:
             if rule := _breaks(f, rules, exploited):
                 bad[f.cve or f.vuln_id] = rule
+        dull = [f.cve or f.vuln_id for f in r.findings if (f.cve or f.vuln_id) not in bad and _unrated(f, rules)]
+        if dull:
+            doubts.append(f"{len(dull)} holes have no severity, such as {dull[0]}")
         open_ = {c: rule for c, rule in bad.items() if c.upper() not in holes}
         until = None
         if max_age is not None and i < len(ages):
@@ -210,7 +222,7 @@ def judge(
             elif doubts:
                 v = Verdict(d, r.image.label, "unknown", doubts[0][:200])
             if v.state == "unknown" and not strict:
-                gaps.append(f"{r.image.label}: not scanned whole, and let through: {v.why}")
+                gaps.append(f"{r.image.label}: not decided, and let through: {v.why}")
             before = out.get(d)
             # Two reports about one image: what one of them found is there, whatever the other did not see.
             if before is None or _WORSE[v.state] > _WORSE[before.state]:
@@ -352,6 +364,37 @@ def params(verdicts: Iterable[Verdict]) -> Obj:
 # -- the whole ---------------------------------------------------------------------------------------------------------
 
 
+@dataclass(frozen=True)
+class _Asked:
+    where: str
+    asked: str
+    pinned: str
+    also: tuple[str, ...] = ()
+
+
+def _templates(objects: Iterable[Obj]) -> Iterable[_Asked]:
+    """The images of what makes pods and may have none now. What another object made is that one's to answer for."""
+    for o in objects:
+        meta, spec = o.get("metadata"), o.get("spec")
+        if o.get("kind") not in _MAKERS or not isinstance(meta, dict) or not isinstance(spec, dict):
+            continue
+        if meta.get("ownerReferences"):
+            continue
+        for step in ("jobTemplate", "spec") if o["kind"] == "CronJob" else ():
+            spec = spec.get(step) if isinstance(spec, dict) else None
+        for step in ("template", "spec"):
+            spec = spec.get(step) if isinstance(spec, dict) else None
+        for key in ("containers", "initContainers"):
+            held = spec.get(key) if isinstance(spec, dict) else None
+            for c in held if isinstance(held, list) else []:
+                if isinstance(c, dict) and isinstance(image := c.get("image"), str):
+                    where = f"{o['kind']} {meta.get('namespace') or 'default'}/{meta.get('name')}[{c.get('name')}]"
+                    yield _Asked(where, image, image.partition("@")[2])
+
+
+_MAKERS = {"Deployment", "StatefulSet", "DaemonSet", "ReplicaSet", "ReplicationController", "Job", "CronJob"}
+
+
 @dataclass
 class Plan:
     documents: list[Obj]
@@ -380,10 +423,10 @@ def plan(
     openshift: bool = False,
     deny: bool = False,
 ) -> Plan:
-    if deny and objects is None:
+    if deny and not any(o.get("kind") == "Pod" for o in objects or ()):
         raise GateError(
-            "--deny needs --running with the pods of the cluster (kubectl get pods -A -o json): a pod that runs and "
-            "whose image is refused cannot start again on another node"
+            "--deny needs --running with the pods of the cluster (kubectl get pods,deploy,sts,ds,cronjobs -A -o json): "
+            "a pod that runs and whose image is refused cannot start again on another node"
         )
     verdicts, gaps = judge(reports, rules, exempt, exploited, ages, max_age, only_scanned)
     stops: list[Obj] = []
@@ -392,15 +435,16 @@ def plan(
         found, _ = running.boxes(list(objects), held)
         gaps += [f"{what}: {who[0]}" for (what, _), who in held.unsettled.items()][:20]
         spared = {*SPARED, *spare}
-        for b in found:
-            space = b.pod.split("/")[0]
+        asked = [_Asked(b.where, b.asked, b.pinned, (b.ran, *b.given)) for b in found]
+        for b in [*asked, *_templates(objects)]:
+            space = b.where.split("/")[0].rpartition(" ")[2]
             if space in spared or (openshift and space.startswith("openshift-")):
                 continue
             m = _DIGEST.search(b.pinned) or _DIGEST.search(f"sha256:{b.pinned}")
             digest = m[1] if m else ""
             v = verdicts.get(digest)
             if digest and v is None:  # the pod names the list for all platforms, and the scan the one of this node
-                same = (x for d in (b.ran, *b.given) if (n := _DIGEST.search(d)) and (x := verdicts.get(n[1])))
+                same = (x for d in b.also if (n := _DIGEST.search(d)) and (x := verdicts.get(n[1])))
                 if (one := next(same, None)) is not None:
                     v = verdicts[digest] = replace(one, digest=digest, runs=[])
             if v is not None:
@@ -423,7 +467,7 @@ def plan(
             if spared_time:
                 until, label = now + grace, v.label if v else b.asked.partition("@")[0]
                 runs = v.runs if v else [b.where]
-                why = f"runs now; {why}"
+                why = f"in use now; {why}"
                 verdicts[digest] = Verdict(digest, label, "exempt", why, until, "kube-noob", "grace", runs)
     listed = [v for v in verdicts.values() if only_scanned or v.state in ("deny", "exempt") or v.until]
     namespace = {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": NAMESPACE}}

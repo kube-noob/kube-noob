@@ -1,0 +1,70 @@
+# Tells you each hour which newly published CVE touches your images, before the scanner does.
+#
+# It is off: it only runs when you start it. To have it run each hour, take the # from the two lines below "on:".
+# A run takes less than a minute. In a public repository that is free. In a private one an hourly run is about 720 of
+# the 2,000 free minutes of a month, so take every three hours there ("41 */3 * * *").
+#
+# Put the SBOMs of your images in the folder sboms/, for instance with: syft IMAGE -o cyclonedx-json
+# Nothing of them leaves the runner. The ledger is kept in the cache of this repository and is a few kilobytes.
+name: early-warning
+on:
+  workflow_dispatch:
+  # schedule:
+  #   - cron: "41 * * * *"
+permissions:
+  contents: read
+concurrency:
+  group: early-warning
+jobs:
+  look:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ledger.json
+          key: early-warning-${{ github.run_id }}
+          restore-keys: early-warning-
+      - run: pip install kube-noob
+      - name: Fetch what the CVE List changed today and yesterday
+        run: |
+          set -euo pipefail
+          from="https://github.com/CVEProject/cvelistV5/releases/download"
+          mkdir -p records
+          # The archive of the day before is whole, and today's holds what changed since midnight (UTC).
+          day="$(date -u -d yesterday +%F)"
+          curl -fsSL --retry 3 -o "records/${day}.zip" "${from}/cve_${day}_at_end_of_day/${day}_delta_CVEs_at_end_of_day.zip"
+          for back in 0 1 2; do
+            at="$(date -u -d "-${back} hour" +%F_%H)"
+            day="${at%_*}" hour="${at#*_}00Z"
+            if curl -fsSL --retry 2 -o records/now.zip "${from}/cve_${day}_${hour}/${day}_delta_CVEs_at_${hour}.zip"; then
+              echo "records of ${day} ${hour}"
+              exit 0
+            fi
+          done
+          echo "::error::no archive of the last three hours could be fetched"
+          exit 1
+      - name: Hold them to the images
+        run: |
+          set -uo pipefail
+          given=()
+          for f in sboms/*.json; do
+            [ -f "$f" ] && given+=(-r "$f")
+          done
+          if [ "${#given[@]}" -eq 0 ]; then
+            echo "::error::sboms/ holds no .json, so no image was looked at"
+            exit 1
+          fi
+          for f in records/*.zip; do given+=(--cve-list "$f"); done
+          code=0
+          kube-noob vuln early "${given[@]}" --ledger ledger.json --format text > told.txt || code=$?
+          cat told.txt >> "$GITHUB_STEP_SUMMARY"
+          cat told.txt
+          # 1: an image is affected. 5: something is to check, which is told in the summary and does not fail the run.
+          [ "$code" -eq 0 ] || [ "$code" -eq 5 ]
