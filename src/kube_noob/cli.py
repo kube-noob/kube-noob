@@ -1995,6 +1995,25 @@ def _vuln_layers(a: argparse.Namespace, fmt: str) -> int:
     return 1 if 1 in codes else 5 if 5 in codes else 0
 
 
+def _vuln_early(a: argparse.Namespace, found: list[Any], fmt: str) -> int:
+    """`kube-noob vuln early` (G696)."""
+    from kube_noob.vuln import coverage, early
+
+    if a.report.count("-") > 1:
+        raise ConfigError("only one input can come from stdin")
+    after = None
+    if a.published_since:
+        day = a.published_since if len(a.published_since) > 10 else f"{a.published_since}T00:00:00Z"
+        if (after := coverage.moment(day)) is None:
+            raise ConfigError("--published-since: give a day (2026-12-20) or a time (2026-12-20T14:00:00Z)")
+    try:
+        told = early.report(list(zip(a.report, found, strict=True)), [Path(p) for p in a.cve_list], after)
+    except early.EarlyError as exc:
+        raise ConfigError(str(exc)) from exc
+    _tprint(early.text(told)) if a.format == "text" else _emit(told, fmt)
+    return early.exit_code(told)
+
+
 def _rhacs_enforce(a: argparse.Namespace, fmt: str) -> int:
     """`kube-noob rhacs enforce` (G692)."""
     from kube_noob import rhacs_enforce
@@ -2206,6 +2225,8 @@ def _vuln_cmd(a: argparse.Namespace, s: Settings, fmt: str) -> int:
             return _vuln_layers(a, fmt)
         if a.vuln_cmd == "verdict":
             return _vuln_verdict(a, s, fmt)
+        if a.vuln_cmd == "early":
+            return _vuln_early(a, parse_reports(a.report), fmt)
         if a.vuln_cmd == "compare":
             from kube_noob.vuln import compare
 
@@ -3798,6 +3819,26 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         "-r", "--report", action="append", required=True, help="the image's report (JSON), - for stdin; repeat"
     )
     vl.add_argument("--base", default=None, help="the report of the base image, from the same scanner")
+    ve = vu_sub.add_parser(
+        "early",
+        help="Which newly published CVEs touch your images, before the scanner says so",
+        description="Holds records of the CVE List (the hourly archive of github.com/CVEProject/cvelistV5, a folder or "
+        "single files) to the packages of your images, from scanner reports or SBOMs. Says which CVE affects a package "
+        "and is not in the scanner's report yet, who rated it, whether it is used in attacks and which version has the "
+        "fix. A record that only names a product is matched by that name and listed to check. Also lists what the "
+        "scanner has without a severity and what was withdrawn. Offline: you fetch the archive. Exit 0 none, 1 an "
+        "image is affected, 5 there is something to check or that could not be read. Example: kube-noob vuln early -r "
+        "app.cdx.json --cve-list 2026-12-31_delta_CVEs_at_0500Z.zip --format text",
+    )
+    ve.add_argument(
+        "-r", "--report", action="append", required=True, help="an image's report or SBOM (JSON), - for stdin; repeat"
+    )
+    ve.add_argument(
+        "--cve-list", action="append", required=True, help="records of the CVE List: a .zip, folder or file; repeat"
+    )
+    ve.add_argument(
+        "--published-since", default=None, help="leave out CVEs published before this day or time (2026-12-20)"
+    )
     vt = vu_sub.add_parser(
         "threat",
         help="STRIDE threat model of the applications in manifests",

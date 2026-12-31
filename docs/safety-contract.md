@@ -491,6 +491,8 @@ Where it is applied (found in the code):
 - `kube_noob/verify.py` `hook_message` calls `sanitize.clean`
 - `kube_noob/verify.py` `show` calls `sanitize.visible`
 - `kube_noob/versions.py` `shown_version` calls `sanitize.one_line`
+- `kube_noob/vuln/early.py` `record` calls `sanitize.loads_bounded`
+- `kube_noob/vuln/early.py` `text` calls `sanitize.one_line`
 - `kube_noob/vuln/kev.py` `parse` calls `sanitize.loads_bounded`
 - `kube_noob/vuln/layers.py` `instruction` calls `sanitize.one_line`
 - `kube_noob/vuln/layers.py` `read` calls `sanitize.loads_bounded`

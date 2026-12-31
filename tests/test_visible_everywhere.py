@@ -1172,6 +1172,7 @@ NOT_DRIVEN: dict[str, str] = {
             "vuln affected",
             "vuln compare",
             "vuln coverage",
+            "vuln early",
             "vuln report",
             "vuln rollback",
             "vuln layers",

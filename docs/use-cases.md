@@ -1714,6 +1714,38 @@ HIGH registry.example.com/web:1.4 has CVE-2026-1234
   into an older version, so an older version of one of its packages is not determined and no finding. Where a gem and a
   package of the distribution have one name, `--ecosystem gem` or `--ecosystem distribution` says which you mean.
 
+### Which CVE of today touches our images, before the scanner says so?
+
+A CVE is public once it is in the CVE List, which is on GitHub, needs no account and is updated every few minutes. A
+scanner says it when its own data have it. The archive of what changed since midnight (UTC) comes out every hour:
+
+```bash
+D=2026-12-31 H=05
+curl -fsSLO "https://github.com/CVEProject/cvelistV5/releases/download/cve_${D}_${H}00Z/${D}_delta_CVEs_at_${H}00Z.zip"
+syft registry.example.com/web:1.4 -o cyclonedx-json > web.cdx.json
+kube-noob vuln early -r web.cdx.json --cve-list "${D}_delta_CVEs_at_${H}00Z.zip" --format text
+```
+
+```text
+2 CVEs affect these images and are not in the scanner's report, 0 more are to check, of 7633 records and 484 packages
+Affected:
+CVE-2026-33818 high (CISA-ADP 7.5), public since 2026-08-13 21:58
+    Enforce maximum recursion depth in encoding/asn1
+    web: stdlib v1.24.4, fixed in 1.25.13
+```
+
+- It is affected where the record names the package itself (a package URL, a registry, a Go module's repository) and the
+  version is in its range, or where Red Hat says in the record which build of its package has the fix.
+- Most records name only a product. A package of that name is listed to check, exit 5, and never called affected. One
+  that goes by another name is missed, so this is a warning ahead of the scanner and does not replace it.
+- Each CVE comes with everyone who rated it, whether it is used in attacks (CISA) and when Red Hat got to know of it,
+  where the record says so.
+- Give the scanner's own report instead of an SBOM, and what it has already is left out. What it lists without a
+  severity and somebody has rated, and what was withdrawn since, are listed apart.
+- The archive also holds old records that changed. `--published-since 2026-12-30` leaves them out.
+
+Then `vuln affected` says which workloads run it.
+
 ### What would a rollback bring back?
 
 Ten earlier versions of a Deployment wait in the cluster, and `kubectl rollout undo` starts the last one. A scan of what

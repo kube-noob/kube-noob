@@ -13,7 +13,10 @@
   "kyverno_scan.py": 3,
   "learn/mechanism_html.py": 1,
   "memory/model.py": 1,
+  "rhacs_engine.py": 1,
+  "rhacs_report.py": 2,
   "sources/corpus.py": 1,
   "sources/jira.py": 1,
-  "verify_scope.py": 2
+  "verify_scope.py": 2,
+  "vuln/layers.py": 4
 }
