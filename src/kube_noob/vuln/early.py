@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import re
 import zipfile
+import zlib
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -26,7 +27,7 @@ from pathlib import Path
 from typing import Any
 
 from kube_noob import sanitize
-from kube_noob.vuln import affected, coverage, vex
+from kube_noob.vuln import affected, coverage, rpmver, vex
 from kube_noob.vuln.reports import (
     ECOSYSTEM_BY_PURL,
     SEVERITY_RANK,
@@ -47,7 +48,7 @@ Obj = dict[str, Any]
 MAX_RECORDS = 100_000
 MAX_RECORD = 16_000_000  # bytes of one record; the largest there are hold a few
 MAX_TOTAL = 4_000_000_000  # bytes of an archive once unpacked
-_FILE = re.compile(r"CVE-\d{4}-\d{4,19}\.json\Z")
+_FILE = re.compile(r"CVE-\d{4}-\d{4,19}\.json\Z", re.IGNORECASE)
 _CVE = re.compile(r"CVE-\d{4}-\d{4,19}\Z")
 _SYSTEMS = {"deb", "rpm", "apk"}
 _RED_HAT = ("redhat-SADP", "redhat")
@@ -57,8 +58,10 @@ _REGISTRY = {
     "central.sonatype.com": "maven", "pkg.go.dev": "golang", "rubygems.org": "gem", "crates.io": "cargo",
     "www.nuget.org": "nuget", "nuget.org": "nuget", "packagist.org": "composer", "repo.hex.pm": "hex", "hex.pm": "hex",
 }  # fmt: skip
-_BOUND = re.compile(r"(<=|>=|<|>|={0,2})\s*v?([0-9][^\s,<>=]*)")
-_GITHUB = re.compile(r"(?:https?://|git\+https://|git://)?(?:www\.)?github\.com/([\w.-]+)/([\w.-]+)", re.IGNORECASE)
+_BOUND = re.compile(r"(<=|>=|<|>|==?)\s*v?([0-9][^\s,<>=]*)")
+_GITHUB = re.compile(
+    r"(?:https?://|git\+https://|git://)?(?:www\.)?github\.com/([\w.-]+)/([\w.-]+)(/[\w.-]+)?", re.IGNORECASE
+)
 _NO_NAME = {"", "n/a", "na", "unknown", "unspecified", "-"}
 _YES, _NO, _OPEN = "affected", "clean", "open"
 
@@ -110,18 +113,26 @@ class Records:
                     if i.file_size > MAX_RECORD:
                         self.unread.append(f"{_s(i.filename, 80)}: larger than {MAX_RECORD} bytes")
                         continue
-                    with z.open(i) as f:
-                        yield i.filename, f.read(MAX_RECORD)
+                    try:
+                        with z.open(i) as f:
+                            raw = f.read(MAX_RECORD)
+                    except (zipfile.BadZipFile, zlib.error, NotImplementedError, RuntimeError, EOFError) as exc:
+                        self.unread.append(f"{_s(i.filename, 80)}: {_s(str(exc), 80)}")
+                        continue
+                    yield i.filename, raw
         except (zipfile.BadZipFile, NotImplementedError, RuntimeError, EOFError, OSError) as exc:
             raise EarlyError(f"{path.name}: not a zip archive that can be read: {str(exc)[:120]}") from exc
 
     def of(self, path: Path) -> Iterator[tuple[str, bytes]]:
         before = self.files
         if path.is_dir():
-            for p in sorted(path.rglob("CVE-*.json")):
-                if not _FILE.fullmatch(p.name) or p.is_symlink() or not p.is_file():
+            for p in sorted(path.rglob("*.[jJ][sS][oO][nN]")):
+                if not _FILE.fullmatch(p.name):
                     continue
                 self._count()
+                if p.is_symlink() or not p.is_file():
+                    self.unread.append(f"{_s(p.name, 80)}: a link or a folder, which is not followed")
+                    continue
                 if p.stat().st_size > MAX_RECORD:
                     self.unread.append(f"{_s(p.name, 80)}: larger than {MAX_RECORD} bytes")
                     continue
@@ -150,7 +161,7 @@ def record(raw: bytes) -> Obj | None:
     meta = doc.get("cveMetadata")
     if not isinstance(meta, dict) or not _CVE.fullmatch(str(meta.get("cveId", ""))):
         return None
-    if meta.get("state") not in {"PUBLISHED", "REJECTED"} or not isinstance(doc["containers"].get("cna"), dict):
+    if _s(meta.get("state")) not in {"PUBLISHED", "REJECTED"} or not isinstance(doc["containers"].get("cna"), dict):
         return None
     return doc
 
@@ -159,13 +170,22 @@ def record(raw: bytes) -> Obj | None:
 # Versions
 
 
+_SHORT = re.compile(r"(v?\d+)(\.\d+)?")
+#: What stands where a version is not known: yarn's own workspace, Go's local build.
+_NO_VERSION = re.compile(r"0\.0\.0-use\.local|\(?devel\)?|unknown|n/a|v?0\.0\.0", re.IGNORECASE)
+
+
 def _order(eco: str, a: str, b: str) -> int | None:
-    if eco in {"npm", "cargo", "golang", "nuget"} and (m := re.fullmatch(r"(v?\d+)(\.\d+)?", b)):
-        b = f"{m[1]}{m[2] or '.0'}.0"  # "before 9.0" is written for 9.0.0
     if eco == "golang":
-        a, b = (x if x.startswith("v") else f"v{x}" for x in (a, b))
+        a, b = (re.sub(r"\A(?:go|v)(?=\d)", "", x).removesuffix("+incompatible") for x in (a, b))
     elif eco != "generic":
         b = re.sub(r"\Av(?=\d)", "", b)
+    if eco in {"npm", "cargo", "golang", "nuget"} and (m := _SHORT.fullmatch(b)):
+        b = f"{m[1]}{m[2] or '.0'}.0"  # "before 9.0" is written for 9.0.0
+    if eco == "golang":
+        a, b = f"v{a}", f"v{b}"
+    if eco == "pypi" and "+" not in b:  # PEP 440: a bound without a local part says nothing about ours
+        a = a.partition("+")[0]
     return compare(eco, a, b)
 
 
@@ -174,78 +194,93 @@ def _within(eco: str, ours: str, bounds: Sequence[tuple[str, str]]) -> bool | No
     known = True
     for op, bound in bounds:
         o = _order(eco, ours, bound)
-        if o is None:
-            known = False
+        short = op in {"=", "==", "<=", ">"} and _SHORT.fullmatch(bound)
+        if o is None or (short and re.match(rf"(?:v|go)?{re.escape(bound.lstrip('v'))}\.", ours) and o != 0):
+            known = False  # 1.2.3 against "up to 1.2": it depends on what the author means
         elif not {"<": o < 0, "<=": o <= 0, ">": o > 0, ">=": o >= 0}.get(op, o == 0):
             return False
     return True if known else None
 
 
-def _bounds(v: Obj) -> list[tuple[str, str]] | None:
-    """The bounds of an entry of `versions`: what the format has fields for, or what GitHub writes into one of them
-    (">= 1.0, < 1.2"). None for one that is not understood."""
-    if v.get("versionType") in {"git", "original_commit_for_fix"}:
+def _bounds(v: Obj) -> list[list[tuple[str, str]]] | None:
+    """The ranges of an entry of `versions`, any of which will do: what the format has fields for, or what authors
+    write into one of them (">= 1.0, < 1.2", or a list of versions). None for one that is not understood."""
+    if _s(v.get("versionType")) in {"git", "original_commit_for_fix"}:
         return None
-    start = _s(v.get("version"), 200).strip()
-    out: list[tuple[str, str]] = []
-    if any(c in start for c in "<>=") or "," in start:
-        rest = _BOUND.sub("", start).replace(",", "").strip()
-        out = [(op or "=", b) for op, b in _BOUND.findall(start)]
-        if rest or not out:
-            return None
-        return out
+    start = _s(v.get("version"), 20_000).strip()
+    if any(c in start for c in "<>="):
+        found = _BOUND.findall(start)
+        return None if _BOUND.sub("", start).replace(",", "").strip() or not found else [found]
     for key, op in (("lessThan", "<"), ("lessThanOrEqual", "<=")):
         if key in v:
             end = _s(v.get(key), 200).strip()
             low = [] if start in {"", "0", "*", "unspecified"} else [(">=", start)]
             if end == "*":
-                return low
+                return [low]
             if end.endswith(".*") or not re.search(r"\d", end):
                 return None
-            return [*low, (op, end)]
+            return [[*low, (op, end)]]
     if start == "*":
-        return []
-    return [("=", start)] if re.search(r"\d", start) else None
+        return [[]]
+    each = [x.strip() for x in start.split(",")]
+    # A 0 alone is a range somebody did not finish.
+    return None if start == "0" or not all(re.search(r"\d", x) for x in each) else [[("=", x)] for x in each]
+
+
+def _any(eco: str, ours: str, ranges: list[list[tuple[str, str]]] | None) -> tuple[bool | None, str]:
+    """Whether a version is in one of the ranges, and where that one ends."""
+    told = [(_within(eco, ours, r), r) for r in ranges or []]
+    for inside, r in told:
+        if inside:
+            return True, next((b for op, b in r if op == "<"), "")
+    return (None if ranges is None or any(i is None for i, _ in told) else False), ""
 
 
 def held(eco: str, ours: str, entry: Obj) -> tuple[str, str]:
     """What an entry of `affected` says of a version: affected, clean or open; and the version with the fix."""
-    if not ours:
+    if not ours or _NO_VERSION.fullmatch(ours):
         return _OPEN, ""
     said: set[str] = set()
     fix = ""
     unclear = False
     for v in _ds(entry.get("versions")):
-        bounds = _bounds(v)
-        inside = None if bounds is None else _within(eco, ours, bounds)
+        inside, end = _any(eco, ours, _bounds(v))
         status = _s(v.get("status"), 20)
         if inside is None:
             unclear = True
         elif inside:
-            changes = _ds(v.get("changes"))
-            for c in changes:  # from this version on it is something else
-                o = _order(eco, ours, _s(c.get("at"), 200))
+            last = ""  # from some version on it is something else, and they need not be in order
+            for c in _ds(v.get("changes")):
+                at, then = _s(c.get("at"), 200), _s(c.get("status"), 20)
+                o = _order(eco, ours, at)
                 if o is None:
                     unclear = True
                 elif o >= 0:
-                    status = _s(c.get("status"), 20)
+                    newer = _order(eco, at, last) if last else 1
+                    if newer is None:
+                        unclear = True
+                    elif newer >= 0:
+                        last, status = at, then
+                elif then == "unaffected" and (not end or (_order(eco, at, end) or 0) < 0):
+                    end = at
             said.add(status)
             if status == "affected":
-                ends = [b for op, b in bounds or [] if op == "<"]
-                ends += [_s(c.get("at"), 200) for c in changes if c.get("status") == "unaffected"]
-                fix = fix or (ends[0] if ends else "")
-    if said == {"affected"} or ("affected" in said and "unaffected" not in said):
+                fix = fix or end
+    if unclear and said != {"affected"}:
+        return _OPEN, ""
+    if "affected" in said and "unaffected" not in said:
         return _YES, fix
     if said == {"unaffected"}:
         return _NO, ""
-    if said or unclear:
+    if said:
         return _OPEN, ""
     default = _s(entry.get("defaultStatus"), 20)
     listed = {_s(v.get("status"), 20) for v in _ds(entry.get("versions"))}
     if default == "affected":
         return _YES, ""
-    # GitHub and many others give only the versions that are affected, and no word on the others.
-    return (_NO, "") if default == "unaffected" or listed == {"affected"} else (_OPEN, "")
+    # GitHub and many others give only the versions that are affected, and no word on the others. One that says that
+    # the others are unknown is taken at its word.
+    return (_NO, "") if default == "unaffected" or (not default and listed == {"affected"}) else (_OPEN, "")
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -272,6 +307,7 @@ class _Shelf:
     exact: dict[tuple[str, str], list[Package]] = field(default_factory=dict)
     loose: dict[str, list[Package]] = field(default_factory=dict)
     repos: dict[str, list[Package]] = field(default_factory=dict)
+    modules: dict[str, list[Package]] = field(default_factory=dict)  # Go: without the /v2 of a later line
     listed: dict[tuple[str, str], str] = field(default_factory=dict)  # (CVE, package) -> the scanner's severity
     cves: set[str] = field(default_factory=set)
 
@@ -283,11 +319,14 @@ class _Shelf:
             s.exact.setdefault((p.ecosystem, full), []).append(p)
             for name in {n.lower() for n in (p.name, p.source) if n}:
                 s.loose.setdefault(name, []).append(p)
+            if p.ecosystem == "golang":
+                s.modules.setdefault(re.sub(r"/v\d+\Z", "", full), []).append(p)
             if p.ecosystem == "golang" and full.startswith("github.com/") and full.count("/") >= 2:
                 s.repos.setdefault("/".join(full.split("/")[1:3]), []).append(p)
         for f in (*r.findings, *r.suppressed):
             for i in {f.cve, f.vuln_id, *f.aliases}:
-                s.listed[(i.upper(), f.package.name)] = f.severity
+                for name in {f.package.name, f.package.source} - {""}:
+                    s.listed[(i.upper(), name)] = f.severity
                 s.cves.add(i.upper())
         return s
 
@@ -316,35 +355,50 @@ def _named(entry: Obj) -> tuple[str, str] | None:
     return None
 
 
-def _repository(entry: Obj, cna: Obj) -> str:
-    """owner/name of the repository on GitHub that an entry is about."""
+def _links(cna: Obj) -> set[str]:
+    """The repositories on GitHub that a record links to."""
+    found = (_GITHUB.match(str(r.get("url") or "")) for r in _ds(cna.get("references")))
+    return {f"{m[1]}/{m[2]}".lower() for m in found if m}
+
+
+def _repository(entry: Obj, links: set[str]) -> tuple[str, bool]:
+    """owner/name of the repository on GitHub that an entry is about, and whether it is about a part of it only."""
     u = parse_purl(entry.get("packageURL") or "") if isinstance(entry.get("packageURL"), str) else None
     if u and u.type == "github":
-        return f"{u.namespace}/{u.name}".lower()
+        return f"{u.namespace}/{u.name}".lower(), False
     if m := _GITHUB.match(str(entry.get("repo") or "")):
-        return f"{m[1]}/{m[2].removesuffix('.git')}".lower()
+        return f"{m[1]}/{m[2].removesuffix('.git')}".lower(), bool(m[3])
     # GitHub, who assigns most of them, writes the owner as the vendor and the repository as the product.
     guess = f"{_s(entry.get('vendor'))}/{_s(entry.get('product'))}".lower()
-    for r in _ds(cna.get("references")):
-        if (m := _GITHUB.match(str(r.get("url") or ""))) and f"{m[1]}/{m[2]}".lower() == guess:
-            return guess
-    return ""
+    return (guess if guess in links else ""), False
 
 
-def _of_module(repo: str, p: Package, entry: Obj) -> _Hit | None:
+def _majors(entry: Obj) -> int:
+    """The highest first number of a version that an entry speaks of."""
+    ends = [b for v in _ds(entry.get("versions")) for r in _bounds(v) or [] for _, b in r]
+    return max((int(m[0]) for b in ends if (m := re.match(r"\d{1,9}", b.lstrip("v")))), default=0)
+
+
+def _of_module(repo: str, part: bool, p: Package, entry: Obj) -> _Hit | None:
     rest = _full(p).removeprefix(f"github.com/{repo}").strip("/")
     answer, fix = held(p.ecosystem, p.version, entry)
-    if answer == _NO:
-        return None
+    why = ""
     if rest and not re.fullmatch(r"v\d+", rest):
         why = f"the repository is {repo}, and this is a module inside it with versions of its own"
+    elif part:
+        why = f"the record is about a part of the repository {repo}"
+    elif re.match(r"v?0\.", p.version) and _majors(entry) >= 2:
+        why = "the record counts the product's versions, and the Go module has others"
+    if why:
         return _Hit(p, _OPEN, "repository", why)
-    why = "" if answer == _YES else "the record does not say it in a way that can be compared with this version"
+    if answer == _OPEN:
+        why = "the record does not say it in a way that can be compared with this version"
     return _Hit(p, answer, "repository", why, fix)
 
 
-def _by_name(shelf: _Shelf, entry: Obj) -> Iterator[_Hit]:
-    names = {_s(entry.get(k), 200).strip().lower() for k in ("product", "packageName")} - _NO_NAME
+def _by_name(shelf: _Shelf, entry: Obj, known: str = "") -> Iterator[_Hit]:
+    names = {_s(entry.get(k), 200).strip().lower() for k in ("product", "packageName")}
+    names = (names | {re.split(r"[/:]", known)[-1]}) - _NO_NAME
     seen: set[tuple[str, str, str]] = set()
     for p in (p for n in sorted(names) for p in shelf.loose.get(n, [])):
         if p.key in seen:
@@ -363,50 +417,129 @@ def _by_name(shelf: _Shelf, entry: Obj) -> Iterator[_Hit]:
             why = "the record names a product of this name and not which package it is"
         if answer == _OPEN:
             why += "; whether this version is affected cannot be told"
-        yield _Hit(p, _OPEN, "name", why, fix)
+        elif fix:
+            why += f"; the product has the fix in {fix}"
+        yield _Hit(p, _OPEN, "name", why)
 
 
-def _red_hat(shelf: _Shelf, cve: str, part: Obj) -> tuple[list[_Hit], set[tuple[str, str, str]]]:
-    """What Red Hat says of its own packages, and which ones it speaks of."""
-    products = vex.rhel_products(shelf.report.image.distro)
-    said: dict[str, list[vex.Statement]] = {}
-    for e in _ds(part.get("affected")) if products else []:
+_REBUILDS = {"rocky", "rockylinux", "alma", "almalinux", "centos", "ol", "oracle", "oraclelinux"}
+_TAG = re.compile(r"\.el(\d+)(?:_(\d+))?")
+_SUPPORT = re.compile(r"cpe:/[ao]:redhat:rhel_(?:eus|e4s|aus|tus|els|eus_long_life):(\d+)(?:\.(\d+))?(?::|\Z)")
+_MODULE = re.compile(r"[\w.+-]+:[\w.+-]+")
+
+
+@dataclass
+class _Said:
+    """What Red Hat says of one release of RHEL in a record."""
+
+    packages: dict[str, list[vex.Statement]] = field(default_factory=dict)
+    later: dict[str, list[str]] = field(default_factory=dict)  # builds for a release that is supported for longer
+    modules: dict[str, list[str]] = field(default_factory=dict)  # a module, and the builds of it that have the fix
+
+
+def _statements(cve: str, part: Obj, major: str) -> _Said:
+    out = _Said()
+    products = vex.rhel_products(("rhel", major))
+    for e in _ds(part.get("affected")):
         cpes = [c for c in _list(e.get("cpes")) if isinstance(c, str)]
         cpe = next((c for c in cpes if any(re.match(re.escape(q) + r"(?:[.:]|\Z)", c) for q in products)), "")
+        longer = any((m := _SUPPORT.match(c)) and m[1] == major for c in cpes)
         name = _s(e.get("packageName"), 200)
-        if not cpe or not name or "catalog.redhat.com" in str(e.get("collectionURL")):
+        if not (cpe or longer) or not name:
             continue
         stream, slash, component = name.rpartition("/")
-        if (":" in name and not slash) or (slash and ":" not in stream):
-            continue  # a whole module by its build number, or an image
         builds = [_s(v.get("version"), 200) for v in _ds(e.get("versions")) if v.get("status") == "unaffected"]
+        if not slash and _MODULE.fullmatch(name):
+            if e.get("defaultStatus") == "affected":
+                out.modules.setdefault(name.lower(), []).extend(builds)
+            continue
+        if (":" in name and not slash) or (slash and ":" not in stream):
+            continue  # a build written as a name, or an image
+        if not cpe:
+            out.later.setdefault(component.lower(), []).extend(builds)
+            continue
         status = {"unaffected": "known_not_affected", "affected": "known_affected"}.get(
             _s(e.get("defaultStatus"), 20), "under_investigation"
         )
         for b in builds or [""]:
             epoch, colon, rest = b.partition(":")
             purl = f"pkg:rpm/redhat/{component}@{rest if colon else b}?epoch={epoch if colon else 0}" if b else ""
-            said.setdefault(component.lower(), []).append(
+            out.packages.setdefault(component.lower(), []).append(
                 vex.Statement(cve, "fixed" if b else status, _s(e.get("product")), cpe, component, purl, stream=stream)
             )
-    out: list[_Hit] = []
-    spoken: set[tuple[str, str, str]] = set()
-    for p in {q.key: q for n in said for q in shelf.loose.get(n, [])}.values():
-        if not vex._red_hat_rpm(p):
+    return out
+
+
+def _same_line(ours: str, builds: Iterable[str]) -> list[str]:
+    """The builds with a fix that were made for the minor release that ours was made for."""
+    mine = _TAG.search(ours)
+    return [b for b in builds if mine and (m := _TAG.search(b)) and m.groups() == mine.groups()]
+
+
+def _module_of(p: Package) -> tuple[str, str]:
+    """name:stream of the module a package is of, and the version of that module's build."""
+    u = parse_purl(p.purl) if p.purl else None
+    label = (u.qualifiers.get("rpmmod") or u.qualifiers.get("modularitylabel") or "") if u else ""
+    parts = label.split(":")
+    return (":".join(parts[:2]).lower(), parts[2] if len(parts) > 2 else "") if len(parts) > 1 else ("", "")
+
+
+def _of_red_hat(p: Package, said: _Said) -> _Hit | None:
+    stmts = [s for n in vex._names(p) for s in said.packages.get(n.lower(), [])]
+    longer = [b for n in vex._names(p) for b in said.later.get(n.lower(), [])]
+    module, build = _module_of(p)
+    if module in said.modules and not any(s.stream.lower() == module for s in stmts):
+        fixed = [b.partition(".")[0] for b in said.modules[module]]
+        done = [b for b in fixed if b.isdigit()]
+        if build.isdigit() and done and int(build) >= max(map(int, done)):
+            return _Hit(p, _NO, "Red Hat", "")
+        have = f"has the fix in build {max(done, key=int)} of" if done else "has no build with a fix of"
+        why = f"Red Hat {have} the module {module}, and does not say which of its packages has the hole"
+        return _Hit(p, _OPEN, "Red Hat", why)
+    if not stmts:
+        return None
+    builds = [s.fixed_version for s in stmts if s.status == "fixed" and s.fixed_version] + longer
+    # A fix goes into each minor release that is supported, with a build of its own: ours is held to that one.
+    mine = [] if "module" in p.version else _same_line(p.version, builds)
+    orders = [compare("rpm", p.version, b) for b in mine]
+    if any(o is not None and o >= 0 for o in orders):
+        return _Hit(p, _NO, "Red Hat", "")
+    d = vex.decide(p, stmts)
+    if d.drop:
+        return _Hit(p, _NO, "Red Hat", "")
+    if d.note or d.state not in {"fixed", "not-fixed", "wont-fix"}:
+        return _Hit(p, _OPEN, "Red Hat", d.note or "what Red Hat says does not settle it")
+    if d.state != "fixed" and any(s.status == "under_investigation" for s in d.cited):
+        return _Hit(p, _OPEN, "Red Hat", "Red Hat has not said yet whether it is affected")
+    if d.fix:
+        return _Hit(p, _YES, "Red Hat", "", rpmver.normalise(mine[0]) if mine else d.fix)
+    return _Hit(p, _YES, "Red Hat", "Red Hat has no build with a fix")
+
+
+def _red_hat(shelf: _Shelf, cve: str, part: Obj) -> list[_Hit]:
+    """What Red Hat says of its own packages in this image, those without the hole included."""
+    distro = shelf.report.image.distro or ("", "")
+    major = distro[1].split(".")[0]
+    rebuilt = distro[0].lower() in _REBUILDS
+    if not major.isdigit() or not (rebuilt or distro[0] == "rhel"):
+        return []
+    said = _statements(cve, part, major)
+    mine = {q.key: q for n in said.packages for q in shelf.loose.get(n, [])}
+    if said.modules:
+        mine |= {q.key: q for qs in shelf.loose.values() for q in qs if _module_of(q)[0] in said.modules}
+    out = []
+    for p in mine.values():
+        if p.ecosystem != "rpm" or not (_TAG.search(p.version) if rebuilt else vex._red_hat_rpm(p)):
             continue
-        d = vex.decide(p, [s for n in vex._names(p) for s in said.get(n.lower(), [])])
-        if d.drop:
-            spoken.add(p.key)
-        elif d.state in {"fixed", "not-fixed", "wont-fix"} and not d.note:
-            spoken.add(p.key)
-            if any(s.status == "under_investigation" for s in d.cited) and d.state != "fixed":
-                out.append(_Hit(p, _OPEN, "Red Hat", "Red Hat has not said yet whether it is affected"))
-            else:
-                out.append(_Hit(p, _YES, "Red Hat", "" if d.fix else "Red Hat has no build with a fix", d.fix or ""))
-        elif d.note:
-            spoken.add(p.key)
-            out.append(_Hit(p, _OPEN, "Red Hat", d.note))
-    return out, spoken
+        h = _of_red_hat(p, said)
+        if h and rebuilt:
+            if h.answer == _NO:
+                continue
+            why = f"Red Hat says so of its own build, and {distro[0]} rebuilds it"
+            h = _Hit(p, _OPEN, "Red Hat", why + (f"; Red Hat has the fix in {h.fix}" if h.fix else ""))
+        if h:
+            out.append(h)
+    return out
 
 
 def _red_hat_part(doc: Obj) -> Obj | None:
@@ -420,35 +553,57 @@ def _kernel(entry: Obj) -> bool:
     return "linux" in names and names <= {"linux", "linux kernel", "kernel", ""}
 
 
+def _exact(shelf: _Shelf, known: tuple[str, str], e: Obj) -> Iterator[_Hit]:
+    """The packages that an entry names beyond doubt."""
+    eco, name = known
+    found = [(p, "") for p in shelf.exact.get(known, [])]
+    if eco == "golang" and not found:
+        # The record can name a package inside a module, or a module without the /v2 of a later line.
+        owner = _s(e.get("vendor")).strip().lower()
+        while name and not found:
+            other = (
+                "" if name in {known[1], owner} else f"the record names {known[1]}, which can be a module of its own"
+            )
+            found = [(p, other) for p in shelf.exact.get((eco, name), []) or shelf.modules.get(name, [])]
+            name = name.rpartition("/")[0]
+    for p, other in found:
+        answer, fix = held(p.ecosystem, p.version, e)
+        if other and answer != _NO:
+            yield _Hit(p, _OPEN, "package", other)
+        else:
+            why = "the versions in the record cannot be compared with this one" if answer == _OPEN else ""
+            yield _Hit(p, answer, "package", why, fix)
+
+
 def hits(shelf: _Shelf, cve: str, doc: Obj) -> list[_Hit]:
     cna = doc["containers"]["cna"]
-    out: dict[tuple[str, str, str], _Hit] = {}
+    links = _links(cna)
     red_hat = _red_hat_part(doc)
-    spoken: set[tuple[str, str, str]] = set()
-    if red_hat:
-        found, spoken = _red_hat(shelf, cve, red_hat)
-        out = {h.package.key: h for h in found}
-    for e in _ds(cna.get("affected")):
+    out = {h.package.key: h for h in _red_hat(shelf, cve, red_hat)} if red_hat else {}
+    settled = set(out)  # what Red Hat says of its build goes before what others say of the product
+    by_name: list[_Hit] = []
+    others = [x for x in _ds(doc["containers"].get("adp")) if x is not red_hat]
+    for e in (e for x in [cna, *others] for e in _ds(x.get("affected"))):
         if _kernel(e):
             continue
         new: list[_Hit] = []
         if known := _named(e):
-            for p in shelf.exact.get(known, []):
-                answer, fix = held(p.ecosystem, p.version, e)
-                why = "" if answer == _YES else "the versions in the record cannot be compared with this one"
-                if answer != _NO:
-                    new.append(_Hit(p, answer, "package", why, fix))
+            new = list(_exact(shelf, known, e))
         else:
-            repo = _repository(e, cna)
-            new += [h for p in shelf.repos.get(repo, []) if repo and (h := _of_module(repo, p, e))]
+            repo, part = _repository(e, links)
+            new = [h for p in shelf.repos.get(repo, []) if repo and (h := _of_module(repo, part, p, e))]
         if not known or known[1] != "stdlib":
-            of_kind = known[0] if known else ""
-            new += [h for h in _by_name(shelf, e) if not of_kind or h.package.ecosystem in _SYSTEMS]
+            kinds = {*_SYSTEMS, "generic"} if known else set()
+            found = _by_name(shelf, e, known[1] if known else "")
+            by_name += [h for h in found if not kinds or h.package.ecosystem in kinds]
+        rank = {_NO: 0, _OPEN: 1, _YES: 2}
         for h in new:
             old = out.get(h.package.key)
-            if h.package.key not in spoken and (old is None or (old.answer == _OPEN and h.answer == _YES)):
+            if h.package.key not in settled and (old is None or rank[h.answer] > rank[old.answer]):
                 out[h.package.key] = h
-    return list(out.values())
+    for h in by_name:
+        out.setdefault(h.package.key, h)
+    return [h for h in out.values() if h.answer != _NO]
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -539,8 +694,13 @@ def _look(shelves: Sequence[_Shelf], cve: str, doc: Obj) -> _Kept:
     changed = _s(doc["cveMetadata"].get("dateUpdated"), 40)
     if doc["cveMetadata"]["state"] == "REJECTED":
         return _Kept(changed, True, {}, [], True)
-    entries = _ds(doc["containers"]["cna"].get("affected"))
-    named = any(_s(e.get(k)).strip().lower() not in _NO_NAME for e in entries for k in ("product", "packageName"))
+    parts = [doc["containers"]["cna"], *_ds(doc["containers"].get("adp"))]
+    named = any(
+        _s(e.get(k)).strip().lower() not in _NO_NAME
+        for x in parts
+        for e in _ds(x.get("affected"))
+        for k in ("product", "packageName", "packageURL", "repo")
+    )
     rows: list[Obj] = []
     for s in shelves:
         for h in hits(s, cve, doc):
@@ -555,8 +715,7 @@ def _look(shelves: Sequence[_Shelf], cve: str, doc: Obj) -> _Kept:
                     "matchedBy": h.how,
                     "why": h.why,
                     "fixedIn": h.fix or None,
-                    "scanner": s.listed.get((cve, p.name)),
-                    "known": cve in s.cves,
+                    "scanner": s.listed.get((cve, p.name)) or s.listed.get((cve, p.source)),
                 }
             )
     return _Kept(changed, False, _about(cve, doc) if rows else {}, rows, named or any(r["answer"] for r in rows))
@@ -590,8 +749,8 @@ def report(reports: Sequence[tuple[str, ScanReport]], paths: Iterable[Path], sin
     for k in kept.values():
         new = []
         for r in k.rows:
-            row = {x: v for x, v in r.items() if x not in {"scanner", "known"}}
-            if not r["known"]:
+            row = {x: v for x, v in r.items() if x != "scanner"}
+            if r["scanner"] is None:
                 new.append(row)
                 continue
             known += 1
@@ -616,7 +775,14 @@ def report(reports: Sequence[tuple[str, ScanReport]], paths: Iterable[Path], sin
     for (where, scan), s in zip(reports, shelves, strict=True):
         if whole := affected._of_report(where, scan, "").whole:
             gaps.append(f"{s.report.image.label}: {whole}")
+        elif any(p.ecosystem in {"deb", "rpm"} for p in scan.packages) and not any(p.source for p in scan.packages):
+            gaps.append(
+                f"{s.report.image.label}: it does not say from which source its packages were built, and records name "
+                "the source"
+            )
     nameless = sum(not k.named for k in kept.values())
+    if nameless and nameless == len(kept):
+        gaps.append("no record says what it is about")
     hit = sum(e["answer"] == _YES for e in early)
     return {
         "command": "vuln early",

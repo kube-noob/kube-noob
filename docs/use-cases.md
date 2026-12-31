@@ -1738,6 +1738,8 @@ CVE-2026-33818 high (CISA-ADP 7.5), public since 2026-08-13 21:58
   version is in its range, or where Red Hat says in the record which build of its package has the fix.
 - Most records name only a product. A package of that name is listed to check, exit 5, and never called affected. One
   that goes by another name is missed, so this is a warning ahead of the scanner and does not replace it.
+- A few records do not say what they are about at all. Their number is in the summary, and they do not change the exit
+  code unless there is nothing else.
 - Each CVE comes with everyone who rated it, whether it is used in attacks (CISA) and when Red Hat got to know of it,
   where the record says so.
 - Give the scanner's own report instead of an SBOM, and what it has already is left out. What it lists without a

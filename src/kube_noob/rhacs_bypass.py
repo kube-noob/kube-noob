@@ -30,7 +30,7 @@ Ref = tuple[str, str, str]
 ITS_OWN = "Emergency Deployment Annotation"
 KEY = "admission.stackrox.io/break-glass"
 #: StackRox's own pattern. It has no end and a dot for any letter, so `kubeshop` is a namespace of the system to it.
-_SYSTEM = re.compile(r"^kube.|^openshift.*|^redhat.*|^istio-system$")
+_SYSTEM = re.compile(r"^kube.|^openshift.*|^redhat.*|^istio-system\Z")
 _USERS = frozenset({"system:kube-scheduler", "system:kube-controller-manager", "system:kube-proxy"})
 _RESOURCES = {
     ("apps", "deployments"): "Deployment", ("apps", "daemonsets"): "DaemonSet", ("apps", "statefulsets"): "StatefulSet",

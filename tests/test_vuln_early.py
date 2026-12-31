@@ -7,11 +7,13 @@ import json
 import zipfile
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
 import pytest
 
 from kube_noob import cli
 from kube_noob.vuln import early
+from kube_noob.vuln.reports import ImageInfo, ScanReport
 
 Obj = dict[str, Any]
 
@@ -39,9 +41,8 @@ def sbom(*purls: str, name: str = "app:1", rhel: str = "") -> Obj:
         full, _, version = p.partition("?")[0].partition(":")[2].rpartition("@")
         path = full.partition("/")[2]
         golang = p.startswith("pkg:golang")
-        comps.append(
-            {"type": "library", "name": path if golang else path.rpartition("/")[2], "version": version, "purl": p}
-        )
+        called = path if golang else path.rpartition("/")[2]
+        comps.append({"type": "library", "name": called, "version": unquote(version), "purl": p})
     if rhel:
         comps.append({"type": "operating-system", "name": "rhel", "version": rhel})
     return {
@@ -140,12 +141,15 @@ def test_a_name_alone_is_to_check_and_never_affected(tmp_path: Path, capsys: pyt
     code, r = ask(
         tmp_path,
         capsys,
-        sbom("pkg:deb/debian/curl@7.88.1-10%2Bdeb12u5"),
+        sbom("pkg:deb/debian/curl@7.88.1-10%2Bdeb12u5?upstream=curl"),
         rec("CVE-2026-1000", [below("8.9", product="curl")]),
     )
     assert code == 5 and "distribution" in one(r)["why"]
     code, r = ask(
-        tmp_path, capsys, sbom("pkg:deb/debian/curl@8.9.0-1"), rec("CVE-2026-1000", [below("8.9", product="curl")])
+        tmp_path,
+        capsys,
+        sbom("pkg:deb/debian/curl@8.9.0-1?upstream=curl"),
+        rec("CVE-2026-1000", [below("8.9", product="curl")]),
     )
     assert code == 0
 
@@ -394,3 +398,201 @@ def test_a_record_cannot_write_its_own_lines(tmp_path: Path, capsys: pytest.Capt
     shown = early.text(r)
     assert "\x1b" not in shown and "\u202e" not in shown
     assert not any(line.startswith("CVE-1 ") for line in shown.splitlines())
+
+
+def test_a_fix_for_the_minor_release_of_a_build_counts(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    part = red_hat("0:3.0.7-30.el9_5.3", "0:3.0.7-35.el9_6")
+    longer = red_hat("0:3.0.7-20.el9_4.3", cpe="cpe:/a:redhat:rhel_eus:9.4")
+    part["affected"] += longer["affected"]
+    for evr, code, fix in (
+        ("3.0.7-30.el9_5.3", 0, ""),
+        ("3.0.7-30.el9_5.1", 1, "3.0.7-30.el9_5.3"),
+        ("3.0.7-20.el9_4.3", 0, ""),
+        ("3.0.7-20.el9_4.1", 1, "3.0.7-20.el9_4.3"),
+        ("3.0.7-20.el9_2", 1, "3.0.7-35.el9_6"),
+    ):
+        image = sbom(rpm("openssl-libs", evr, "openssl").replace("&epoch=1", ""), rhel="9.4")
+        got, r = ask(tmp_path, capsys, image, rec("CVE-2026-1000", [], adp=[part]))
+        assert got == code, evr
+        assert not fix or one(r)["fixedIn"] == fix
+
+
+def test_a_module_that_is_too_old_is_to_check(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    part = red_hat("8100020260701102925.afee755d", cpe="cpe:/a:redhat:enterprise_linux:8")
+    part["affected"][0]["packageName"] = "container-tools:rhel8"
+    for build, code in (("8010020200101000000", 5), ("8100020260701102925", 0), ("", 5)):
+        purl = (
+            "pkg:rpm/redhat/podman@4.9.4-1.module%2Bel8.10.0%2B1%2Babc?distro=rhel-8.10&upstream=podman-4.9.4-1.src.rpm"
+            f"&rpmmod=container-tools:rhel8:{build}:aaaa"
+        )
+        got, r = ask(tmp_path, capsys, sbom(purl, rhel="8.10"), rec("CVE-2026-1000", [], adp=[part]))
+        assert got == code, build
+        assert code == 0 or "module container-tools:rhel8" in one(r)["why"]
+
+
+def test_a_rebuild_of_rhel_is_to_check(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    image = sbom(rpm("openssl-libs", "3.0.7-27.el9", "openssl").replace("redhat", "rocky"), rhel="9.4")
+    image["components"][-1]["name"] = "rocky"
+    code, r = ask(tmp_path, capsys, image, rec("CVE-2026-1000", [], adp=[red_hat("1:3.0.7-28.el9_4")]))
+    assert (code, one(r)["answer"]) == (5, "open") and "rebuilds" in one(r)["why"]
+
+
+@pytest.mark.parametrize("url", ["https://catalog.redhat.com/software/containers/", "https://access.redhat.com/x"])
+def test_the_address_of_an_rpm_does_not_matter(url: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    part = red_hat("1:3.0.7-28.el9_4")
+    part["affected"][0]["collectionURL"] = url
+    image = sbom(rpm("openssl-libs", "3.0.7-27.el9", "openssl"), rhel="9.4")
+    assert ask(tmp_path, capsys, image, rec("CVE-2026-1000", [], adp=[part]))[0] == 1
+
+
+def test_no_source_of_the_packages_is_a_gap(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    image = sbom("pkg:rpm/redhat/openssl-libs@3.0.7-27.el9?epoch=1", rhel="9.4")
+    code, r = ask(tmp_path, capsys, image, rec("CVE-2026-1000", [], adp=[red_hat("1:3.0.7-28.el9_4")]))
+    assert code == 5 and "from which source" in r["notDetermined"][0]
+
+
+def test_go_names_a_package_inside_a_module(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    name = "golang.org/x/crypto/ssh"
+    entry = below("0.52.0", vendor="golang.org/x/crypto", collectionURL="https://pkg.go.dev", packageName=name)
+    crypto = sbom("pkg:golang/golang.org/x/crypto@v0.40.0")
+    assert ask(tmp_path, capsys, crypto, rec("CVE-2026-1000", [entry]))[0] == 1
+    # Without the module's name it can be another module that lies inside.
+    code, r = ask(tmp_path, capsys, crypto, rec("CVE-2026-1000", [{**entry, "vendor": "n/a"}]))
+    assert (code, one(r)["answer"]) == (5, "open")
+    entry = below("2.3.1", packageURL="pkg:golang/github.com/foo/bar")
+    assert ask(tmp_path, capsys, sbom("pkg:golang/github.com/foo/bar/v2@v2.3.0"), rec("CVE-2026-1000", [entry]))[0] == 1
+
+
+@pytest.mark.parametrize(
+    ("ours", "entry"),
+    [
+        ("v0.305.0", {**below("3.5.1"), "repo": "https://github.com/foo/bar"}),
+        ("v1.0.0", {**below("3.0.0"), "repo": "https://github.com/foo/bar/tree/main/js/widget"}),
+    ],
+)
+def test_a_repository_that_counts_otherwise_is_to_check(
+    ours: str, entry: Obj, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code, r = ask(tmp_path, capsys, sbom(f"pkg:golang/github.com/foo/bar@{ours}"), rec("CVE-2026-1000", [entry]))
+    assert (code, one(r)["answer"], one(r)["fixedIn"]) == (5, "open", None)
+
+
+@pytest.mark.parametrize(
+    ("eco", "ours", "entry", "answer", "fix"),
+    [
+        ("npm", "1.2.3", [{"version": "1.2.2, 1.2.3"}], "affected", ""),
+        ("npm", "1.2.4", [{"version": "1.2.2, 1.2.3"}], "clean", ""),
+        ("npm", "1.2.4", [{"version": "0"}], "open", ""),
+        ("npm", "10.0.24", [{"version": ">= 10.0.0, 10.0.24"}], "open", ""),
+        ("npm", "1.2.3", [{"version": "0", "lessThanOrEqual": "1.2"}], "open", ""),
+        ("npm", "1.3.0", [{"version": "0", "lessThanOrEqual": "1.2"}], "clean", ""),
+        ("npm", "0.0.0-use.local", [{"version": "1.0.0", "lessThan": "2.0.0"}], "open", ""),
+        ("pypi", "2.1.0+cpu", [{"version": "0", "lessThanOrEqual": "2.1.0"}], "affected", ""),
+        ("golang", "v2.3.0+incompatible", [{"version": "0", "lessThanOrEqual": "2.3.0"}], "affected", ""),
+        ("golang", "go1.24.4", [{"version": "0", "lessThan": "1.25.13"}], "affected", "1.25.13"),
+        (
+            "npm",
+            "1.0.5",
+            [{"version": "1.0.0", "lessThan": "2.0.0", "changes": [{"at": "1.0.9", "status": "unaffected"}]}],
+            "affected",
+            "1.0.9",
+        ),
+    ],
+)
+def test_what_a_range_says(eco: str, ours: str, entry: list[Obj], answer: str, fix: str) -> None:
+    versions = [{"status": "affected", **v} for v in entry]
+    assert early.held(eco, ours, {"versions": versions}) == (answer, fix)
+
+
+def test_changes_need_not_be_in_order_and_unknown_stays_unknown() -> None:
+    changes = [{"at": "1.0.3", "status": "affected"}, {"at": "1.0.1", "status": "unaffected"}]
+    v = {"version": "1.0.0", "lessThan": "2.0.0", "status": "unaffected", "changes": changes}
+    assert early.held("npm", "1.0.5", {"versions": [v]})[0] == "affected"
+    one_version = {"defaultStatus": "unknown", "versions": [{"version": "2.0.0", "status": "affected"}]}
+    assert early.held("npm", "1.0.0", one_version)[0] == "open"
+
+
+def test_the_cve_on_another_package_of_the_image_is_news(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    def package(n: str, v: str) -> Obj:
+        return {"Name": n, "Version": v, "Identifier": {"PURL": f"pkg:npm/{n}@{v}"}}
+
+    hole = {"VulnerabilityID": "CVE-2026-1000", "PkgName": "ws", "InstalledVersion": "8.16.0", "Severity": "HIGH"}
+    result = {"Target": "Node.js", "Class": "lang-pkgs", "Type": "node-pkg", "Vulnerabilities": [hole]}
+    result["Packages"] = [package("ws", "8.16.0"), package("foo", "1.0.0")]
+    doc = {"SchemaVersion": 2, "ArtifactName": "app:1", "ArtifactType": "container_image", "Results": [result]}
+    entries = [below("8.23.4", packageURL="pkg:npm/ws"), below("1.1.0", packageURL="pkg:npm/foo")]
+    code, r = ask(tmp_path, capsys, doc, rec("CVE-2026-1000", entries))
+    assert (code, one(r)["package"], r["summary"]["alreadyListed"]) == (1, "foo", 1)
+
+
+def test_cisas_word_on_what_is_affected_is_read(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    part = {"providerMetadata": {"shortName": "CISA-ADP"}, "affected": [below("2.6.3", product="expat")]}
+    r1 = rec("CVE-2026-1000", [{"product": "n/a", "vendor": "n/a"}], adp=[part])
+    code, r = ask(tmp_path, capsys, sbom("pkg:deb/debian/expat@2.5.0-1?upstream=expat"), r1)
+    assert (code, one(r)["answer"], r["summary"]["withoutName"]) == (5, "open", 0)
+
+
+def test_a_component_without_a_purl_is_still_looked_for(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    image = sbom()
+    image["components"] = [{"type": "library", "name": "foo", "version": "1.0.0"}]
+    r1 = rec("CVE-2026-1000", [below("1.1.0", packageURL="pkg:npm/foo")])
+    code, r = ask(tmp_path, capsys, image, r1)
+    assert (code, one(r)["matchedBy"]) == (5, "name")
+
+
+def test_odd_records_and_files_are_named_and_stop_nothing(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    ws = below("9.0", packageURL="pkg:npm/ws")
+    odd = below("9.0", packageURL="pkg:npm/ws")
+    odd["versions"][0]["versionType"] = ["git"]
+    code, r = ask(
+        tmp_path,
+        capsys,
+        sbom("pkg:npm/ws@8.16.0"),
+        rec("CVE-2026-1000", [odd]),
+        rec("CVE-2026-1001", [ws], state=["PUBLISHED"]),
+    )
+    assert code == 1 and "1 files could not be read" in r["notDetermined"][0]
+    text = json.dumps(rec("CVE-2026-1002", [ws]))
+    folder = tmp_path / "f"
+    folder.mkdir()
+    (folder / "CVE-2026-1000.json").write_text(text)
+    (folder / "CVE-2026-1001.json").symlink_to(folder / "CVE-2026-1000.json")
+    (folder / "cve-2026-1002.JSON").write_text(text)
+    records = early.Records()
+    assert len(list(records.of(folder))) == 2 and "link" in records.unread[0]
+    day = tmp_path / "day.zip"
+    with zipfile.ZipFile(day, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("CVE-2026-1000.json", text)
+        z.writestr("CVE-2026-1001.json", text)
+    raw = bytearray(day.read_bytes())
+    at = raw.index(b"CVE-2026-1000.json") + len("CVE-2026-1000.json")
+    raw[at : at + 20] = b"\xff" * 20
+    day.write_bytes(raw)
+    records = early.Records()
+    assert len(list(records.of(day))) == 1 and len(records.unread) == 1
+
+
+def test_only_records_without_a_name_are_no_all_clear(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    code, _ = ask(tmp_path, capsys, sbom("pkg:npm/ws@8.16.0"), rec("CVE-2026-1000", [{"product": "n/a"}]))
+    assert code == 5
+
+
+def test_many_entries_and_links_take_time_in_proportion() -> None:
+    n = 4000
+    entries = [{"vendor": f"v{i}", "product": f"p{i}"} for i in range(n)]
+    doc = rec("CVE-2026-1000", entries, urls=[f"https://github.com/a{i}/b{i}" for i in range(n)])
+    calls = 0
+    real = early._GITHUB
+
+    class Counted:
+        def match(self, text: str) -> Any:
+            nonlocal calls
+            calls += 1
+            return real.match(text)
+
+    early._GITHUB = Counted()  # type: ignore[assignment]
+    try:
+        assert early.hits(early._Shelf(ScanReport("cyclonedx", ImageInfo(), [], [], True)), "x", doc) == []
+    finally:
+        early._GITHUB = real
+    assert calls <= 2 * n + 10

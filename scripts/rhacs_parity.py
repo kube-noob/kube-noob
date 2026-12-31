@@ -161,7 +161,7 @@ def podspec():
     return s
 
 
-LAB = [{"app": "a"}, {"app": "b", "team": "x@y.com"}, {"owner": "me", "email": "a@b.c"}, {}]
+LAB = [{"app": "a"}, {"app": "b", "team": "x@example.com"}, {"owner": "me", "email": "a@b.c"}, {}]
 API = {
     "Deployment": "apps/v1",
     "DaemonSet": "apps/v1",
