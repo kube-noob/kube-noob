@@ -265,6 +265,11 @@ Not gaps to be filled later. Different tools:
 | Helm's own error messages and template line numbers | Nothing, currently — the broken line numbers originate in Helm's renderer, and a tool reading post-render output inherits them. kube-noob audits the rendered manifests and says so. |
 | Whether a cluster is compliant with a framework | A mapping is not an attestation. See below. |
 
+`kube-noob vuln verdict` does not take vulnerability matching away from Trivy or Grype. It reads a report they already
+wrote and says whether a change of image is allowed, refused, or not determined. An empty report is not determined.
+The manifest in `deploy/watch/` is a read-only image-id comparison with a 100m CPU limit. It is not a release, it is
+not applied by the command, and it does not scan.
+
 ## Compliance mappings are evidence, not conclusions
 
 kube-noob maps findings to NIST SP 800-53 controls and names the matching RHACS policies. That is traceable technical

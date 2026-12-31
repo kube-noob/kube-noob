@@ -1893,6 +1893,103 @@ def _rhacs_cmd(a: argparse.Namespace, s: Settings, fmt: str) -> int:
     return 1 if out["unexplained"] else 0
 
 
+def _vuln_verdict(a: argparse.Namespace, s: Settings, fmt: str) -> int:
+    """One report of the image a change would run, and whether that change is allowed."""
+    from datetime import UTC, datetime, timedelta
+
+    from kube_noob.attack_paths import Inventory as PathInventory
+    from kube_noob.attack_paths import workload_reach
+    from kube_noob.vuln import kev as kevmod
+    from kube_noob.vuln import reports as rep
+    from kube_noob.vuln import verdict as verdictmod
+    from kube_noob.vuln import vex as vexmod
+    from kube_noob.yamlio import load_documents
+
+    if len(a.report) != 1:
+        raise ConfigError("vuln verdict reads one report of the image you are about to run (-r)")
+    if not 1 <= a.max_db_age <= 3650:
+        raise ConfigError("--max-db-age is a number of days, from 1 to 3650")
+    if a.exposure and a.exposure not in {"internet", "node", "internal", "none"}:
+        raise ConfigError("--exposure is internet, node, internal or none")
+    if a.baseline_exposure and a.baseline_exposure not in {"internet", "node", "internal", "none"}:
+        raise ConfigError("--baseline-exposure is internet, node, internal or none")
+    if a.blast is not None and not 0 <= a.blast <= 10:
+        raise ConfigError("--blast is from 0 to 10")
+    try:
+        expect = verdictmod.parse_digest(a.expect_digest, "--expect-digest") if a.expect_digest else ""
+        running = verdictmod.parse_digest(a.running_digest, "--running-digest") if a.running_digest else ""
+        db_built = verdictmod.parse_time(a.db_built, "--db-built") if a.db_built else None
+        clock = verdictmod.parse_time(a.at, "--at") if a.at else datetime.now(UTC)
+        grants: tuple[verdictmod.Grant, ...] = ()
+        for path in a.exception:
+            grants += verdictmod.load_grants(_read(path), path)
+        raw = _read(a.report[0])
+        try:
+            doc = sanitize.loads_bounded(raw, sanitize.MAX_JSON_DEPTH_FILE)
+        except (sanitize.JsonTooDeep, RecursionError, ValueError):
+            doc = None
+        secrets, needles = verdictmod.secret_hits(doc)
+        try:
+            report = rep.parse(raw, a.report[0], sanitize.MAX_JSON_DEPTH_FILE)
+        except rep.ReportError:
+            out = verdictmod.unreadable("the scanner output could not be read as a report")
+            out = verdictmod.scrub_obj(out, needles)
+            _tprint(verdictmod.scrub(verdictmod.text(out), needles)) if a.format == "text" else _emit(out, fmt)
+            return verdictmod.exit_code(out)
+        baseline = None
+        if a.baseline:
+            try:
+                baseline = rep.parse(_read(a.baseline), a.baseline, sanitize.MAX_JSON_DEPTH_FILE)
+            except rep.ReportError as exc:
+                raise ConfigError(f"--baseline: {exc}") from exc
+        kev = kevmod.load(Path(a.kev)) if a.kev else None
+        index = None
+        if a.vex:
+            index = vexmod.load(s.data_dir, [Path(v) for v in a.vex], products=list(a.product), use_corpus=False)
+        placed = None
+        if a.manifests:
+            text = "\n---\n".join(_read(m) for m in a.manifests)
+            placed = dict(
+                workload_reach(
+                    PathInventory.from_documents(
+                        (d.data for d in load_documents(text)), default_namespace=_dns_label(a.default_namespace)
+                    )
+                )
+            )
+        out = verdictmod.decide(
+            report,
+            baseline,
+            verdictmod.Asked(
+                expect,
+                running,
+                a.image_platform or "",
+                a.exposure or "",
+                a.blast,
+                a.baseline_exposure or "",
+                db_built,
+                timedelta(days=a.max_db_age),
+                clock,
+                a.offline,
+                a.db_fetch_attempted,
+                tuple(a.require_ecosystem),
+                grants,
+                secrets,
+                placed,
+                kev,
+            ),
+            vex=index,
+            products=tuple(a.product),
+        )
+    except (verdictmod.VerdictError, vexmod.VexError, kevmod.KevError) as exc:
+        raise ConfigError(str(exc)) from exc
+    out = verdictmod.scrub_obj(out, needles)
+    if a.format == "text":
+        _tprint(verdictmod.scrub(verdictmod.text(out), needles))
+    else:
+        _emit(out, fmt)
+    return verdictmod.exit_code(out)
+
+
 def _vuln_cmd(a: argparse.Namespace, s: Settings, fmt: str) -> int:
     from kube_noob.attack_paths import Inventory as PathInventory
     from kube_noob.attack_paths import workload_reach
@@ -1911,6 +2008,8 @@ def _vuln_cmd(a: argparse.Namespace, s: Settings, fmt: str) -> int:
         return out
 
     try:
+        if a.vuln_cmd == "verdict":
+            return _vuln_verdict(a, s, fmt)
         if a.vuln_cmd == "compare":
             from kube_noob.vuln import compare
 
@@ -3081,10 +3180,12 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         description="report reads Trivy or Grype JSON, CycloneDX or SPDX JSON SBOMs and RHACS image scans into one "
         "finding per package, version and CVE, drops what Red Hat VEX says is not affected or already fixed (citing "
         "the statement), marks CISA KEV entries, and with the manifests ranks findings by exposure, privileges and "
-        "RBAC reach with their attack path. threat writes a STRIDE threat model with the rules, policies and MITRE "
-        "ATT&CK techniques for each threat. Offline unless --rhacs-image. Examples: trivy image -f json "
+        "RBAC reach with their attack path. verdict says whether a change of image is allowed: an empty scan is not "
+        "an allow, and the matching stays the scanner's. threat writes a STRIDE threat model with the rules, policies "
+        "and MITRE ATT&CK techniques for each threat. Offline unless --rhacs-image. Examples: trivy image -f json "
         "--list-all-pkgs -o trivy.json <image> && kube-noob vuln report -r trivy.json -m deploy/ --kev "
-        "known_exploited_vulnerabilities.json; kube-noob vuln threat -f deploy/ --platform openshift",
+        "known_exploited_vulnerabilities.json; kube-noob vuln verdict -r trivy.json --expect-digest sha256:<64> "
+        "--db-built 2026-12-20T00:00:00Z --kev known_exploited_vulnerabilities.json --exposure internal",
     )
     vu_sub = vu.add_subparsers(dest="vuln_cmd", required=True)
     _patch(vu_sub, common)
@@ -3312,6 +3413,92 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         default=[],
         metavar="ID",
         help="one you looked into, exactly as the report prints it: shown and not counted; repeat",
+    )
+    vv = vu_sub.add_parser(
+        "verdict",
+        help="Whether a change of image is allowed, from a scan somebody else already ran",
+        description="Reads one Trivy, Grype, CycloneDX, SPDX or RHACS report of the image a change would run. It does "
+        "not scan and it does not match packages to holes. Exit codes: 0 allow, 1 deny, 2 a usage error, 5 not "
+        "determined. An empty scan is not an allow. A tag is not a digest. Trivy does not write the age of its "
+        "vulnerability data: pass --db-built when you measured it, or a quiet report stays not determined. A high or "
+        "a known-exploited hole on a path that can be reached, a secret, or a node running a different digest, is a "
+        "denial even when something else could not be checked. Offline. Example: kube-noob vuln verdict -r trivy.json "
+        "--expect-digest sha256:<64> --db-built 2026-12-20T00:00:00Z --kev kev.json --exposure internal",
+    )
+    vv.add_argument("-r", "--report", action="append", default=[], help="the scan of the image this change would run")
+    vv.add_argument(
+        "--baseline", default=None, help="a scan of the image that already runs, to tell a new hole from one"
+    )
+    vv.add_argument(
+        "--expect-digest", default="", help="the digest this change names (sha256:<64> or repo@sha256:<64>)"
+    )
+    vv.add_argument(
+        "--running-digest",
+        default="",
+        help="the image id a node reports for the workload; a different digest is a denial",
+    )
+    vv.add_argument(
+        "--image-platform",
+        default="",
+        help="the platform this change will run, such as linux/amd64; a report of another one is not determined",
+    )
+    vv.add_argument(
+        "--exposure",
+        default=None,
+        choices=["internet", "node", "internal", "none"],
+        help="where the image will be reached, when -m is not given; none is not a shown path",
+    )
+    vv.add_argument(
+        "--baseline-exposure",
+        default=None,
+        choices=["internet", "node", "internal", "none"],
+        help="where it is reached now; a wider --exposure makes a hole that is already running into new damage",
+    )
+    vv.add_argument("--blast", type=int, default=None, help="blast radius 0-10 of the workload; with --exposure")
+    vv.add_argument(
+        "--db-built",
+        default="",
+        help="when the vulnerability database was built, if the report does not say (Trivy does not)",
+    )
+    vv.add_argument("--max-db-age", type=int, default=14, metavar="DAYS", help="how old that database may be (14)")
+    vv.add_argument(
+        "--at", default="", help="the clock this decision uses, such as 2026-12-28T17:00:00Z (default: now)"
+    )
+    vv.add_argument(
+        "--offline", action="store_true", help="the vulnerability database must not have been fetched for this scan"
+    )
+    vv.add_argument(
+        "--db-fetch-attempted",
+        action="store_true",
+        help="with --offline: the scanner tried to download a database, so its findings are not trusted",
+    )
+    vv.add_argument(
+        "--require-ecosystem",
+        action="append",
+        default=[],
+        help="a package kind the report must have looked at (npm, pypi, rpm, ...); repeat",
+    )
+    vv.add_argument(
+        "--exception",
+        action="append",
+        default=[],
+        help="a file of exceptions, each with cve, digest, owner and expires; not a Kyverno PolicyException; repeat",
+    )
+    vv.add_argument("--kev", default=None, help="the CISA KEV catalog; without it a quiet report is not determined")
+    vv.add_argument("--vex", action="append", default=[], help="Red Hat CSAF VEX to apply to rpm findings; repeat")
+    vv.add_argument("--product", action="append", default=[], help="Red Hat product CPE prefix; repeat")
+    vv.add_argument(
+        "-m",
+        "--manifests",
+        action="append",
+        default=[],
+        help="YAML that will run the image; the exposure is read from it and --exposure is not",
+    )
+    vv.add_argument(
+        "-n",
+        "--namespace",
+        dest="default_namespace",
+        help="the namespace objects in -m without one are placed in",
     )
     vt = vu_sub.add_parser(
         "threat",
