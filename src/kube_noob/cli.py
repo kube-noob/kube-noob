@@ -1921,15 +1921,15 @@ def _rhacs_run(a: argparse.Namespace, fmt: str) -> int:
 
 def _rhacs_bypasses(a: argparse.Namespace, fmt: str) -> int:
     """`kube-noob rhacs bypasses` (G693)."""
-    from kube_noob import rhacs_bypass
+    from kube_noob import re2, rhacs_bypass
 
     if not a.file and not a.audit_log:
         raise ConfigError("give manifests or an export with -f, the API server's audit log with --audit-log, or both")
     if [*a.file, *a.policies, *a.audit_log].count("-") > 1:
         raise ConfigError("only one input can come from stdin")
     try:
-        re.compile(a.ticket)
-    except re.error as exc:
+        re2.compiled(a.ticket)
+    except (re2.Re2Error, re2.Re2Unsupported) as exc:
         raise ConfigError(f"--ticket is a regular expression: {exc}") from exc
     policies, objects, twice = _rhacs_asked(a)
     log = (line for f in a.audit_log for line in _lines(f)) if a.audit_log else None
@@ -1941,16 +1941,16 @@ def _rhacs_bypasses(a: argparse.Namespace, fmt: str) -> int:
 
 def _rhacs_report(a: argparse.Namespace, fmt: str) -> int:
     """`kube-noob rhacs report` (G695)."""
-    from kube_noob import __version__, rhacs_report
+    from kube_noob import __version__, re2, rhacs_report
     from kube_noob.vuln import layers
 
     if [*a.file, *a.policies, *a.audit_log, *a.report, a.base].count("-") > 1:
         raise ConfigError("only one input can come from stdin")
     try:
-        re.compile(a.ticket)
+        re2.compiled(a.ticket)
         base = layers.read(_read(a.base), a.base) if a.base else None
         images = [layers.report(layers.read(_read(f), f), base) for f in a.report]
-    except re.error as exc:
+    except (re2.Re2Error, re2.Re2Unsupported) as exc:
         raise ConfigError(f"--ticket is a regular expression: {exc}") from exc
     except layers.LayerError as exc:
         raise ConfigError(str(exc)) from exc
@@ -3789,7 +3789,8 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         description="Reads Trivy's report of an image, or RHACS's (roxctl image scan -o json), and lists its holes and "
         "secrets by the instruction that brought them, with what to do about each: take a newer base image, or change "
         "that line. Give the base image's own report with --base to know where it ends; else that is guessed as Trivy "
-        "guesses it, and said to be. A secret is named and never printed. Exit 0 no hole and no secret, 1 there are "
+        "guesses it, and said to be. A secret that the scanner found is named and never printed, and build arguments "
+        "are left out. Exit 0 no hole and no secret, 1 there are "
         "some, 5 not determined. Example: trivy image --scanners vuln,secret --list-all-pkgs -f json -o app.json "
         "app:1.2 && kube-noob vuln layers -r app.json --base base.json --format text",
     )

@@ -159,7 +159,7 @@ class GoLoader(yaml.SafeLoader):
                 if isinstance(found, test):
                     return _TAG + tag
             return _TAG + ("null" if found is None else "str")
-        return str(super().resolve(kind, value, implicit))  # type: ignore[no-untyped-call]
+        return str(super().resolve(kind, value, implicit))  # type: ignore[no-untyped-call, unused-ignore]
 
     def construct_go_scalar(self, node: yaml.Node) -> Any:
         """A scalar with a type of its own, found or written (``!!int "5"``)."""

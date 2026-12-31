@@ -66,7 +66,7 @@ def test_who_set_it_how_long_and_what_was_changed_under_it() -> None:
 def test_who_changes_something_else_did_not_set_it() -> None:
     full = web("old")
     [b] = bypasses([event("6T10", "update", "ci", full, full)])["bypasses"]
-    assert b["by"] is None and b["changedBy"] == ["ci"] and "before the log begins" in b["note"]
+    assert b["by"] is None and b["changedBy"] == ["ci"] and "before the first change" in b["note"]
     [b] = bypasses([event("6T10", "patch", "ci", {"spec": {}}, full)])["bypasses"]
     assert b["by"] is None
     # Known to have been without it: then the update did set it.
@@ -291,3 +291,131 @@ def test_the_commands(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> Non
     assert capsys.readouterr().out.count("wrote ") == 6 and "<!doctype html>" in Path(page).read_text()
     assert cli.main(["rhacs", "bypasses"]) == 2 and cli.main(["rhacs", "bypasses", "-f", w, "--ticket", "("]) == 2
     assert cli.main(["vuln", "layers", "-r", w]) == 2
+
+
+# -- what a second red team found (31 December 2026)
+
+
+def test_the_order_of_the_files_changes_nothing() -> None:
+    log = [event("1T10", "create", "alice", web(), web()), event("6T10", "patch", "bob", note("x"))]
+    for lines in (log, log[::-1]):
+        got = bypasses(lines)
+        assert [(b["by"], b["open"]) for b in got["bypasses"]] == [("bob", True)] and rhacs_bypass.exit_code(got) == 1
+
+
+def test_only_a_dry_run_is_a_dry_run() -> None:
+    e = event("6T10", "patch", sent=note("x"), requestURI="/apis/x?fieldManager=dryRun=1")
+    assert bypasses([e])["summary"]["open"] == 1
+
+
+def test_a_deletion_by_selector_ends_nothing_for_certain() -> None:
+    log = [event("6T10", "patch", sent=note("x")),
+           event("7T10", "deletecollection", "mallory", requestURI="/apis/x?labelSelector=a%3Db")]  # fmt: skip
+    got = bypasses(log)
+    assert got["bypasses"][0]["open"] and any("a selector finds" in x for x in got["notDetermined"])
+    del log[1]["requestURI"]
+    assert bypasses(log)["bypasses"][0]["whyEnded"] == "the workload was deleted"
+
+
+def test_workloads_whose_name_the_log_does_not_hold_are_not_one() -> None:
+    def made(at: str, value: str | None) -> Obj:
+        body = web(value)
+        body["metadata"] = {k: v for k, v in body["metadata"].items() if k != "name"} | {"generateName": "job-"}
+        e = event(at, "create", sent=body)
+        del e["objectRef"]["name"]
+        return e
+
+    got = bypasses([made("6T10", "x"), made("7T10", None)])
+    assert [(b["workload"], b["open"]) for b in got["bypasses"]] == [("Deployment/job-* (request 0)", True)]
+
+
+def test_a_log_without_a_change_or_an_answer_is_no_verdict() -> None:
+    assert rhacs_bypass.exit_code(bypasses([event("6T10", "get")])) == 5
+    got = bypasses([event("6T10", "patch", sent=note("x"), stage="RequestReceived")])
+    assert any("no answer" in x for x in got["notDetermined"]) and rhacs_bypass.exit_code(got) == 5
+
+
+@pytest.mark.parametrize(("patch", "dark"), [
+    ([{"op": "test", "path": "/metadata/annotations/admission.stackrox.io~1break-glass", "value": "x"}], False),
+    ([{"op": "copy", "from": "/spec/template/metadata/annotations", "path": "/metadata/annotations"}], True),
+    ([{"op": "move", "from": "/metadata/annotations", "path": "/metadata/labels"}], True),
+    ([{"op": "copy", "from": "/spec/replicas", "path": "/spec/minReadySeconds"}], False),
+])  # fmt: skip
+def test_a_step_of_a_patch_that_says_no_value_gives_none(patch: Any, dark: bool) -> None:
+    got = bypasses([event("6T10", "patch", "innocent", patch)])
+    assert got["bypasses"] == [] and bool(got["notDetermined"]) is dark
+
+
+def test_a_scale_in_between_does_not_lose_who_set_it() -> None:
+    log = [event("6T09", "create", "ci", web(), web()), event("6T10", "update", "ci", {}, sub="scale"),
+           event("6T11", "update", "eve", web("x"), web("x"))]  # fmt: skip
+    assert bypasses(log)["bypasses"][0]["by"] == "eve"
+
+
+def test_an_open_one_lasts_as_long_as_the_evidence() -> None:
+    [b] = bypasses([event("6T10", "patch", sent=note("x")), event("7T10", "get")])["bypasses"]
+    assert (b["hours"], b["atLeast"]) == (24.0, True)
+
+
+def test_what_a_pod_of_a_workload_says_is_not_looked_at() -> None:
+    pod = web("x")
+    pod["metadata"]["ownerReferences"] = [{"apiVersion": "apps/v1", "kind": "ReplicaSet", "name": "r"}]
+    assert bypasses([event("6T10", "create", sent=pod, answer=pod)], [pod])["bypasses"] == []
+
+
+def test_an_annotation_without_a_value_counts() -> None:
+    o = web("")
+    o["metadata"]["annotations"][KEY] = None
+    assert bypasses(None, [o])["summary"]["open"] == 1
+
+
+@pytest.mark.parametrize("results", [None, [], "oops", [{"Class": "secret", "Target": "x"}],
+                                     [{"Class": "os-pkgs", "Vulnerabilities": "oops"}]])  # fmt: skip
+def test_a_scan_that_looked_at_nothing_is_not_a_clean_image(results: Any) -> None:
+    doc = {**json.loads(scan(*OWN)), "Results": results}
+    got = look(json.dumps(doc), scan(*BASE))
+    assert layers.exit_code(got) == 5 and not got["looked"]
+    page = rhacs_report.html(made([web()], [got]))
+    assert "No vulnerability and no secret" not in page and "does not say that it looked" in page
+    assert "it is not known whether any package" in page or "cannot be read" in page
+
+
+def test_a_clean_image_that_was_looked_at_is_clean() -> None:
+    doc = json.loads(scan(*OWN, secrets=""))
+    doc["Results"][0]["Packages"] = [{"Name": "libc", "Version": "1", "Layer": {"DiffID": sha("a")}}]
+    assert layers.exit_code(look(json.dumps(doc), scan(*BASE))) == 0
+
+
+@pytest.mark.parametrize("step", [
+    "|1 NEXUS_AUTH=Basic hunter2Secret /bin/sh -c mvn package",
+    "RUN |1 A=x hunter2Secret /bin/bash -euo pipefail -c make",
+    "|1 A=hunter2Secret something", "RUN curl -u admin:hunter2Secret https://a",
+    "RUN git clone https://me:hunter2Secret@a.b/c",
+    "RUN curl -H 'Authorization: Bearer hunter2Secret' https://a", "RUN export AUTH=hunter2Secret && make",
+    "RUN cat > ~/.netrc <<EOF\nmachine a login b password hunter2Secret\nEOF", "ENV DB_PWD=hunter2Secret",
+])  # fmt: skip
+def test_credentials_in_other_shapes_are_left_out(step: str) -> None:
+    said = look(scan(*BASE, (step, "b")))["layers"][2]["instruction"]
+    assert "hunter2Secret" not in said and said.startswith(("RUN", "ENV"))
+
+
+def test_an_uneven_history_gives_no_owner() -> None:
+    got = look(scan(*OWN, vulns=VULNS).replace('"empty_layer": true', '"x": 1'))
+    assert got["baseEnds"] == "unknown" and got["summary"]["yours"] == got["summary"]["base"] == 0
+
+
+def test_a_guess_is_hedged_where_somebody_acts_on_it() -> None:
+    assert "guess" in look(scan(*OWN, vulns=VULNS))["layers"][0]["next"]
+    r = made([], [look(scan(*OWN, vulns=VULNS))])
+    assert any("guess" in x["why"] for x in r["doFirst"] if "base image" in x["do"])
+
+
+def test_one_vulnerability_in_three_places_is_three() -> None:
+    doc = json.loads(scan(*OWN, vulns=[("b", "CVE-1", "log4j", "2", "HIGH")] * 3))
+    for i, v in enumerate(doc["Results"][0]["Vulnerabilities"]):
+        v["PkgPath"] = f"app/{i}.jar"
+    assert look(json.dumps(doc))["summary"]["vulnerabilities"] == 3
+
+
+def test_a_pattern_for_tickets_cannot_hang() -> None:
+    assert bypasses(None, [web("a" * 40 + "!")], ticket="^(a+)+$")["summary"]["withoutTicket"] == 1

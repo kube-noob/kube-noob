@@ -17,10 +17,11 @@ import re
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
+from kube_noob import re2, sanitize
 from kube_noob import rhacs_objects as obj
 from kube_noob import rhacs_run as run
-from kube_noob import sanitize
 
 Obj = dict[str, Any]
 Ref = tuple[str, str, str]
@@ -76,6 +77,7 @@ class Bypass:
     body: Obj | None = None
     #: The log begins when it was there already
     before: bool = False
+    again: bool = False
 
     @property
     def open(self) -> bool:
@@ -92,7 +94,7 @@ def _text(v: Any) -> str:
 
 def _annotation(o: Any) -> str | None:
     held = _dict(_dict(_dict(o).get("metadata")).get("annotations"))
-    return (_text(held[KEY]) if held[KEY] is not None else None) if KEY in held else None
+    return _text(held[KEY]) if KEY in held else None  # A null is an empty text to Kubernetes, and it counts
 
 
 #: Any, since they stand beside the text of the annotation
@@ -119,6 +121,15 @@ def _sent(e: Obj) -> Any:
         found: Any = _SAME
         for step in map(_dict, sent):
             at, op, value = _text(step.get("path")), step.get("op"), step.get("value")
+            if op == "test":
+                continue
+            if op in ("copy", "move"):
+                source = _text(step.get("from"))
+                if op == "move" and source == f"{path}/{KEY.replace('/', '~1')}":
+                    found = None
+                elif _over(at, path) or (op == "move" and _over(source, path)):
+                    return _DARK  # What was there is not in the request
+                continue
             if at == f"{path}/{KEY.replace('/', '~1')}":
                 found = None if op == "remove" else _text(value)
             elif at in (path, "/metadata", ""):
@@ -128,14 +139,24 @@ def _sent(e: Obj) -> Any:
         return found
     if isinstance(sent, dict):
         held = _dict(sent.get("metadata")).get("annotations", _SAME)
-        if held is None:
+        if held is None or (isinstance(held, dict) and KEY in held and held[KEY] is None):
             return None
         return _SAME if held is _SAME or KEY not in _dict(held) else _annotation(sent)
     return _DARK
 
 
+def _over(at: str, path: str) -> bool:
+    """Whether a step of a JSON patch at this place can bring or take the annotation."""
+    return path.startswith(at) or at == f"{path}/{KEY.replace('/', '~1')}"
+
+
 @dataclass
 class _Read:
+    #: Requests on workloads of which the log does not hold the answer
+    waiting: int = 0
+    #: Deletions of all workloads that a selector finds, which the log does not list
+    some: int = 0
+    undated: int = 0
     seen: dict[Ref, list[Bypass]] = field(default_factory=dict)
     #: Changes of which the log does not say whether they set it, by who made them
     dark: dict[tuple[str, str], int] = field(default_factory=dict)
@@ -152,25 +173,47 @@ def _read(lines: Iterable[str]) -> _Read:
 
     out = _Read()
     told: set[tuple[Any, ...]] = set()
+    pending: set[tuple[Any, ...]] = set()
     #: Workloads that are known to have been without it
     clean: set[Ref] = set()
 
+    kept: list[tuple[str, int, Obj]] = []
+
     def each(_: Any, e: Obj) -> None:
+        """Keep what changes a workload: several files, or one that several API servers wrote, are in no order."""
+        ref = _dict(e.get("objectRef"))
+        when = _text(e.get("requestReceivedTimestamp"))
+        if when:
+            out.first, out.last = min(out.first or when, when), max(out.last, when)
+        if (_text(ref.get("apiGroup")), _text(ref.get("resource"))) in _RESOURCES and e.get("verb") in _CHANGES:
+            out.undated += not when
+            kept.append((when, len(kept), e))
+
+    def follow(e: Obj, count: int) -> None:
         ref = _dict(e.get("objectRef"))
         kind = _RESOURCES.get((_text(ref.get("apiGroup")), _text(ref.get("resource"))))
         verb, when = _text(e.get("verb")), _text(e.get("requestReceivedTimestamp"))
-        if when:
-            out.first, out.last = min(out.first or when, when), max(out.last, when)
         if kind is None or verb not in _CHANGES or ref.get("subresource") not in (None, "", "scale"):
             return
         code = _dict(e.get("responseStatus")).get("code")
-        if e.get("stage") not in (None, "ResponseComplete") or (isinstance(code, int) and code >= 400):
+        at_all = (e.get("auditID"), when, kind, ref.get("namespace"), ref.get("name"), verb)
+        if e.get("stage") not in (None, "ResponseComplete"):
+            pending.add(at_all)
+            return
+        pending.discard(at_all)
+        if isinstance(code, int) and code >= 400:
             return
         answer = _dict(e.get("responseObject"))
         name = _text(ref.get("name")) or _text(_dict(answer.get("metadata")).get("name"))
         one = (e.get("auditID"), when, kind, ref.get("namespace"), name, verb)
-        if one in told or "dryRun=" in _text(e.get("requestURI")):
+        asked = parse_qs(urlsplit(_text(e.get("requestURI"))).query, keep_blank_values=True)
+        if one in told or asked.get("dryRun"):
             return
+        sent = _dict(e.get("requestObject"))
+        if obj._tracked({"metadata": _dict((answer or sent).get("metadata"))}):
+            return  # StackRox looks at its owner and never at what this one says
+        if not name:  # The API server makes the name, and this log does not hold its answer
+            name = f"{_text(_dict(sent.get('metadata')).get('generateName')) or '?'}* (request {count})"
         told.add(one)
         out.changes += 1
         who, groups = _text(_dict(e.get("user")).get("username")), _dict(e.get("user")).get("groups")
@@ -179,6 +222,9 @@ def _read(lines: Iterable[str]) -> _Read:
             groups = _dict(e.get("impersonatedUser")).get("groups")
         space = _text(ref.get("namespace"))
         at: Ref = (kind, space, name)
+        if verb == "deletecollection" and (asked.get("labelSelector") or asked.get("fieldSelector")):
+            out.some += 1
+            return
         if verb.startswith("delete"):
             for (k, s, n), held in out.seen.items():
                 if k == kind and s == space and (n == name or verb == "deletecollection") and not held[-1].ended:
@@ -194,11 +240,13 @@ def _read(lines: Iterable[str]) -> _Read:
         current = held[-1] if held and not held[-1].ended else None
         if now is _DARK:
             out.dark[who, kind] = out.dark.get((who, kind), 0) + 1
+            clean.discard(at)
             return
         body = answer if answer.get("spec") else _dict(e.get("requestObject")) if verb != "patch" else {}
         step = {"by": who, "actingAs": acting, "verb": verb, "at": when, "with": _agent(e)}
         fresh = verb == "create" or at in clean or (verb == "patch" and isinstance(_sent(e), str))
-        clean.discard(at)
+        if now is not _SAME:
+            clean.discard(at)
         if now is None:
             clean.add(at)
             if current is not None:
@@ -218,7 +266,9 @@ def _read(lines: Iterable[str]) -> _Read:
             current.body = {"apiVersion": _version(kind), "kind": kind, **body}
 
     log = accounts.read_log(limits.timed_lines(lines, "looking for the annotation"), each)
-    out.events, out.unread = log.events, log.unread
+    for _, count, e in sorted(kept, key=lambda x: x[:2]):
+        follow(e, count)
+    out.events, out.unread, out.waiting = log.events, log.unread, len(pending)
     return out
 
 
@@ -235,7 +285,6 @@ def report(ps: run.Policies, objects: Sequence[Any], log: Iterable[str] | None, 
            now: dt.datetime | None = None) -> Obj:  # fmt: skip
     """``ticket`` is a pattern that the annotation's text has to match to count as accounted for."""
     now = now or dt.datetime.now(dt.UTC)
-    pattern = re.compile(ticket) if ticket else None
     read = _read(log) if log is not None else _Read()
     there: dict[Ref, Obj] = {}
     unread: list[Obj] = []
@@ -244,7 +293,7 @@ def report(ps: run.Policies, objects: Sequence[Any], log: Iterable[str] | None, 
         if kind not in obj.WORKLOADS:
             continue
         meta = _dict(o.get("metadata"))
-        if obj._tracked(o) and _annotation(o) is None:
+        if obj._tracked(o):
             continue
         there[kind, _text(meta.get("namespace")) or "default", _text(meta.get("name"))] = o
     rows = [b for held in read.seen.values() for b in held]
@@ -257,7 +306,7 @@ def report(ps: run.Policies, objects: Sequence[Any], log: Iterable[str] | None, 
                 last.now, last.why_ended = False, "it is gone in the files, and the log does not say who took it away"
             continue
         if last is None or last.ended:
-            last = Bypass(*at, before=True)
+            last = Bypass(*at, before=True, again=last is not None)
             rows.append(last)
         last.now, last.value, last.body = True, value, o
     out = []
@@ -269,12 +318,14 @@ def report(ps: run.Policies, objects: Sequence[Any], log: Iterable[str] | None, 
             "changesLetThrough": len(b.changes), "changedBy": sorted({c["by"] for c in b.changes}),
             "ended": b.ended or None, "endedBy": b.ended_by or None, "whyEnded": b.why_ended or None,
         }  # fmt: skip
-        if b.since and (stop := b.ended or (now.isoformat() if b.open else "")):
-            row["hours"] = _hours(b.since, stop)
-        if pattern is not None:
-            row["accountedFor"] = pattern.search(b.value) is not None
+        if b.since and (hours := _hours(b.since, b.ended or read.last)) is not None:
+            row["hours"], row["atLeast"] = hours, not b.ended  # An open one lasts as long as there is evidence of it
+        if ticket:
+            row["accountedFor"] = re2.matches(ticket, b.value[:1000])
         if b.before:
-            row["note"] = "it was set before the log begins" if log is not None else "who set it is in the audit log"
+            seen = "it is there again, and the log does not show who set it" if b.again else ""
+            seen = seen or "it was there before the first change that the log shows"
+            row["note"] = "who set it is in the audit log" if log is None else seen
         if b.body is not None:
             row["past"], row["pastUndetermined"] = _past(asked, b.body, objects, now, cluster)
         else:
@@ -286,6 +337,14 @@ def report(ps: run.Policies, objects: Sequence[Any], log: Iterable[str] | None, 
               "annotation" for (who, kind), n in sorted(read.dark.items())]  # fmt: skip
     if log is not None and not read.events:
         opened.append("the log holds no audit event")
+    elif log is not None and not read.changes and not there:
+        opened.append("the log holds no change of a workload, and no manifests were given")
+    if read.waiting:
+        opened.append(f"{read.waiting} change(s) of a workload of which the log holds no answer")
+    if read.some:
+        opened.append(f"{read.some} deletion(s) of all workloads that a selector finds: the log does not say which")
+    if read.undated:
+        opened.append(f"{read.undated} change(s) of a workload without a time, which can stand in the wrong order")
     if read.unread:
         opened.append(f"{read.unread} line(s) of the audit log cannot be read")
     waved = [{"who": who, "because": why, "changes": n} for (who, why), n in sorted(read.waved.items())]
@@ -342,7 +401,7 @@ def text(r: Obj) -> str:
     out = [f"{s['open']} open break-glass, {s['ended']} ended, {s['changesLetThrough']} changes let through unasked"]
     for b in r["bypasses"]:
         state = "OPEN" if b["open"] else "ended"
-        lasted = f", {b['hours']:g} hours" if b.get("hours") is not None else ""
+        lasted = f", {'at least ' if b['atLeast'] else ''}{b['hours']:g} hours" if b.get("hours") else ""
         out.append(f"{state}: {b['workload']} in {b['namespace']}{lasted}")
         acting = f" acting as {b['actingAs']}" if b["actingAs"] else ""
         by = f"{b['by']}{acting}, {b['how']}, {b['since']}" if b["by"] else b.get("note") or "not known"

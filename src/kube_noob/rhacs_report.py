@@ -30,7 +30,7 @@ _CSS = """
 .skip:focus { left: 1rem; top: 1rem; background: var(--bg); padding: .6rem; border: 2px solid var(--link); }
 :focus-visible { outline: 3px solid var(--link); outline-offset: 2px; }
 .tiles.four { grid-template-columns: repeat(4, minmax(0, 1fr)); }
-table.cards th { white-space: normal; } table.cards td { overflow-wrap: anywhere; }
+table.cards th { white-space: normal; } table.cards td { overflow-wrap: break-word; }
 table.cards td.n, .tag { overflow-wrap: normal; }
 .hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 nav a { display: inline-block; padding: .3rem .1rem; }
@@ -44,11 +44,12 @@ ol.first .who { color: var(--dim); display: block; font-size: .88rem; }
 details { border-top: 1px solid var(--line); padding: .55rem 0; }
 summary { cursor: pointer; min-height: 1.75rem; }
 summary .count { color: var(--dim); }
-.bar { display: flex; height: .8rem; min-width: 8rem; background: var(--line); }
+.bar { display: flex; height: .8rem; min-width: 8rem; }
 .bar i { display: block; height: 100%; border-right: 1px solid var(--bg); }
-.bar .critical { background: #8f1d23; } .bar .high { background: #c65a2e; }
-.bar .medium { background: #b58a1c; } .bar .low { background: #6b7a8f; }
-.bar .rest { background: #9aa1ae; }
+.bar .critical { background: #8f1d23; } .bar .high { background: #c2410c; }
+.bar .medium { background: #8a6100; } .bar .low { background: #5b6b80; } .bar .rest { background: #70757f; }
+@media (prefers-color-scheme: dark) { .bar .critical { background: #ff8a8f; } .bar .high { background: #f08a4b; }
+  .bar .medium { background: #d9b13b; } .bar .low { background: #9fb0c6; } .bar .rest { background: #8e95a1; } }
 .key { font-size: .85rem; color: var(--dim); } .key .bar { display: inline-flex; min-width: 1.1rem; width: 1.1rem;
        vertical-align: middle; margin: 0 .25rem 0 .8rem; }
 code.line { word-break: break-word; }
@@ -64,7 +65,7 @@ dl.facts dt { color: var(--dim); } dl.facts dd { margin: 0; }
   table.cards td::before { content: attr(data-label); color: var(--dim); }
   table.cards td:has(> div:empty) { display: none; }
   dl.facts { grid-template-columns: 1fr; } dl.facts dd { margin-bottom: .4rem; } }
-@media print { body { background: #fff; }
+@media print { body { background: #fff; } table.cards td { overflow-wrap: anywhere; }
   details::details-content { content-visibility: visible; display: block; height: auto; }
   .bar i { print-color-adjust: exact; -webkit-print-color-adjust: exact; } a { color: inherit; } }
 """
@@ -141,11 +142,11 @@ def _first(r: Obj) -> list[Obj]:
     for n, b in enumerate(r["breakGlass"]["bypasses"], 1):
         if b["open"]:
             hard = [p["policy"] for p in b.get("past", []) if p["wouldHaveBlocked"]]
-            why = f"Open for {_long(b['hours'])}. " if b.get("hours") is not None else ""
+            why = f"Open for at least {_long(b['hours'])}. " if b.get("hours") else ""
             why += (
                 f"RHACS would block it for {hard[0]}" + (f" and {len(hard) - 1} more" if len(hard) > 1 else "") + "."
                 if hard
-                else "No policy blocks any change to it."
+                else "RHACS lets every change to it through."
             )
             kinds[0].append(
                 {
@@ -178,7 +179,9 @@ def _first(r: Obj) -> list[Obj]:
                     "at": at,
                     "who": "whoever owns the image",
                     "n": many,
-                    "why": f"It fixes up to {_many(many, *vulnerable)}" + (f", {bad} critical." if bad else "."),
+                    "why": f"It fixes up to {_many(many, *vulnerable)}"
+                    + (f", {bad} critical." if bad else ".")
+                    + (" Where the base image ends is a guess." if i["baseEnds"] == "guessed" else ""),
                 }
             )
         mine = [x for x in i["layers"] if x["of"] != layers.BASE and x["fixable"] and x["step"]]
@@ -376,8 +379,8 @@ def _bypasses(r: Obj) -> list[str]:
             past += _esc(f"Alert only: {', '.join(soft[:4])}" + (f" and {len(soft) - 4} more" if len(soft) > 4 else ""))
         who = _esc(x["by"] or "Not on record") + (f"<br>acting as {_esc(x['actingAs'])}" if x["actingAs"] else "")
         since = _esc(_when(x["since"]) if x["since"] else "Not known")
-        if x.get("hours") is not None:
-            since += f"<br><span class=note>for {_long(x['hours'])}</span>"
+        if x.get("hours"):
+            since += f"<br><span class=note>for {'at least ' if x['atLeast'] else ''}{_long(x['hours'])}</span>"
         ticket = _esc(x["text"] or "Nothing") + ("" if x.get("accountedFor", True) else " " + _tag("no ticket", "bad"))
         cells.append(
             [
@@ -393,7 +396,7 @@ def _bypasses(r: Obj) -> list[str]:
     out.append(
         _table(
             "Each use of break-glass",
-            ["State", "Workload", "Set by", "Since", "Reason given", "Changes let through", "Policies skipped"],
+            ["State", "Workload", "Set by", "Since", "Reason given", "Changes let through", "Policies not applied"],
             cells,
             {5},
         )
@@ -474,7 +477,7 @@ _ENDS = {
     "guessed": "Guessed, from the last CMD before your steps",
     "unknown": "Not known. Give the base image's report to tell its vulnerabilities from yours",
 }
-_WHOSE = {layers.BASE: "Base image", layers.YOURS: "Yours", layers.UNKNOWN: "Not known"}
+_WHOSE = {layers.BASE: "Base image", layers.YOURS: "Your steps", layers.UNKNOWN: "Not known"}
 
 
 def _images(r: Obj) -> list[str]:
@@ -498,16 +501,20 @@ def _images(r: Obj) -> list[str]:
         out.append(
             f'<dl class="facts"><dt>Vulnerabilities</dt><dd>{s["vulnerabilities"]:,}, '
             f"of which {s['fixable']:,} have a fixed version</dd>"
-            f"<dt>Whose</dt><dd>{_esc(whose)}</dd><dt>Secrets</dt><dd>{s['secrets']:,}</dd>"
+            f"<dt>Come from</dt><dd>{_esc(whose)}</dd><dt>Secrets</dt><dd>{s['secrets']:,}</dd>"
             f"<dt>Where the base ends</dt><dd>{_esc(_ENDS[i['baseEnds']])}</dd></dl>"
         )
         if not held:
-            out.append("<p>No vulnerability and no secret was found.</p>")
+            out.append(
+                "<p>No vulnerability and no secret was found.</p>"
+                if i["looked"]
+                else "<p>Not known: this scan does not say that it looked at any package.</p>"
+            )
             continue
         out.append(
             _table(
                 f"Steps of {i['image']} that brought something",
-                ["Step", "Whose", "Instruction", "Vulnerabilities", "Fixable", "Secrets", "What to do"],
+                ["Step", "Comes from", "Instruction", "Vulnerabilities", "Fixable", "Secrets", "What to do"],
                 [
                     [
                         _esc(x["step"] or "none"),
@@ -575,7 +582,8 @@ def html(r: Obj, version: str = "") -> str:
         tile(
             s["workloadsWithViolations"],
             "Workloads to fix",
-            f"of {s['workloads']:,}, {s['violations']:,} violations",
+            f"of {s['workloads']:,} read, {s['violations']:,} violations"
+            + (f"; {unread:,} not read" if (unread := len(r["policies"]["notRead"])) else ""),
             True,
         ),
         tile(
@@ -586,11 +594,11 @@ def html(r: Obj, version: str = "") -> str:
         ),
         tile(s["secrets"], "Secrets in images", f"in {_many(s['images'], 'image')}", True),
     ]
-    if not s["images"]:
+    if not any(i["looked"] for i in r["images"]):
         tiles[2:] = [
             '<div><div class="big">—</div><div class="what">Vulnerabilities and secrets</div>'
-            '<div class="of">no scan was '
-            "given</div></div>"
+            '<div class="of">no scan '
+            "that says what it looked at</div></div>"
         ] * 1
     first = "".join(
         f'<li><a href="#{_esc(x["at"])}"><strong>{_esc(x["do"])}</strong></a>. '
@@ -639,7 +647,7 @@ def html(r: Obj, version: str = "") -> str:
                     ]
                 )
             ),
-            "<li>A vulnerability is counted once for each package it is in.</li>",
+            "<li>A vulnerability is counted once for each place of a package it is in.</li>",
             "</ul></details></main></body></html>",
             "",
         ]
@@ -692,6 +700,7 @@ def tables(r: Obj) -> dict[str, str]:
                 "how",
                 "since",
                 "hours",
+                "still open after that",
                 "reason given",
                 "ticket ok",
                 "changes let through",
@@ -712,6 +721,7 @@ def tables(r: Obj) -> dict[str, str]:
                     b["how"],
                     b["since"],
                     b.get("hours"),
+                    b.get("atLeast"),
                     b["text"],
                     b.get("accountedFor"),
                     b["changesLetThrough"],

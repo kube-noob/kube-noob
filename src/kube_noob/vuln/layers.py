@@ -23,6 +23,7 @@ from kube_noob.vuln import reports
 Obj = dict[str, Any]
 
 BASE, YOURS, UNKNOWN = "base", "yours", "unknown"
+NOTHING = "it is not known whether any package was looked at"
 _ORDER = ("critical", "high", "medium", "low", "negligible", "unknown")
 
 
@@ -40,8 +41,8 @@ class Layer:
     of: str = UNKNOWN
     size: int | None = None
     packages: set[tuple[str, str]] = field(default_factory=set)
-    #: (id, package, installed) -> the hole
-    holes: dict[tuple[str, str, str], Obj] = field(default_factory=dict)
+    #: (id, package, installed, where in the image) -> the hole
+    holes: dict[tuple[str, str, str, str], Obj] = field(default_factory=dict)
     secrets: list[Obj] = field(default_factory=list)
 
 
@@ -57,35 +58,45 @@ def _dicts(v: Any) -> list[Obj]:
     return [x for x in v if isinstance(x, dict)] if isinstance(v, list) else []
 
 
-_SHELL = re.compile(r"^/bin/sh -c (?:#\(nop\)\s*)?")
-_RUN_ARGS = re.compile(r"^\|\d+ (?:\S+=(?:\"[^\"]*\"|\S*) )*/bin/sh -c ")
+#: `|2 A=b C=d e /bin/sh -c make`: build arguments with their values, which are not told apart by spaces.
+_RUN_ARGS = re.compile(r"^(?:RUN )?\|\d+ ")
+_RUN = re.compile(r"/(?:[\w.-]+/)*(?:ba|da|a|z)?sh (?:-\w+ )*-\w*c ")
 
 
 def instruction(text: str) -> tuple[str, bool]:
     """An instruction as a Containerfile has it, without what a secret in it holds, and whether there was one."""
     said = text.strip()
-    if m := _RUN_ARGS.match(said):  # `|2 TOKEN=abc /bin/sh -c make`: build arguments, with their values
-        said = "RUN " + said[m.end() :]
+    if m := _RUN_ARGS.match(said):
+        shell = _RUN.search(said, m.end())
+        said = f"RUN {said[shell.end() :]}" if shell else "RUN (build arguments, withheld)"
     elif said.startswith("/bin/sh -c #(nop)"):
-        said = _SHELL.sub("", said)
-    elif said.startswith("/bin/sh -c "):
-        said = "RUN " + _SHELL.sub("", said)
+        said = said.removeprefix("/bin/sh -c #(nop)")
     else:
-        said = re.sub(r"^RUN \|\d+ (?:\S+=(?:\"[^\"]*\"|\S*) )*/bin/sh -c ", "RUN ", said)
-        said = re.sub(r"^RUN /bin/sh -c ", "RUN ", said)
+        said = re.sub(r"^(?:RUN )?/bin/sh -c ", "RUN ", said)
     said = re.sub(r"\s*# buildkit$", "", said).strip()
     found = bool(shapes.scan_text(text[:20_000], "", limit=1))
-    if found:
-        said = _ASSIGNED.sub(r"\1****", said)
-        if shapes.scan_text(said, "", limit=1):  # Something that is told by its own shape
-            said = f"{said.split(' ')[0]} (withheld: it holds a secret)"
+    lines = said.splitlines() or [""]
+    said = lines[0] + (" (and more lines)" if len(lines) > 1 else "")  # What a here-document holds is a file's content
+    for form in _GIVEN:
+        said, n = form.subn(r"\1****", said)
+        found = found or n > 0
+    said = _ASSIGNED.sub(r"\1****", said)
+    if shapes.scan_text(said, "", limit=1):  # Something that is told by its own shape
+        said = f"{said.split(' ')[0]} (withheld: it holds a secret)"
     return sanitize.one_line(said)[:400], found
 
 
 #: What follows a name that sounds like a credential, up to the next space.
 _ASSIGNED = re.compile(
-    r"(?i)([\w.-]*(?:passw|secret|token|api_?key|credential|private_?key|access_?key)[\w.-]*\s*[=: ]\s*)"
-    r"(\"[^\"]*\"|\S+)"
+    r"(?i)([\w.-]*(?:passw|passwd|pwd|secret|token|api_?key|credential|private_?key|access_?key|auth)[\w.-]*\s?[=:]\s?)"
+    r"(\"[^\"]*\"|'[^']*'|\S+)"
+)
+#: Credentials that are told by how they are given: a header, a user of a URL or of curl, a line of a .netrc.
+_GIVEN = (
+    re.compile(r"(?i)(authorization:\s*(?:\w+\s+)?)(?!\*)[^\s\"']+"),
+    re.compile(r"(://[^/\s:@]*:)(?!\*)[^/\s@]+(?=@)"),
+    re.compile(r"((?:^|\s)(?:-u|--user)[ =]?[\"']?[^\s:\"'$]+:)(?!\*)[^\s\"']+"),
+    re.compile(r"(?i)(\bpassword\s+)(?![*$])[^\s\"']+"),
 )
 
 
@@ -99,6 +110,8 @@ class Image:
     #: What keeps the answer from being whole
     gaps: list[str] = field(default_factory=list)
     base: str = ""
+    #: The history and the layers are not as many as each other, so no owner is told from them
+    uneven: bool = False
 
 
 def _history(entries: Iterable[tuple[str, bool]], shas: list[frozenset[str]], gaps: list[str]) -> list[Layer]:
@@ -148,7 +161,7 @@ def _put(image: Image, where: Obj) -> Layer:
     return at or image.nowhere
 
 
-def _hole(cve: str, name: str, version: str, sev: str, fixes: Iterable[str], kev: bool = False) -> Obj:
+def _hole(cve: str, name: str, version: str, sev: str, fixes: Iterable[str], kev: bool = False, path: str = "") -> Obj:
     return {
         "cve": cve,
         "package": name,
@@ -156,6 +169,7 @@ def _hole(cve: str, name: str, version: str, sev: str, fixes: Iterable[str], kev
         "severity": sev,
         "fixedBy": ", ".join(fixes) or None,
         "knownExploited": kev,
+        "path": path or None,
     }
 
 
@@ -188,7 +202,10 @@ def _trivy(doc: Obj) -> Image:
             fixes = [x.strip() for x in _s(v.get("FixedVersion"), 300).split(",") if x.strip()]
             at = _put(image, _dict(v.get("Layer")))
             at.packages.add((name, version))
-            at.holes[cve, name, version] = _hole(cve, name, version, reports.severity(v.get("Severity")), fixes)
+            path = _s(v.get("PkgPath"), 300) or (target if res.get("Class") == "lang-pkgs" else "")
+            at.holes[cve, name, version, path] = _hole(
+                cve, name, version, reports.severity(v.get("Severity")), fixes, path=path
+            )
         for x in _dicts(res.get("Secrets")):
             match, rule = x.get("Match"), _s(x.get("RuleID"), 80)
             if isinstance(match, str) and match and match in rule:
@@ -201,6 +218,14 @@ def _trivy(doc: Obj) -> Image:
                     "where": target + (f" line {line}" if isinstance(line, int) and line > 0 else ""),
                 }
             )
+    looked = isinstance(doc.get("Results"), list) and not any(
+        res.get("Vulnerabilities") is not None and not isinstance(res["Vulnerabilities"], list)
+        for res in _dicts(doc.get("Results"))
+    )
+    if not looked:
+        gaps.append("the results of the report cannot be read")
+    elif not any(x.packages for x in [*layers, image.nowhere]):
+        gaps.append(f"{NOTHING}: the report names none (--list-all-pkgs), so no vulnerability is not a clean image")
     if not any(res.get("Class") == "secret" for res in _dicts(doc.get("Results"))):
         gaps.append(
             "the report has no result for secrets: none was found, or none was looked for (--scanners "
@@ -228,9 +253,20 @@ def _rhacs(doc: Obj) -> Image:
         at.packages.add((held, version))
         for v in _dicts(c.get("vulns")):
             cve, fix = _s(v.get("cve"), 200), _s(v.get("fixedBy"), 100)
-            at.holes[cve, held, version] = _hole(
-                cve, held, version, reports.severity(v.get("severity")), [fix] if fix else [], v.get("cisaKev") is True
+            path = _s(c.get("location"), 300)
+            at.holes[cve, held, version, path] = _hole(
+                cve,
+                held,
+                version,
+                reports.severity(v.get("severity")),
+                [fix] if fix else [],
+                v.get("cisaKev") is True,
+                path,
             )
+    if not any(x.packages for x in [*layers, image.nowhere]):
+        gaps.append(f"{NOTHING}: RHACS lists none of this image")
+    if notes := [_s(n, 40) for n in scan.get("notes") or []]:
+        gaps.append(f"RHACS says of its scan: {', '.join(notes[:6])}")
     gaps.append("RHACS does not look for secrets in the files of an image")
     return image
 
@@ -273,7 +309,7 @@ def _mark(image: Image, base: Image | None) -> None:
             for x in image.layers:
                 x.of = BASE if x.line <= end else YOURS
             return
-    end = _guess(image.layers)
+    end = 0 if image.uneven else _guess(image.layers)
     if end:
         image.how = "guessed"
         for x in image.layers:
@@ -302,13 +338,15 @@ def _next(layer: Layer, image: Image) -> str:
         return "Nothing to do yet: no fixed version is out"
     many = f"{fixable} of {len(layer.holes)}"
     if layer.of == BASE:
-        return f"Take a newer base image: {many} have a fixed version"
+        sure = "" if image.how == "known" else ". That this is the base image is a guess: --base settles it"
+        return f"Take a newer base image: {many} have a fixed version{sure}"
     if layer.of == YOURS:
         return f"Change this step: {many} have a fixed version"
     return f"{many} have a fixed version. Give the base image's report with --base to see whose step this is"
 
 
 def report(image: Image, base: Image | None = None) -> Obj:
+    image.uneven = any("not as many as each other" in g for g in image.gaps)
     _mark(image, base)
     rows: list[Obj] = []
     for x in [*image.layers, image.nowhere]:
@@ -346,6 +384,7 @@ def report(image: Image, base: Image | None = None) -> Obj:
         gaps.append("where the base image ends is not known: give its report with --base")
     return {
         "command": "vuln layers",
+        "looked": not any(NOTHING in g or "cannot be read" in g for g in image.gaps),
         "image": image.name,
         "baseImage": image.base or None,
         "baseEnds": image.how,
