@@ -15,9 +15,9 @@ import re
 import shlex
 import sys
 import time
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 import yaml
 
@@ -2544,11 +2544,18 @@ def _vuln_cmd(a: argparse.Namespace, s: Settings, fmt: str) -> int:
                 vulnerable_images=vulnerable,
                 default_namespace=_dns_label(a.threat_namespace),
             )
+            if a.evidence:
+                from kube_noob.vuln import held
+
+                try:
+                    held.hold(out, [(name, _read(name)) for name in a.evidence])
+                except held.NotEvidence as exc:
+                    raise ConfigError(str(exc)) from None
             if a.format == "text":
-                _tprint(threat.render_markdown(out))
+                _tprint(held.text(out) if a.evidence else threat.render_markdown(out))
             else:
                 _emit(out, fmt)
-            return 0
+            return held.exit_code(out) if a.evidence else 0
         if not 1 <= a.top <= 200:
             raise ConfigError("--top must be 1-200")
         reports = parse_reports(a.report)
@@ -4147,7 +4154,9 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         help="STRIDE threat model of the applications in manifests",
         description="Entry points, trust boundaries, data stores and identities from the manifests; each threat with "
         "its status, evidence, mitigating rules and policies, and ATT&CK technique ids. With -r, public-facing "
-        "exploits (TM-E01) are assessed from the images' reports.",
+        "exploits (TM-E01) are assessed from the images' reports. With --evidence each threat is held to what was seen "
+        "on the wire, in memory and in the logs, and a threat that nobody looked at is told as that. Exit codes with "
+        "--evidence: 1 a threat happened or a control was contradicted, 5 some were never looked at, 0 neither.",
     )
     vt.add_argument("-f", "--file", action="append", required=True, help="manifests: a file or a directory; repeat")
     vt.add_argument("--platform", choices=PLATFORMS)
@@ -4158,6 +4167,14 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         "--namespace",
         dest="threat_namespace",
         help="the namespace objects without one are placed in, as kubectl apply -n does",
+    )
+    vt.add_argument(
+        "--evidence",
+        action="append",
+        default=[],
+        metavar="FILE",
+        help="what was seen, as --format json of posture packets, threads, investigate or detections; repeat. Each "
+        "threat then says whether it happened, was contradicted, was watched or was never looked at",
     )
     cd = sub.add_parser(
         "code",
@@ -5750,6 +5767,65 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
             "--level", choices=["low", "medium", "high", "critical"], default="high" if each is plo else "medium",
             help="the least that is told of (lookout: high, investigate: medium)",
         )  # fmt: skip
+    pth = posub.add_parser(
+        "threads",
+        help="Code that runs in a container and came from no file: injected memory, changed libraries, odd threads",
+        description="Somebody who puts code into a program that already runs starts nothing, so no sensor for programs "
+        "hears of it. A short script reads what the kernel lists of each process of each container: the memory that "
+        "can run and the file it comes from, what was changed in it, each thread with its rights and where it called "
+        "the kernel from. This judges it offline, and holds the copies of a workload against each other: what one has "
+        "and the others have not is told first. Memory of Java, Node and others that make their own code is told as "
+        "explained and not looked into. --script prints the script, you read it and run it as root on a node. It only "
+        "reads, and never what is in memory. Exit codes: 0 nothing, 1 a finding, 2 a usage error, 5 not determined. "
+        "Example: kube-noob posture threads node-a.txt -f pods.yaml",
+    )
+    pth.add_argument("evidence", nargs="*", metavar="NODE.txt", help="what the script printed on a node; several nodes")
+    pth.add_argument("--script", action="store_true", help="print the script that collects it, and nothing else")
+    pth.add_argument(
+        "-f", "--file", action="append", default=[], help="the pods with their status (kubectl get pods -A -o yaml)"
+    )
+    pth.add_argument("--accept", action="append", default=[], metavar="ID", help="one you looked into; repeat")
+    psn = posub.add_parser(
+        "sensor",
+        help="A small sensor for a node, without eBPF: which programs start in containers, and what it refuses",
+        description="Optional, and the only part of kube-noob that runs beside your workloads. It asks the kernel "
+        "(fanotify) to tell of each program that starts in a container and writes it as Tetragon's export does, "
+        "with the file's sum and whether it was written after the container began. posture lookout, posture "
+        "investigate and rhacs runtime read it. It needs no eBPF and no way to the API server. --refuse NAMESPACE "
+        "refuses to start what was written into a container of that namespace after it began; it fails open, and a "
+        "second process ends it when it hangs. --manifest prints the DaemonSet, and applies nothing. It does not see "
+        "files that are read, connections or system calls. Exit codes: 0 ended, 1 something was refused, 2 it cannot "
+        "run, 5 something was not seen. Example: kube-noob posture sensor --manifest "
+        "--image ghcr.io/kube-noob/kube-noob@sha256:... > sensor.yaml",
+    )
+    psn.add_argument("--out", default=None, metavar="FILE", help="write here (new at 64 MiB) and not to stdout")
+    psn.add_argument(
+        "--refuse", action="append", default=[], metavar="NAMESPACE", help="refuse what was written into its "
+        "containers after they began; repeat. Try it without first: writtenAfterStart says what it would refuse",
+    )  # fmt: skip
+    psn.add_argument("--seconds", type=int, default=None, help="end after so long")
+    psn.add_argument("--manifest", action="store_true", help="print the DaemonSet that runs this, and do nothing else")
+    psn.add_argument("--image", default=None, metavar="IMAGE@sha256:...", help="the image in --manifest, by its digest")
+    ppk = posub.add_parser(
+        "packets",
+        help="What a packet capture shows: connections your policies deny, secrets in clear, what left the cluster",
+        description="Reads a capture that you took (pcap or pcapng) and, with -f, the cluster's objects. It names "
+        "connections that the NetworkPolicies deny and that were made all the same, passwords and tokens that were "
+        "sent in clear (never printed), cloud credentials that the metadata service gave out, databases without TLS, "
+        "old TLS and certificates outside their time, scans and miners, and lists what left for the internet with the "
+        "names it went by. It decrypts nothing and says what it could not see. Take the capture from beside the pod: "
+        "kubectl debug -n shop web-1 --image=nicolaka/netshoot --profile=netadmin -- tcpdump -i any -s 0 -U -w - > "
+        "web.pcap. Exit codes: 0 nothing seen, 1 a finding, 2 a usage error, 5 not determined. Example: kube-noob "
+        "posture packets web.pcap -f export.yaml",
+    )
+    ppk.add_argument("capture", nargs="+", metavar="FILE.pcap", help="a capture, or '-'; several are read as one")
+    ppk.add_argument(
+        "-f", "--file", action="append", default=[],
+        help="pods with their status, services, nodes, namespaces and networkpolicies (kubectl get ... -A -o yaml); "
+        "repeat",
+    )  # fmt: skip
+    ppk.add_argument("--cni", default=None, metavar="NAME", help="the network plugin, for admin-tier policies")
+    ppk.add_argument("--accept", action="append", default=[], metavar="ID", help="one you looked into; repeat")
     pdt = posub.add_parser(
         "detections",
         help="Whether your rules for the audit log fire on a real attack",
@@ -11763,6 +11839,91 @@ def _posture_investigate(a: argparse.Namespace, fmt: str) -> int:
     return lookout.exit_code(told)
 
 
+def _posture_threads(a: argparse.Namespace, fmt: str) -> int:
+    """`kube-noob posture threads` (G706)."""
+    from kube_noob import threads
+    from kube_noob.attack_paths import refuse_if_no_objects
+    from kube_noob.yamlio import load_documents
+
+    if a.script:
+        if a.evidence or a.file or a.accept:
+            raise ConfigError("--script only prints the script: give nothing else with it")
+        sys.stdout.write(threads.script())
+        return 0
+    if not a.evidence:
+        raise ConfigError(
+            "give what the script printed on a node. The script: kube-noob posture threads --script > node-threads.sh"
+        )
+    texts = []
+    for name in a.evidence:
+        with open(name, "rb") as f:
+            held = f.read(threads.MAX_BYTES + 1)
+        if len(held) > threads.MAX_BYTES:
+            raise ConfigError(f"{name} is larger than {threads.MAX_BYTES // 1024 // 1024} MiB")
+        texts.append((name, held.decode("utf-8-sig", "replace")))
+    docs = [d for _, text in _yaml_files(a.file) for d in load_documents(text)]
+    if a.file:
+        refuse_if_no_objects(docs)
+    try:
+        report = threads.report(texts, [d.data for d in docs], a.accept)
+    except threads.NotEvidence as exc:
+        raise ConfigError(str(exc)) from None
+    _tprint(threads.text(report)) if a.format == "text" else _emit(report, fmt)
+    return threads.exit_code(report)
+
+
+def _posture_sensor(a: argparse.Namespace) -> int:
+    """`kube-noob posture sensor` (G708)."""
+    from kube_noob import sensor
+
+    for ns in a.refuse:
+        if not _DNS_LABEL.fullmatch(ns):
+            raise ConfigError(f"--refuse takes the name of a namespace, and not {ns[:60]!r}")
+    if a.manifest:
+        if not a.image or "@sha256:" not in a.image:
+            raise ConfigError(
+                "--manifest needs --image with a digest (name@sha256:...): it gets rights over the node, so what runs "
+                "there must not change by itself"
+            )
+        docs = sensor.manifests(a.image, a.refuse)
+        sys.stdout.write(yaml.safe_dump_all(docs, sort_keys=False, allow_unicode=True))
+        return 0
+    if not sys.platform.startswith("linux"):
+        raise ConfigError("it runs on a Linux node. --manifest prints what puts it there")
+    try:
+        return sensor.run(Path(a.out) if a.out else None, refuse=a.refuse, seconds=a.seconds)
+    except OSError as exc:
+        raise ConfigError(f"it cannot start: {exc.strerror}") from None
+
+
+def _posture_packets(a: argparse.Namespace, fmt: str) -> int:
+    """`kube-noob posture packets` (G705)."""
+    from kube_noob import packets
+    from kube_noob.attack_paths import refuse_if_no_objects
+    from kube_noob.yamlio import load_documents
+
+    if [*a.capture, *a.file].count("-") > 1:
+        raise ConfigError("only one input can come from stdin")
+    docs = [d for _, text in _yaml_files(a.file) for d in load_documents(text)]
+    if a.file:
+        refuse_if_no_objects(docs)
+
+    def captures() -> Iterator[tuple[str, BinaryIO]]:
+        for name in a.capture:
+            if name == "-":
+                yield "stdin", sys.stdin.buffer
+            else:
+                with open(name, "rb") as f:
+                    yield name, f
+
+    try:
+        report = packets.report(captures(), [d.data for d in docs], cni=a.cni, accept=a.accept)
+    except packets.NotCapture as exc:
+        raise ConfigError(str(exc)) from None
+    _tprint(packets.text(report)) if a.format == "text" else _emit(report, fmt)
+    return packets.exit_code(report)
+
+
 def _posture_incidents(a: argparse.Namespace, fmt: str) -> int:
     """`kube-noob posture incidents` (G687)."""
     from kube_noob import detections, joined
@@ -11974,6 +12135,9 @@ def _posture(a: argparse.Namespace, s: Settings, fmt: str) -> int:
         "queries": _posture_queries,
         "incidents": _posture_incidents,
         "investigate": _posture_investigate,
+        "packets": _posture_packets,
+        "sensor": lambda a, _: _posture_sensor(a),
+        "threads": _posture_threads,
         "lookout": lambda a, _: _posture_lookout(a),
         "first-seen": _posture_first_seen,
         "left-behind": _posture_left_behind,

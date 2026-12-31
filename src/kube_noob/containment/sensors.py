@@ -1,6 +1,7 @@
 """A runtime sensor's alerts as evidence against a containment verdict (G493).
 
-kube-noob runs no sensor and never will. An operator who runs one can hand its JSON output to
+This reads what a sensor wrote and runs none. An operator who runs one (Falco, Tetragon, or `kube_noob.sensor`, which
+writes as Tetragon does) can hand its JSON output to
 `posture contain --sensor-events FILE`: each alert about a reviewed workload's pod takes that workload's verdict away,
 the same way an audit event does. A sensor sees what no manifest and no audit log can -- a shell spawned inside a
 container, a sensitive file opened, a TracingPolicy's kprobe hit -- and the verdict is where that evidence lands.

@@ -158,9 +158,8 @@ oc describe pod web-1 -n shop | kube-noob insight --platform openshift
 kube-noob insight 'why does my pod stay Pending?'
 ```
 
-`insight` recognises a packet capture by its header and reports it under `skipped`, with the reason, because the
-pcap analyser is not built: it does not pretend to have read it. That is why the line is not in the block above --
-a command in a block of working commands reads as a capability.
+`insight` recognises a packet capture by its header and reports it under `skipped`: it does not pretend to have read it.
+`kube-noob posture packets` opens one (below).
 
 1. Paste events, `describe` output or logs into `diagnose`: as quoted text (multi-line is fine; single quotes stop the
    shell expanding `$`), as a file with `-f`, or piped in. An Alertmanager webhook payload works as it is. You get
@@ -2562,6 +2561,87 @@ afterwards. Then it lists what these logs cannot answer, such as what was sent o
 of programs that never ran there before. `kube-noob respond` then works out how to cut the pod off, and
 `posture left-behind` what the intruder made elsewhere. Hand on `evidence/` with the sum in the report:
 `kube-noob posture investigate --verify evidence/cca8a6b23f.jsonl` finds a line that was changed or taken out.
+
+### Do my NetworkPolicies really hold? Ask the packets
+
+A policy is a promise of the network plugin. A capture shows whether it was kept:
+
+```bash
+kubectl debug -n shop db-0 --image=nicolaka/netshoot --profile=netadmin -- tcpdump -i any -s 0 -U -w - > db.pcap
+kubectl get pods,services,nodes,namespaces,networkpolicies -A -o yaml > export.yaml
+kube-noob posture packets db.pcap -f export.yaml
+```
+
+```text
+CRITICAL a connection that the NetworkPolicies deny was made  [f95a8d675c]
+         pod shop/web-1 -> pod shop/db-0:6379
+         Denied: shop/pod/web-1 -> shop/pod/db-0 on TCP 6379 is blocked by the ingress policies of shop/pod/db-0.
+         Do: find out whether the network plugin enforces NetworkPolicies on that node, and whether the policy was changed since
+```
+
+- It also names passwords and tokens in clear (never what they are), credentials that the cloud's metadata service gave
+  out, databases without TLS, old TLS, certificates outside their time, scans and miners.
+- It lists what left for the internet, with the names it went by, how much, and how regularly. A regular rhythm is a
+  number here and no accusation: health checks have one too.
+- "Not determined" names what was cut, lost or not whole. TLS 1.3 certificates, meshes and encrypted DNS are said where
+  they were met. Nothing is decrypted.
+
+### Is there code in my pods that no image brought?
+
+Whoever puts code into a program that already runs starts nothing, so no tool for programs hears of it:
+
+```bash
+kube-noob posture threads --script > node-threads.sh          # read it, then run it as root on a node
+kube-noob posture threads node-a.txt node-b.txt -f pods.yaml
+```
+
+```text
+HIGH     code in memory is not what the file says  [546468ebf0]
+         shop/web/c: shop/web-1/c
+         4 KiB of /usr/lib/x86_64-linux-gnu/libc.so.6 were changed in process 17528 after it was loaded
+         1 of its 3 copies has this and the others do not
+```
+
+- The copies of a workload are held against each other. What one has and the others have not comes first. What all have is
+  usually a tracer that is on every node, and is only listed.
+- Java, Node and .NET make code while they run. That is listed as explained and *not looked into*. When a thread calls the
+  kernel from such memory it is told, in them too: their own code goes through a library for that.
+- It also finds programs without a file, programs that call themselves a part of the kernel, processes that another one
+  traces, and threads that have rights the rest of the program gave up.
+
+### Which programs start in my containers, where eBPF is not allowed?
+
+```bash
+kube-noob posture sensor --manifest --image ghcr.io/kube-noob/kube-noob@sha256:... > sensor.yaml    # nothing is applied
+kube-noob posture sensor --out programs.log                   # or by hand, as root on one node
+kube-noob posture investigate --events programs.log
+```
+
+It is optional and small: it asks the kernel's fanotify which programs are opened to be run in containers, and writes
+them as Tetragon's export does, so `lookout`, `investigate`, `rhacs runtime` and `contain --sensor-events` read it. It has
+no token and can reach nothing.
+
+- Each start comes with the file's SHA-256 and `writtenAfterStart`: whether that file is from the image or was written
+  into the container later. The second kind is what an intruder brings.
+- `--refuse shop` makes the kernel refuse the second kind in the namespace `shop`. No list, no learning. Run it without
+  first and look for `"writtenAfterStart": true`: that is what would have been refused.
+- Read [what gets past it](limits.md#the-sensor-the-packets-and-the-memory-what-gets-past-them) before you rely on it.
+
+### Which of the threats in my model did anybody look at?
+
+```bash
+kube-noob posture packets db.pcap -f export.yaml --format json > packets.json
+kube-noob posture threads node-a.txt -f pods.yaml --format json > threads.json
+kube-noob vuln threat -f k8s/ --evidence packets.json --evidence threads.json
+```
+
+```text
+0 threats happened, 1 went past a control that is declared, and 2 were seen at work.
+Of 14 threats, 4 were not looked at by anything that was given, and 0 were watched and not seen.
+```
+
+A threat that was watched and not seen stays as open as before: a quiet source is no control. `posture detections --format
+json` can be given too, and then each threat says on how many recordings of such an attack your own rules fire.
 
 ### Falco and Tetragon wrote twenty alerts. How many incidents is that?
 

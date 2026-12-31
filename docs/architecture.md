@@ -257,6 +257,14 @@ predicate, so a gap can neither hide in a format nor read as a pass (G272, seven
 - `posture lookout` and `posture investigate` (CLI) share one engine, `kube_noob.lookout`, that reads Tetragon's export
   and the audit log and calls nothing. Trust boundary: whoever can write into a pod chooses the names and arguments of
   his programs, and what a client says of itself in a request is not believed. `kube_noob.follow` reads the files.
+- `posture packets` (CLI) reads captures as a stream, with a bound on each packet and on the connections it remembers. Trust
+  boundary: every byte is a stranger's, and what is secret in them is never put into the answer. `posture threads` (CLI)
+  reads what a script of its own printed on a node; whoever holds that node's kernel writes it. `vuln threat --evidence`
+  reads the answers of these and changes no status by a quiet one.
+- `posture sensor` (CLI) is the one part that runs on a node, and only where somebody puts it. `kube_noob.sensor` starts a
+  second process that asks fanotify and answers it, and the first ends that one when it gives no sign. It needs
+  CAP_SYS_ADMIN, CAP_SYS_PTRACE and CAP_DAC_READ_SEARCH, holds no token and opens no connection. Trust boundary: programs
+  in containers choose their names and arguments, and root on the node can end it or write what it likes.
 - `vuln act` and `vuln rebuild` (CLI) read files and write rules; they apply nothing. `kube_noob.vuln.act` asks `early`,
   `layers` and `image_gate`, and `kube_noob.vuln.rebuild` compares two base images by their layers.
 - `vuln early` (CLI) reads files only: records of the CVE List from an archive, a folder or single files, one after

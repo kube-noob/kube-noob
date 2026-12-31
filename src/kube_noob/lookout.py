@@ -221,6 +221,8 @@ class Engine:
                 self.lost.append(one)
                 self.say(one)
             return
+        if isinstance(body.get("test"), dict) and not any(k.startswith("process_") for k in body):
+            return  # a sign of life, with nothing in it
         event = next((body[k] for k in ("process_exec", "process_exit") if isinstance(body.get(k), dict)), None)
         if event is None:
             self._alert(body, text)
@@ -249,6 +251,11 @@ class Engine:
         above = self.bad.get(p.parent)
         entered = self._entered(raw, p, at)
         signals = self._judge(told, p, entered)
+        # Only kube-noob's own sensor says this: Tetragon's export has no word for it.
+        own = body.get("kube_noob")
+        if isinstance(own, dict) and own.get("writtenAfterStart") is True:
+            end = ", and it was not let run" if own.get("refused") is True else ""
+            signals.append(_signal("dropped", "high", f"{told.binary} was written after the container began{end}"))
         space = f"{told.ns}/{self._workload(p)}/"
         late = self.usual.late(space, told.container, at)
         usual = self.usual.ask(f"{space}{told.container}", told.binary, at)

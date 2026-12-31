@@ -10,8 +10,8 @@ If you are evaluating kube-noob against another tool, read this page first and a
 kube-noob reads manifests. It can tell you what you **declared**. On its own it cannot tell you what your cluster
 **runs**, and those differ for reasons that have nothing to do with the quality of the analysis. `posture contain`
 narrows that gap only as far as the evidence you export reaches: it reads an audit log and the output of sensors you
-already run (Falco, Tetragon, Hubble, CloudTrail). It runs no sensor itself, and a sensor that saw nothing is never
-counted as a pass.
+already run (Falco, Tetragon, Hubble, CloudTrail). It runs no sensor unless you install its own small one
+(`posture sensor`, optional), and a sensor that saw nothing is never counted as a pass.
 
 ## Four claims that are not the same thing
 
@@ -259,11 +259,28 @@ Not gaps to be filled later. Different tools:
 
 | Not covered | Use instead |
 | --- | --- |
-| Vulnerabilities inside image layers, SBOM extraction | Trivy, Grype |
-| Watching syscalls, process execution and file integrity as they happen | Falco, Tetragon, and the commercial runtime products. kube-noob reads what they exported afterwards ([runtime-security.md](runtime-security.md)) |
+| Watching system calls, files and connections as they happen | Falco, Tetragon, and the commercial runtime products. kube-noob reads what they export ([runtime-security.md](runtime-security.md)). Its own optional sensor knows which programs start, and nothing else |
+| What is inside encrypted traffic, or in the memory of a program | Nothing here. `posture packets` and `posture threads` say where they could not look |
 | Cloud IAM, VPC and managed control-plane posture | A CSPM |
 | Helm's own error messages and template line numbers | Nothing, currently — the broken line numbers originate in Helm's renderer, and a tool reading post-render output inherits them. kube-noob audits the rendered manifests and says so. |
 | Whether a cluster is compliant with a framework | A mapping is not an attestation. See below. |
+
+### The sensor, the packets and the memory: what gets past them
+
+- **`posture sensor`** hears of a program when its file is opened to be run. A script handed to a shell is a start of the
+  shell, a program handed to `ld.so` is a start of the loader, and a program without a file raises nothing until a sweep
+  finds it, which is up to 10 seconds later and not at all when it has ended by then. The first programs of a container,
+  before the sensor has found it (up to a second), are found late in the same way.
+- **`posture sensor --refuse`** stops only the start of what was written after the container began. An interpreter that is
+  in the image can still run a script that is not. It fails open: when it hangs, starts in those containers wait up to
+  about two seconds and then go on, and it says that it no longer refuses. If the whole pod of the sensor is frozen, they
+  wait until it is not. It was tried on Linux 6.18 with runc and overlayfs, and not on a cluster, CRI-O or OpenShift.
+- **`posture threads`** sees one moment, and does not read memory. In Java, Node and .NET it finds foreign code only
+  while a thread of it waits in the kernel.
+- **`posture packets`** sees what the capture holds. DNS inside HTTPS looks like HTTPS, and QUIC is not opened.
+
+`kube-noob vuln scan` finds known holes in an image by its own reading. It was held to made-up advisories for
+distributions and not yet to a large set of real images against Trivy and Grype, so use those beside it.
 
 `kube-noob vuln verdict` does not take vulnerability matching away from Trivy or Grype. It reads a report they already
 wrote and says whether a change of image is allowed, refused, or not determined. An empty report is not determined.
