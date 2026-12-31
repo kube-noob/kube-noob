@@ -285,7 +285,8 @@ jobs:
         with:
           name: video-${{ matrix.video }}
           path: dist/
-          retention-days: 14
+          # With `attach` the release has them, and this copy is only there to run `attach` again.
+          retention-days: ${{ inputs.attach && 7 || 14 }}
 
   attach:
     # Attaches every video that rendered, even when another leg failed, and then fails the run if one did.
