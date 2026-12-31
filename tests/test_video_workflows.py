@@ -320,3 +320,21 @@ def test_every_scripted_video_is_rendered_by_the_release_and_checked_on_every_ch
     loop = re.search(r"^\s*for v in ([a-z ]+); do\n\s*python demos/video/stage/voiceover\.py", ci, re.M)
     assert loop, "ci.yml no longer checks the animated videos in one loop"
     assert set(loop.group(1).split()) == scripted, loop.group(1)
+
+
+def test_every_large_artifact_ends_soon_enough() -> None:
+    """On 31 December 2026 the repository stored 19.6 GB, half of it stills of green runs that nobody opened, and each
+    wheel was kept for the default of 90 days. What only the same run needs ends in days."""
+    flows = {
+        p.name: yaml.safe_load(p.read_text(encoding="utf-8")) for p in (ROOT / ".github" / "workflows").glob("*.yml")
+    }
+    held = {
+        (name, step["with"]["name"]): (step.get("if"), step["with"].get("retention-days"))
+        for name, flow in flows.items()
+        for job in flow["jobs"].values()
+        for step in job.get("steps", [])
+        if str(step.get("uses", "")).startswith("actions/upload-artifact@")
+    }
+    assert held["ci.yml", "video-stills"] == ("failure()", 3)
+    assert held["ci.yml", "wheel"][1] == 3 and held["db-image.yml", "kube-noob-db"][1] == 3
+    assert held["videos.yml", "video-${{ matrix.video }}"][1] == "${{ inputs.attach && 7 || 14 }}"

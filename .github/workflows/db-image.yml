@@ -124,7 +124,7 @@ jobs:
             dist/kube-noob-db/
             bundle.json
             *-summary.json
-          retention-days: 14
+          retention-days: 3  # the job below publishes it, and the next day's run makes it anew
 
   publish:
     needs: db
