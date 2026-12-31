@@ -181,7 +181,7 @@ def _said(label: str, kind: str, value: Any) -> str:
     if isinstance(value, float):
         return f"{value:g}"
     if isinstance(value, Mapping):
-        return f"{len(value)} keys"
+        return " ".join(sorted(map(str, value))[:4])[:200]  # The names and never the values
     return str(value)[:200]
 
 

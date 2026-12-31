@@ -887,6 +887,8 @@ DRIVEN: dict[str, list[list[str]]] = {
     ],
     "rhacs check": [["-f", "M"], ["--format", "json", "-f", "M", "--complete"]],
     "rhacs runtime": [["--audit-log", "AL", "-f", "M"], ["--format", "json", "--audit-log", "AL"]],
+    "rhacs bypasses": [["-f", "M", "--audit-log", "AL"], ["--format", "json", "-f", "M"]],
+    "rhacs report": [["-f", "M", "--audit-log", "AL", "-o", "OUTY"], ["--format", "json", "-f", "M"]],
     "rhacs enforce": [["--policy", "Kube*"], ["--format", "json"], ["--policy", "Priv*", "-o", "OUTY"]],
     "policy materialize": [
         ["-p", "KG", "-f", "ON"],
@@ -1172,6 +1174,7 @@ NOT_DRIVEN: dict[str, str] = {
             "vuln coverage",
             "vuln report",
             "vuln rollback",
+            "vuln layers",
             "vuln verdict",
         ],
         "takes an input shape (a chart, a must-gather, SARIF, a scanner report, a snapshot, a policy export, an "

@@ -244,6 +244,9 @@ predicate, so a gap can neither hide in a format nor read as a pass (G272, seven
   what StackRox's sensor makes of it, `kube_noob.rhacs_engine` decides a policy on that with a third answer for what the
   input does not hold, `kube_noob.rhacs_run` asks it about manifests, processes and requests, and
   `kube_noob.rhacs_enforce` writes the policies that Kubernetes can carry as ValidatingAdmissionPolicies.
+- `rhacs bypasses`, `rhacs report` and `vuln layers` (CLI) read files only. `kube_noob.rhacs_bypass` follows the
+  break-glass annotation, `kube_noob.vuln.layers` puts what a scanner found at the build step that brought it, and
+  `kube_noob.rhacs_report` writes both and the policies as one HTML page and as CSV files.
 - The RHACS comparison (`kube_noob.rhacs`) reads a policy export as data and changes nothing. Reading Central goes through `net.Purpose.RHACS`: on only with `rhacs.enabled`, GET only, https to the configured host and port only, no redirects, the token from `$ROX_API_TOKEN` (or the KUBE_NOOB_* variable `rhacs.tokenEnv` names) in the Authorization header and never in an error; `kube_noob.rhacs_central` is the only code that reads it, and the Claude plugin does not ship it, Central's CA from `rhacs.caFile`; under the offline lock only a loopback or `*.svc` Central with no proxy from the environment. Trust boundary: Central and the token's role.
 - Alert evidence reports (`kube_noob.alert_report`, `kube_noob.alert_store`; `POST /v1/alert-reports`, `GET
   /v1/alert-reports[/<id>]`, the `alert_report*` tools, `kube-noob alerts`). Trust boundary: whoever can post with the

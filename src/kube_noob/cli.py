@@ -1919,6 +1919,82 @@ def _rhacs_run(a: argparse.Namespace, fmt: str) -> int:
     return rhacs_run.exit_code(report)
 
 
+def _rhacs_bypasses(a: argparse.Namespace, fmt: str) -> int:
+    """`kube-noob rhacs bypasses` (G693)."""
+    from kube_noob import rhacs_bypass
+
+    if not a.file and not a.audit_log:
+        raise ConfigError("give manifests or an export with -f, the API server's audit log with --audit-log, or both")
+    if [*a.file, *a.policies, *a.audit_log].count("-") > 1:
+        raise ConfigError("only one input can come from stdin")
+    try:
+        re.compile(a.ticket)
+    except re.error as exc:
+        raise ConfigError(f"--ticket is a regular expression: {exc}") from exc
+    policies, objects, twice = _rhacs_asked(a)
+    log = (line for f in a.audit_log for line in _lines(f)) if a.audit_log else None
+    report = rhacs_bypass.report(policies, objects, log, ticket=a.ticket, cluster=a.cluster)
+    report["notRead"] += [{"object": where, "why": why} for where, why in twice]
+    _tprint(rhacs_bypass.text(report)) if a.format == "text" else _emit(report, fmt)
+    return rhacs_bypass.exit_code(report)
+
+
+def _rhacs_report(a: argparse.Namespace, fmt: str) -> int:
+    """`kube-noob rhacs report` (G695)."""
+    from kube_noob import __version__, rhacs_report
+    from kube_noob.vuln import layers
+
+    if [*a.file, *a.policies, *a.audit_log, *a.report, a.base].count("-") > 1:
+        raise ConfigError("only one input can come from stdin")
+    try:
+        re.compile(a.ticket)
+        base = layers.read(_read(a.base), a.base) if a.base else None
+        images = [layers.report(layers.read(_read(f), f), base) for f in a.report]
+    except re.error as exc:
+        raise ConfigError(f"--ticket is a regular expression: {exc}") from exc
+    except layers.LayerError as exc:
+        raise ConfigError(str(exc)) from exc
+    policies, objects, twice = _rhacs_asked(a)
+    log = (line for f in a.audit_log for line in _lines(f)) if a.audit_log else None
+    report = rhacs_report.build(policies, objects, images, log, ticket=a.ticket, complete=a.complete, cluster=a.cluster)
+    report["policies"]["notRead"] += [{"object": where, "why": why} for where, why in twice]
+    written = []
+    try:
+        if a.csv:
+            written = [str(Path(a.csv) / n) for n in rhacs_report.write_tables(report, a.csv)]
+        if a.output:
+            Path(a.output).write_bytes(rhacs_report.html(report, __version__).encode("utf-8"))
+            written.insert(0, a.output)
+    except OSError as exc:
+        raise ConfigError(str(exc)) from exc
+    if a.format == "text":
+        _tprint(rhacs_report.text(report))
+        for name in written:
+            _tprint(f"wrote {name}")
+    else:
+        _emit({**report, "written": written}, fmt)
+    return rhacs_report.exit_code(report)
+
+
+def _vuln_layers(a: argparse.Namespace, fmt: str) -> int:
+    """`kube-noob vuln layers` (G694)."""
+    from kube_noob.vuln import layers
+
+    if [*a.report, a.base].count("-") > 1:
+        raise ConfigError("only one input can come from stdin")
+    try:
+        base = layers.read(_read(a.base), a.base) if a.base else None
+        found = [layers.report(layers.read(_read(f), f), base) for f in a.report]
+    except layers.LayerError as exc:
+        raise ConfigError(str(exc)) from exc
+    if a.format == "text":
+        _tprint("\n\n".join(layers.text(r) for r in found))
+    else:
+        _emit(found[0] if len(found) == 1 else {"command": "vuln layers", "images": found}, fmt)
+    codes = {layers.exit_code(r) for r in found}
+    return 1 if 1 in codes else 5 if 5 in codes else 0
+
+
 def _rhacs_enforce(a: argparse.Namespace, fmt: str) -> int:
     """`kube-noob rhacs enforce` (G692)."""
     from kube_noob import rhacs_enforce
@@ -1954,6 +2030,10 @@ def _rhacs_enforce(a: argparse.Namespace, fmt: str) -> int:
 def _rhacs_cmd(a: argparse.Namespace, s: Settings, fmt: str) -> int:
     from kube_noob import rhacs
 
+    if a.rhacs_cmd == "report":
+        return _rhacs_report(a, fmt)
+    if a.rhacs_cmd == "bypasses":
+        return _rhacs_bypasses(a, fmt)
     if a.rhacs_cmd == "enforce":
         return _rhacs_enforce(a, fmt)
     if a.rhacs_cmd in ("check", "runtime"):
@@ -2122,6 +2202,8 @@ def _vuln_cmd(a: argparse.Namespace, s: Settings, fmt: str) -> int:
         return out
 
     try:
+        if a.vuln_cmd == "layers":
+            return _vuln_layers(a, fmt)
         if a.vuln_cmd == "verdict":
             return _vuln_verdict(a, s, fmt)
         if a.vuln_cmd == "compare":
@@ -3319,7 +3401,35 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
     rhe.add_argument("--action", choices=["Deny", "Warn", "Audit"], default=None, help="what each binding does")
     rhe.add_argument("--exclude-by-pod-name", action="store_true",
                      help="for exec: hold an exclusion of a workload to the pod's name, which is wider")  # fmt: skip
-    for q, need in ((rhk, True), (rhr, False), (rhe, None)):
+    rhb = rh_sub.add_parser(
+        "bypasses",
+        help="Who used break-glass to get past RHACS, on what, for how long, and which policies it went past",
+        description="Reads the annotation admission.stackrox.io/break-glass from manifests or an export, and from the "
+        "API server's audit log who set it, when, with what, what else was changed while it was there and who took it "
+        "away. Asks the deploy-time policies about each workload, so that it says what would have been blocked. RHACS "
+        "alerts that the annotation is there and keeps none of the rest. Exit 0 none open, 1 one is open or has "
+        "no ticket (--ticket), 5 not determined. Example: kube-noob rhacs bypasses -f export.yaml --audit-log "
+        "audit.log --ticket '^INC-[0-9]+$' --format text",
+    )
+    rhb.add_argument("--audit-log", action="append", default=[], help="the API server's audit log (JSON lines); repeat")
+    rhb.add_argument("--ticket", default="", help="a pattern that the annotation's text has to match")
+    rhp = rh_sub.add_parser(
+        "report",
+        help="One page to send around and tables to work through: policies, break-glass, images by layer, secrets",
+        description="Puts rhacs check, rhacs bypasses and vuln layers into one HTML page that begins with what to do "
+        "first and who does it, and into CSV files with a row for each finding. The page loads nothing and prints "
+        "whole. What was not checked has its own section. Exit 0 nothing found, 1 there are findings, 5 not "
+        "determined. Example: kube-noob rhacs report -f export.yaml -r app.json --base base.json --audit-log "
+        "audit.log -o report.html --csv tables/",
+    )
+    rhp.add_argument("-o", "--output", default=None, help="the HTML page to write")
+    rhp.add_argument("--csv", default=None, metavar="FOLDER", help="write the tables here, one CSV file for each kind")
+    rhp.add_argument("-r", "--report", action="append", default=[],
+                     help="an image's report from Trivy or RHACS (JSON); repeat")  # fmt: skip
+    rhp.add_argument("--base", default=None, help="the report of the base image, from the same scanner")
+    rhp.add_argument("--audit-log", action="append", default=[], help="the API server's audit log (JSON lines); repeat")
+    rhp.add_argument("--ticket", default="", help="a pattern that the text of a break-glass annotation has to match")
+    for q, need in ((rhk, True), (rhr, False), (rhe, None), (rhb, False), (rhp, True)):
         if need is not None:
             q.add_argument("-f", "--file", action="append", default=[], required=need,
                            help="manifests, a directory of them or - for stdin; repeat")  # fmt: skip
@@ -3329,7 +3439,7 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         q.add_argument("--policy", action="append", default=[], help="only policies of this name, * allowed; repeat")
         q.add_argument("--skip", action="append", default=[], help="not policies of this name, * allowed; repeat")
         q.add_argument("--disabled", action="store_true", help="also ask policies that are disabled")
-        if need is not None:
+        if need is not None and q is not rhb:
             q.add_argument("--complete", action="store_true",
                        help="the manifests are all there is in the cluster: what they lack does not exist")  # fmt: skip
         q.add_argument("--cluster", default="", help="the cluster's id in Central, for scopes that name one")
@@ -3673,6 +3783,20 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         dest="default_namespace",
         help="the namespace objects in -m without one are placed in",
     )
+    vl = vu_sub.add_parser(
+        "layers",
+        help="Which instruction of an image brought each hole and secret, and whether it is the base image's or yours",
+        description="Reads Trivy's report of an image, or RHACS's (roxctl image scan -o json), and lists its holes and "
+        "secrets by the instruction that brought them, with what to do about each: take a newer base image, or change "
+        "that line. Give the base image's own report with --base to know where it ends; else that is guessed as Trivy "
+        "guesses it, and said to be. A secret is named and never printed. Exit 0 no hole and no secret, 1 there are "
+        "some, 5 not determined. Example: trivy image --scanners vuln,secret --list-all-pkgs -f json -o app.json "
+        "app:1.2 && kube-noob vuln layers -r app.json --base base.json --format text",
+    )
+    vl.add_argument(
+        "-r", "--report", action="append", required=True, help="the image's report (JSON), - for stdin; repeat"
+    )
+    vl.add_argument("--base", default=None, help="the report of the base image, from the same scanner")
     vt = vu_sub.add_parser(
         "threat",
         help="STRIDE threat model of the applications in manifests",

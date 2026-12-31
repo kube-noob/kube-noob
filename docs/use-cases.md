@@ -1262,6 +1262,44 @@ name for it, which is wider. Nothing is applied. Try it with `--action Warn` fir
 How it is held to the originals: `scripts/rhacs_parity.py` asks StackRox's engine and the API server's CEL code the
 same made-up questions, and a part of the answers is kept in `tests/data/rhacs/`. No cluster was asked.
 
+### Who used break-glass to get past RHACS, and what did it go past?
+
+The annotation `admission.stackrox.io/break-glass` lets a workload past every policy of RHACS's admission controller,
+and every later change of it as well. RHACS can alert that it is there. It does not keep who set it, for how long, what
+was changed under it or which policies it went past.
+
+```bash
+kube-noob rhacs bypasses -f export.yaml --audit-log audit.log --ticket '^INC-[0-9]+$' --format text
+```
+
+It reads the annotation where it is now and where it came from, asks the deploy-time policies that were not asked, and
+says who took it away. Exit 1 while one is open, or where the text is no ticket. The audit log has to keep the request
+of a change (`level: Request` or higher for workloads); a change whose body is not kept is named as not determined. It
+also names the namespaces that RHACS never blocks because of how they are called: its pattern takes every name that
+begins with `kube` and one more letter for a namespace of the system.
+
+### Which build step brought a vulnerability or a secret, and whose is it?
+
+```bash
+trivy image --scanners vuln,secret --list-all-pkgs -f json -o app.json registry/app:1.2
+trivy image -f json -o base.json debian:12
+kube-noob vuln layers -r app.json --base base.json --format text
+```
+
+Each vulnerability and secret stands at the build step that brought it, marked as the base image's or yours, with what
+to do about it. It reads RHACS's own report of an image too (`roxctl image scan -o json`). Without `--base` the end of
+the base image is guessed as Trivy guesses it, and the report says so. Build arguments in a step are never printed.
+
+### One report to send around, and tables to work through
+
+```bash
+kube-noob rhacs report -f export.yaml -r app.json --base base.json --audit-log audit.log -o report.html --csv tables/
+```
+
+One HTML page that loads nothing: what is wrong in one sentence, what to do first and who does it, then the evidence.
+It works on a phone, in the dark and on paper. `--csv` writes a table for each kind (policies, break-glass,
+vulnerabilities, secrets, what was not checked) with one row for each finding.
+
 ### Which exposure leads where? Attack paths
 
 `posture scan` follows what is exposed (a Route, an Ingress, a Gateway API HTTPRoute attached to a Gateway, an Istio

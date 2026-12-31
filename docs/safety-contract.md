@@ -447,6 +447,10 @@ Where it is applied (found in the code):
 - `kube_noob/receipt.py` `load` calls `sanitize.loads_bounded`
 - `kube_noob/report_html.py` `_esc` calls `sanitize.visible_lines`
 - `kube_noob/rhacs.py` `load` calls `sanitize.loads_bounded`
+- `kube_noob/rhacs_bypass.py` `text` calls `sanitize.one_line`
+- `kube_noob/rhacs_enforce.py` `compile_policy` calls `sanitize.one_line`
+- `kube_noob/rhacs_report.py` `_cell` calls `sanitize.one_line`
+- `kube_noob/rhacs_report.py` `text` calls `sanitize.one_line`
 - `kube_noob/rhacs_run.py` `bundled` calls `sanitize.loads_bounded`
 - `kube_noob/rhacs_run.py` `raw_policies` calls `sanitize.loads_bounded`
 - `kube_noob/rhacs_run.py` `read_processes` calls `sanitize.loads_bounded`
@@ -488,6 +492,9 @@ Where it is applied (found in the code):
 - `kube_noob/verify.py` `show` calls `sanitize.visible`
 - `kube_noob/versions.py` `shown_version` calls `sanitize.one_line`
 - `kube_noob/vuln/kev.py` `parse` calls `sanitize.loads_bounded`
+- `kube_noob/vuln/layers.py` `instruction` calls `sanitize.one_line`
+- `kube_noob/vuln/layers.py` `read` calls `sanitize.loads_bounded`
+- `kube_noob/vuln/layers.py` `text` calls `sanitize.one_line`
 - `kube_noob/vuln/reports.py` `_s` calls `sanitize.visible_squeezed`
 - `kube_noob/vuln/reports.py` `parse` calls `sanitize.loads_bounded`
 - `kube_noob/vuln/sbom_diff.py` `read` calls `sanitize.loads_bounded`
@@ -495,6 +502,7 @@ Where it is applied (found in the code):
 - `kube_noob/vuln/sbom_diff.py` `report.side` calls `sanitize.visible`
 - `kube_noob/vuln/threat.py` `render_markdown` calls `sanitize.visible_lines`
 - `kube_noob/vuln/verdict.py` `load_grants` calls `sanitize.visible`
+- `kube_noob/vuln/verdict.py` `oddities` calls `sanitize.loads_bounded`
 - `kube_noob/vuln/vex.py` `_corpus_records` calls `sanitize.loads_bounded`
 - `kube_noob/vuln/vex.py` `_documents` calls `sanitize.loads_bounded`
 - `kube_noob/vuln/vex.py` `load` calls `sanitize.loads_bounded`
