@@ -28,8 +28,6 @@ _CVE = re.compile(r"CVE-\d{4}-\d{4,19}\Z")
 _PROGRAMS = re.compile(
     r"(?:\A|/)s?bin/[^/]+\Z|\A(?!.*(?:/METADATA|/RECORD|/PKG-INFO|/Gemfile|/Pipfile)\Z)(?:.*/)?[^/.]+\Z"
 )
-    r"(?:\A|/)s?bin/[^/]+\Z|\A(?!.*(?:/METADATA|/RECORD|/PKG-INFO|/Gemfile|/Pipfile)\Z)(?:.*/)?[^/.]+\Z"
-)
 LIMITS = [
     "A policy is asked when a pod is made. What runs already goes on until you restart it with the fix.",
     "A rule for a request stops the request that it describes. The same hole can often be used with another one, and "
