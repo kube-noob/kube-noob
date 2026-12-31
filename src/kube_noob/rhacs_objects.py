@@ -312,13 +312,18 @@ def _container(c: Any, init: bool, pod: Obj, volumes: Mapping[str, tuple[str, st
 
 def _tracked(o: Obj) -> bool:
     """Whether something StackRox watches owns this: it looks at the owner then, and not at this."""
+    return bool(_owners(o))
+
+
+def _owners(o: Obj) -> list[tuple[str, str]]:
+    out = []
     for r in _maps(_map(o.get("metadata"), "metadata").get("ownerReferences"), "ownerReferences"):
         api = _text(r.get("apiVersion"), "ownerReferences")
         host = api.partition("/")[0] if "/" in api else ""
         native = host.count(".") < 2 or host.endswith((".k8s.io", ".openshift.io"))
         if r.get("kind") in WORKLOADS and native:
-            return True
-    return False
+            out.append((r["kind"], _text(r.get("name"), "ownerReferences")))
+    return out
 
 
 @dataclass
@@ -360,6 +365,8 @@ def workload(o: Obj) -> Workload | None:
         volumes[name] = (what, where)
     ports: list[Obj] = []
     context = _map(pod.get("securityContext"), "securityContext")
+    if not _seq(pod.get("containers"), "containers"):
+        raise Unreadable("it has no container")
     containers = [
         _container(c, key == "initContainers", context, volumes, annotations, ports, key)
         for key in ("initContainers", "containers")
@@ -459,6 +466,8 @@ class World:
     spaces: dict[str, dict[str, str]] = field(default_factory=dict)
     #: Objects that belong to a workload StackRox watches, and are looked at through it.
     owned: int = 0
+    #: Objects of kinds that no policy is asked about.
+    others: int = 0
     counts: dict[str, int] = field(default_factory=dict)
 
     def place(self, w: Workload, cluster: str = "") -> eng.Place:
@@ -533,10 +542,18 @@ def world(objects: Iterable[Any]) -> World:
     out = World()
     around: dict[str, list[Obj]] = {k: [] for k in AROUND}
     seen: set[tuple[str, str, str]] = set()
+    waiting: list[Obj] = []
+    there: set[tuple[str, str, str]] = set()
     for o in objects:
         kind = kind_of(o)
         if not kind:
+            why = _passed_over(o)
+            if why:
+                out.unread.append((_named(o), why))
+            else:
+                out.others += 1
             continue
+        there.add((kind, _spot(o), _spot(o, "name")))
         out.counts[kind] = out.counts.get(kind, 0) + 1
         if kind in AROUND:
             around[kind].append(o)
@@ -548,12 +565,18 @@ def world(objects: Iterable[Any]) -> World:
             continue
         if w is None:
             out.owned += 1
+            waiting.append(o)
             continue
         key = (w.kind, w.namespace, w.name)
         if key in seen:
             out.unread.append((_named(o), "the same workload is in the input twice, and the two may differ"))
         seen.add(key)
         out.workloads.append(w)
+    for o in waiting:
+        gone = [r for r in _owners(o) if (r[0], _spot(o), r[1]) not in there]
+        if gone:
+            out.unread.append((_named(o), f"it names {gone[0][0]}/{gone[0][1]} as its owner, which is not in the "
+                               "input: StackRox looks at the owner and not at this"))  # fmt: skip
     for kind in ("Namespace", "Service", "NetworkPolicy"):
         for o in around[kind]:
             try:
@@ -562,6 +585,29 @@ def world(objects: Iterable[Any]) -> World:
                 out.unread.append((_named(o), str(exc)))
     _levels(around, out)
     return out
+
+
+def _spot(o: Obj, what: str = "namespace") -> str:
+    meta = o.get("metadata")
+    held = meta.get(what) if isinstance(meta, dict) else None
+    return held if isinstance(held, str) and held else "default" if what == "namespace" else ""
+
+
+def _passed_over(o: Any) -> str:
+    """Why an object that no policy is asked about is one that somebody would expect an answer for."""
+    if not isinstance(o, dict):
+        return "it is no Kubernetes object" if o is not None else ""
+    if not isinstance(o.get("kind"), str) or not isinstance(o.get("apiVersion"), str):
+        return "it has no kind or no apiVersion"
+    if any(o["kind"].lower() == k.lower() for k in _GROUPS):
+        return f"{o['apiVersion'][:60]} {o['kind'][:60]} is not a kind StackRox watches"
+    at: Any = o.get("spec")
+    for step in ("jobTemplate", "spec", "template", "spec"):
+        if isinstance(at, dict) and isinstance(at.get(step), dict):
+            at = at[step]
+    if isinstance(at, dict) and isinstance(at.get("containers"), list):
+        return f"a {o['kind'][:60]} holds containers and StackRox does not watch the kind, only what it makes"
+    return ""
 
 
 def _apply(kind: str, o: Obj, around: Mapping[str, list[Obj]], out: World) -> None:
@@ -607,6 +653,8 @@ def _levels(around: Mapping[str, list[Obj]], out: World) -> None:
                 out.unread.append((_named(o), str(exc)))
     order = eng.ENUMS["permission"]
     level: dict[tuple[str, str], int] = {}
+    #: Accounts bound to a role that is not in the input, so that what they hold is not all known.
+    unknown: set[tuple[Any, Any]] = set()
     for kind in ("RoleBinding", "ClusterRoleBinding"):
         for o in around[kind]:
             try:
@@ -614,8 +662,12 @@ def _levels(around: Mapping[str, list[Obj]], out: World) -> None:
                 wide = kind == "ClusterRoleBinding"
                 space = "" if wide or ref.get("kind") == "ClusterRole" else _space(meta)
                 found = roles.get((space, _text(ref.get("name"), "roleRef.name")))
+                if found is None and ref.get("kind") == "ClusterRole" and ref.get("name") == "cluster-admin":
+                    found = 4  # Every cluster has it
                 if found is None:
                     out.dangling.append(_named(o))
+                    unknown |= {(s.get("namespace"), s.get("name")) for s in _maps(o.get("subjects"), "subjects")
+                                if s.get("kind") == "ServiceAccount"}  # fmt: skip
                     continue
                 grade = order.index((_CLUSTER if wide else _IN_NAMESPACE)[found])
                 for s in _maps(o.get("subjects"), "subjects"):
@@ -627,6 +679,7 @@ def _levels(around: Mapping[str, list[Obj]], out: World) -> None:
     for w in out.workloads:
         got = level.get((w.namespace, w.held["ServiceAccount"]), 0)
         w.held["ServiceAccountPermissionLevel"] = max(got, order.index("NONE"))
+        w.held["PermissionsWhole"] = (w.namespace, w.held["ServiceAccount"]) not in unknown
 
 
 # -- a request ---------------------------------------------------------------------------------------------------------

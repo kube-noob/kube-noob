@@ -18,7 +18,6 @@ import pytest
 from kube_noob.cli import main
 from kube_noob.vuln import kev, reports, verdict
 from kube_noob.vuln.verdict import Asked
-from kube_noob.yamlio import load_documents
 
 ROOT = Path(__file__).resolve().parents[1]
 NOW = datetime(2026, 12, 28, 17, tzinfo=UTC)
@@ -219,9 +218,9 @@ def test_a_medium_that_is_not_exploited_does_not_refuse() -> None:
 
 def test_a_hole_already_running_does_not_refuse_until_the_path_is_wider() -> None:
     base = report(trivy(hole()))
-    same = run(trivy(hole()), base, exposure="internal", baseline_exposure="internal")
+    same = run(trivy(hole()), base, exposure="internal", baseline_exposure="internal", baseline_digest=DIGEST)
     assert same["verdict"] == "allow" and same["findings"][0]["disposition"] == "pre-existing"
-    wider = run(trivy(hole()), base, exposure="internet", baseline_exposure="none")
+    wider = run(trivy(hole()), base, exposure="internet", baseline_exposure="none", baseline_digest=DIGEST)
     assert wider["verdict"] == "deny" and wider["findings"][0]["change"] == "widened"
 
 
@@ -308,7 +307,7 @@ def test_the_files_beside_the_package_database_are_always_named() -> None:
 def test_a_finding_past_the_ones_shown_still_refuses() -> None:
     vulns = [hole(cve=f"CVE-2024-{i:04d}") for i in range(1, 52)]
     r = run(trivy(*vulns), exposure="internet")
-    assert r["verdict"] == "deny" and r["findingsTotal"] == 51 and len(r["findings"]) == 50
+    assert r["verdict"] == "deny" and r["findingsTotal"] == 51 and len(r["findings"]) == 51
 
 
 def test_grype_cannot_allow_on_its_own_and_can_still_refuse() -> None:
@@ -382,34 +381,70 @@ def test_the_command_exits_0_1_2_and_5(tmp_path: Path, capsys: pytest.CaptureFix
     assert "not determined" in text
 
 
-def test_the_watch_manifest_is_a_read_only_100m_contract() -> None:
-    text = (ROOT / "deploy" / "watch" / "kube-noob-watch.yaml").read_text(encoding="utf-8")
-    docs = [d.data for d in load_documents(text)]
-    kinds = [d["kind"] for d in docs]
-    assert kinds == ["ServiceAccount", "ClusterRole", "ClusterRoleBinding", "DaemonSet"]
-    role = docs[1]
-    resources = [name for rule in role["rules"] for name in rule["resources"]]
-    verbs = {verb for rule in role["rules"] for verb in rule["verbs"]}
-    assert resources == ["pods", "services", "ingresses", "networkpolicies"]
-    assert verbs <= {"get", "list", "watch"}
-    assert "secrets" not in resources and "nodes" not in resources
-    pod = docs[3]["spec"]["template"]["spec"]
-    container = pod["containers"][0]
-    assert container["resources"]["limits"] == {"cpu": "100m", "memory": "128Mi"}
-    assert container["resources"]["requests"]["cpu"] == "20m"
-    assert container["image"].endswith(":not-released")
-    assert container["securityContext"]["privileged"] is False
-    assert container["securityContext"]["allowPrivilegeEscalation"] is False
-    assert container["securityContext"]["readOnlyRootFilesystem"] is True
-    assert container["securityContext"]["capabilities"]["drop"] == ["ALL"]
-    assert pod["hostNetwork"] is False and pod["hostPID"] is False and pod["hostIPC"] is False
-    assert pod["volumes"] == []
-    blob = json.dumps(docs)
-    assert "hostPath" not in blob and "containerd" not in blob and "proc" not in blob
-    assert "secret" not in blob.lower()
-
-
 def test_a_database_dated_after_the_clock_is_not_fresh() -> None:
     r = run(trivy(), db_built=NOW + timedelta(days=3))
     assert r["verdict"] == "not-determined"
     assert any("after this clock" in x for x in r["couldNotCheck"])
+
+
+def test_a_baseline_that_is_not_of_what_runs_makes_no_hole_an_old_one() -> None:
+    old = trivy(hole(sev="CRITICAL"), digest=OTHER)
+    bad = trivy(hole(sev="CRITICAL"))
+    assert run(bad, report(old), exposure="internet", baseline_digest=OTHER)["verdict"] == "allow"
+    for base, named in ((old, ""), (old, DIGEST), (trivy(hole(), artifact="filesystem", digest=None), OTHER)):
+        r = run(bad, report(base), exposure="internet", baseline_digest=named)
+        assert r["verdict"] == "deny" and any("baseline was not used" in x for x in r["couldNotCheck"])
+
+
+@pytest.mark.parametrize("exposure", ["internet", "internal", "none", ""])
+def test_a_hole_of_unknown_severity_is_not_an_allow(exposure: str) -> None:
+    r = run(trivy(hole(sev="UNKNOWN")), exposure=exposure)
+    assert r["verdict"] == ("allow" if exposure == "none" else "not-determined")
+    text_score = hole(sev="LOW")
+    text_score["CVSS"] = {"nvd": {"V3Score": "9.8"}}
+    assert run(trivy(text_score), exposure="internet")["verdict"] == "deny"
+
+
+def test_an_old_or_future_scan_and_an_old_catalog_are_not_an_allow() -> None:
+    for made in ("2020-01-01T00:00:00Z", "2031-01-01T00:00:00Z"):
+        assert run({**trivy(), "CreatedAt": made})["verdict"] == "not-determined"
+    for released in ("2019-01-01T00:00:00Z", ""):
+        doc = {"catalogVersion": "x", "dateReleased": released, "count": 0, "vulnerabilities": []}
+        assert run(trivy(), kev=kev.parse(json.dumps(doc)))["verdict"] == "not-determined"
+
+
+def test_a_change_that_is_not_named_is_not_an_allow() -> None:
+    assert run(trivy(), expect_digest="")["verdict"] == "not-determined"
+    only_id = trivy(digest=None)
+    only_id["Metadata"]["ImageID"] = DIGEST
+    assert run(only_id)["verdict"] == "not-determined"
+
+
+def test_an_sbom_with_an_empty_list_of_holes_is_not_a_scan() -> None:
+    doc = {"bomFormat": "CycloneDX", "specVersion": "1.6", "vulnerabilities": [],
+           "metadata": {"component": {"type": "container", "name": f"example.com/app@{DIGEST}"}},
+           "components": [{"type": "library", "name": "openssl", "version": "1", "purl": "pkg:deb/debian/openssl@1"}
+                          ]}  # fmt: skip
+    r = run(doc)
+    assert r["verdict"] == "not-determined" and any("not a scan of holes" in x for x in r["couldNotCheck"])
+
+
+def test_a_report_that_is_not_as_trivy_writes_it_is_not_an_allow() -> None:
+    good = json.dumps(trivy())
+    assert verdict.oddities(good, json.loads(good)) == ()
+    lang = trivy()
+    lang["Results"].append({"Target": "app.jar", "Class": "lang-pkgs", "Type": "jar"})
+    secret = trivy()
+    secret["Results"].append({"Target": "x", "Class": "secret", "Secrets": ["AKIA"]})
+    for doc in ({**trivy(), "SchemaVersion": 99}, {**trivy(), "ArtifactType": ""}, lang, secret):
+        text = json.dumps(doc)
+        assert run(doc, odd=verdict.oddities(text, doc))["verdict"] == "not-determined"
+    twice = good[:-1] + ', "Results": []}'
+    assert "twice" in verdict.oddities(twice, json.loads(twice))[0]
+
+
+def test_a_bare_date_ends_an_exception_and_a_short_secret_is_withheld() -> None:
+    text = f"exceptions:\n- cve: CVE-2024-0001\n  digest: {DIGEST}\n  owner: me\n  expires: 2027-01-31\n"
+    assert verdict.load_grants(text, "x")[0].expires.date().isoformat() == "2027-01-31"
+    doc = trivy(secrets=[{"RuleID": "pw=hunter2", "Match": "hunter2", "Category": "c", "Severity": "HIGH"}])
+    assert verdict.secret_hits(doc)[0][0].rule == "secret"

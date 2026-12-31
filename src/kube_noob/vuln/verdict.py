@@ -28,7 +28,7 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 from kube_noob import sanitize
@@ -105,6 +105,14 @@ class Asked:
     secrets: tuple[SecretHit, ...] = ()
     reach: Mapping[str, Reach] | None = None
     kev: Kev | None = None
+    #: The digest of the image that runs now, which the report given as the baseline has to be of.
+    baseline_digest: str = ""
+    #: What in the report is not as its scanner writes it.
+    odd: tuple[str, ...] = ()
+
+
+#: How old the KEV catalog may be: CISA adds to it every week.
+_KEV_AGE = timedelta(days=30)
 
 
 def parse_time(text: str, flag: str) -> datetime:
@@ -124,7 +132,7 @@ def parse_digest(text: str, flag: str) -> str:
 
 def _digests(image: ImageInfo) -> set[str]:
     found: set[str] = set()
-    for text in (*image.digests, image.image_id, *image.names):
+    for text in (*image.digests, *image.names):  # An image id is the digest of its configuration, and names no image
         m = _DIGEST.search(text.strip())
         if m and m.group(1):
             found.add(m.group(1))
@@ -158,6 +166,8 @@ def _from_reach(image: ImageInfo, reach: Mapping[str, Reach]) -> tuple[str, int]
 
 
 def _when(text: object) -> datetime | None:
+    if isinstance(text, date):  # YAML reads a bare date as one
+        text = text.isoformat() if not isinstance(text, datetime) else text.isoformat().replace("+00:00", "Z")
     if not isinstance(text, str):
         return None
     found = moment(text)
@@ -222,12 +232,57 @@ def secret_hits(doc: object) -> tuple[tuple[SecretHit, ...], tuple[str, ...]]:
                 needles.append(match)
             rule = reports._s(raw.get("RuleID"), 80)
             category = reports._s(raw.get("Category"), 40)
-            if len(match) >= 8 and match in rule:
+            if match and match in rule:
                 rule = ""
-            if len(match) >= 8 and match in category:
+            if match and match in category:
                 category = ""
             hits.append(SecretHit(rule or "secret", category, reports.severity(raw.get("Severity"))))
     return tuple(hits), tuple(needles)
+
+
+def oddities(raw: str, doc: object) -> tuple[str, ...]:
+    """What a report holds that its scanner does not write, or that says it did not look: no ground for an allow."""
+    twice: list[str] = []
+
+    def pairs(items: list[tuple[str, Any]]) -> dict[str, Any]:
+        made = dict(items)
+        if len(made) != len(items):
+            twice.append(next(k for i, (k, _) in enumerate(items) if any(k == x for x, _ in items[:i])))
+        return made
+
+    try:
+        sanitize.loads_bounded(raw, sanitize.MAX_JSON_DEPTH_FILE, object_pairs_hook=pairs)
+    except (ValueError, RecursionError):
+        return ()
+    out = [f"the report has the key {reports._s(twice[0], 60)} twice, and the two may differ"] if twice else []
+    if not isinstance(doc, dict) or not isinstance(doc.get("Results"), list):
+        return tuple(out)
+    if doc.get("SchemaVersion") != 2:
+        out.append("the report is of a version of Trivy's format that is not known here")
+    if not doc.get("ArtifactType"):
+        out.append("the report does not say what kind of thing was scanned")
+    for res in doc["Results"]:
+        if not isinstance(res, dict):
+            out.append("a result of the report cannot be read")
+            continue
+        secrets = res.get("Secrets")
+        if secrets is not None and not (isinstance(secrets, list) and all(isinstance(x, dict) for x in secrets)):
+            out.append("a secret in the report cannot be read")
+        if res.get("Class") == "lang-pkgs" and not res.get("Packages"):
+            out.append(f"{reports._s(res.get('Target'), 80)}: the report names no package of it")
+    return tuple(dict.fromkeys(out))
+
+
+def _unlike(baseline: ScanReport, asked: Asked) -> str:
+    """Why this report is not shown to be of what runs now, so that no hole can be called an old one by it."""
+    if not asked.baseline_digest:
+        return "--baseline-digest does not say which image runs now"
+    scan = of_report("", baseline)
+    if scan.other:
+        return f"it is of {scan.other}, not a container image"
+    if asked.baseline_digest not in _digests(baseline.image):
+        return "it is not of the image that --baseline-digest names"
+    return ""
 
 
 def scrub(text: str, needles: Iterable[str]) -> str:
@@ -268,6 +323,10 @@ def _change(cve: str, baseline: set[str] | None, exposure: str, baseline_exposur
     if exposure in _EXPOSURE and baseline_exposure in _EXPOSURE and _EXPOSURE[exposure] > _EXPOSURE[baseline_exposure]:
         return "widened"
     return "pre-existing"
+
+
+def gate_unknown(f: Finding) -> bool:
+    return f.severity not in ("critical", "high", "medium", "low", "negligible") and f.cvss is None
 
 
 def _grant_for(cve: str, bound: set[str], grants: tuple[Grant, ...], now: datetime) -> Grant | None:
@@ -354,7 +413,9 @@ def decide(
             bound = set()
         else:
             bound = {asked.expect_digest}
-    elif not bound:
+    elif bound:
+        could.append("which image the change names was not given (--expect-digest), so this is only about the report")
+    else:
         unbind.append("the report names no digest, so a tag can move to another image")
     if asked.platform:
         if not scan.platform:
@@ -368,12 +429,19 @@ def decide(
     if scan.blind == "its database was not valid":
         unbind.append(scan.blind)
         bound = set()
-    if asked.running_digest and bound and asked.running_digest not in bound:
+    same = {candidate.image.image_id} if bound else set()  # Some runtimes report the id and not the digest
+    if asked.running_digest and bound and asked.running_digest not in bound | same:
         deny.append(f"the node is running {asked.running_digest} and the report is of {next(iter(bound))}")
     elif asked.running_digest and not bound:
         could.append("the node named an image id and the report is not bound to one, so they were not compared")
 
     built = scan.data or asked.db_built
+    if scan.made is not None:
+        if scan.made > now + timedelta(days=1):
+            could.append("the scan is dated after this clock")
+        elif built is not None and built <= now + timedelta(days=1):
+            built = min(built, scan.made)  # A scan knows no hole that was published after it
+    could.extend(asked.odd)
     if built is None:
         could.append("the report does not say how old its vulnerability data were, and --db-built was not given")
     elif built > now + timedelta(days=1):
@@ -393,7 +461,7 @@ def decide(
     lost = candidate.says.get("lost")
     if isinstance(lost, int) and lost and not candidate.unread:
         could.append(f"{lost} entries of the report were not read")
-    if candidate.sbom and not candidate.findings:
+    if (candidate.sbom or candidate.format in ("cyclonedx", "spdx")) and not candidate.findings:
         could.append("this is a list of packages, not a scan of holes")
     if candidate.suppressed:
         notes.append(f"the scanner set {len(candidate.suppressed)} aside by its own rules; they are not decided here")
@@ -437,9 +505,17 @@ def decide(
         could.append(f"the KEV catalog declares {asked.kev.shortfall()} entries that were not read")
     else:
         notes.append(asked.kev.describe())
+        released = _when(asked.kev.date_released)
+        if released is None:
+            could.append("the KEV catalog does not say when it was released")
+        elif now - released > _KEV_AGE:
+            could.append(f"the KEV catalog is {(now - released).days} days old")
 
     baseline_cves: set[str] | None = None
-    if baseline is not None:
+    unlike = _unlike(baseline, asked) if baseline is not None else ""
+    if baseline is not None and unlike:
+        could.append(f"the baseline was not used: {unlike}")
+    elif baseline is not None:
         baseline_cves = {f.cve.upper() for f in baseline.findings}
         notes.append("compared with a report of what already runs")
     else:
@@ -468,6 +544,8 @@ def decide(
             disposition = "pre-existing"
         elif exposure == "none":
             disposition = "not-on-shown-path"
+        elif not severe and gate_unknown(f):
+            disposition = "severity-unknown"
         elif exposure in _SHOWN and severe and change in {"introduced", "widened"}:
             disposition = "deny"
         elif exposure in _SHOWN:
@@ -479,6 +557,8 @@ def decide(
         if disposition == "deny":
             why = "known exploited" if kev else gate
             deny.append(f"{f.cve} in {f.package.name} is {why} on a {exposure} path and {change}")
+        elif disposition == "severity-unknown":
+            could.append(f"{f.cve} in {f.package.name}: the scanner does not say how severe it is")
         elif disposition == "reach-unknown":
             could.append(f"{f.cve} in {f.package.name} is {gate} and where the image will be reached was not given")
         weight = _EXPOSURE.get(exposure)
@@ -540,7 +620,7 @@ def decide(
         "couldNotCheck": could,
         "exceptionsIgnored": ignored,
         "caveats": caveats,
-        "findings": rows[:_SHOWN_FINDINGS],
+        "findings": rows,
         "findingsTotal": len(rows),
         "secrets": [{"rule": s.rule, "category": s.category, "severity": s.severity} for s in asked.secrets],
         "secretsTotal": len(asked.secrets),
@@ -565,11 +645,11 @@ def text(r: Mapping[str, Any]) -> str:
     for key, title in (("deny", "refused"), ("couldNotCheck", "not checked")):
         for item in r[key]:
             lines.append(f"{title}: {item}")
-    for row in r["findings"]:
+    for row in r["findings"][:_SHOWN_FINDINGS]:
         score = "" if row["score"] is None else f" {row['score']}"
         lines.append(f"{row['disposition']}{score} {row['cve']} {row['package']} {row['gate']} {row['change']}")
-    if r["findingsTotal"] > len(r["findings"]):
-        lines.append(f"and {r['findingsTotal'] - len(r['findings'])} more findings: --format json has them")
+    if r["findingsTotal"] > _SHOWN_FINDINGS:
+        lines.append(f"and {r['findingsTotal'] - _SHOWN_FINDINGS} more findings: --format json has them")
     for item in r.get("exceptionsIgnored") or []:
         lines.append(f"exception not applied: {item}")
     for item in r["caveats"]:

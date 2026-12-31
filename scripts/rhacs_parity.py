@@ -700,8 +700,6 @@ def request_for(p):
     """A request, and what the engine says of it: (the row an oracle takes, the request, violated)."""
     q = eng.read_policy(p)
     o = wl(0)
-    if o["kind"] == "DeploymentConfig":
-        return None
     o["metadata"].pop("ownerReferences", None)
     ns = o["metadata"].setdefault("namespace", "default")
     for k in vap_containers(o):

@@ -277,7 +277,8 @@ def check(ps: Policies, objects: Sequence[Any], *, complete: bool = False, clust
             row = _row(p, a, f"{w.kind}/{w.name} in {w.namespace}")
             count[row["result"]] += 1
             rows.append(row)
-    limits = ["decided on each object as written: a mutating webhook may change it before Central's sensor sees it"]
+    limits = ["decided on each object as written: a mutating webhook may change it before Central's sensor sees it",
+              "containers that `kubectl debug` adds to a pod are not looked at, by StackRox neither"]  # fmt: skip
     if not complete:
         limits.append("another object of the cluster can expose, connect or empower a workload: --complete says that "
                       "the files hold all there are")  # fmt: skip
@@ -319,8 +320,10 @@ class Processes:
     unread: int = 0
     lost: int = 0
     more: int = 0
-    #: Those that ran in no pod: StackRox leaves the node's own processes out
+    #: Those that ran in no container: StackRox leaves the node's own processes out
     outside: int = 0
+    #: Those of a container whose pod the sensor did not know
+    homeless: int = 0
 
 
 _FLAGS = {"truncArgs": "args", "errorArgs": "args", "truncFilename": "name", "errorFilename": "name"}
@@ -339,11 +342,12 @@ def _at(o: Any, *path: str) -> Any:
 def _process(p: Obj) -> _Process:
     uid = p.get("uid")
     flags = set(_text(p.get("flags")).split())
+    number = _text(_at(p, "pod", "container", "id")) or _text(p.get("docker"))
     return _Process(
         _text(p.get("binary")), _text(p.get("arguments")),
         uid if isinstance(uid, int) and not isinstance(uid, bool) else None, _text(p.get("parent_exec_id")),
         _text(p.get("start_time")), _text(_at(p, "pod", "namespace")), _text(_at(p, "pod", "name")),
-        _text(_at(p, "pod", "container", "name")), _text(_at(p, "pod", "container", "id")),
+        _text(_at(p, "pod", "container", "name")), number.rpartition("://")[2][:31],
         (_text(_at(p, "pod", "workload_kind")), _text(_at(p, "pod", "workload"))),
         tuple(sorted({_FLAGS[f] for f in flags if f in _FLAGS})),
     )  # fmt: skip
@@ -377,19 +381,27 @@ def read_processes(lines: Iterable[str]) -> Processes:
             continue
         for x in (event.get("parent"), event["process"]):
             number = _text(_at(x, "exec_id"))
-            if not isinstance(x, dict) or not number or number in out.known:
+            if not isinstance(x, dict) or not number:
                 continue
+            made = _process(x)
+            old = out.known.get(number)
+            if old is not None:
+                if (old.binary, old.args) == (made.binary, made.args):
+                    continue
+                number = f"{number} {made.binary} {made.args}"  # The number again for another program: both are asked
+                if number in out.known:
+                    continue
             if len(out.known) >= MAX_PROCESSES:
                 out.more += 1
                 continue
-            out.known[number] = _process(x)
+            out.known[number] = made
     return out
 
 
 def _runs_init(p: _Process) -> bool:
-    from kube_noob import joined
-
-    return p.binary.startswith("/proc/self/fd/") or joined._RUNTIMES.fullmatch(p.binary.rpartition("/")[2]) is not None
+    """The runtime inside the container, before it becomes the program. StackRox's collector leaves out this path and
+    no name: a program that is called like a runtime is a program."""
+    return p.binary.rpartition(":")[2].startswith("/proc/self")
 
 
 def ancestors(p: _Process, known: Mapping[str, _Process]) -> tuple[list[str], bool]:
@@ -405,7 +417,11 @@ def ancestors(p: _Process, known: Mapping[str, _Process]) -> tuple[list[str], bo
         above = known.get(number)
         if above is None:
             return out, False
-        if above.number != p.number or not above.number or _runs_init(above):
+        if _runs_init(above) or not (above.number or above.pod):
+            return out, True
+        if not above.number or not p.number:
+            return out, False
+        if above.number != p.number:
             return out, True
         if "name" in above.cut or not above.binary:
             return out, False
@@ -515,7 +531,10 @@ def _on_processes(ps: Sequence[eng.Policy], seen: Processes, learned: Processes 
     cache: dict[tuple[Any, ...], list[tuple[Obj, Obj]]] = {}
     for p in seen.known.values():
         if not p.pod or not p.namespace:
-            seen.outside += 1
+            if p.number or p.pod or p.namespace:
+                seen.homeless += 1
+            else:
+                seen.outside += 1
             continue
         if _runs_init(p):
             continue
@@ -599,6 +618,8 @@ class _Requests:
     asked: int = 0
     #: An exec that RBAC refused: nobody asks a webhook about it
     refused: int = 0
+    #: Requests that the log holds no answer to
+    waiting: set[tuple[Any, ...]] = field(default_factory=set)
     #: Whoever read a kind of object in a way that StackRox's reader leaves out
     unsent: dict[tuple[str, str, str, str], int] = field(default_factory=dict)
     acted: dict[tuple[str, str], int] = field(default_factory=dict)
@@ -607,6 +628,23 @@ class _Requests:
 
 
 _FINAL = frozenset({"ResponseComplete", "Panic"})
+
+
+def _unasked(e: Obj, out: _Requests) -> None:
+    """Ways into a container that no policy of StackRox has a word for."""
+    ref = e.get("objectRef")
+    ref = ref if isinstance(ref, dict) else {}
+    what, code = (ref.get("resource"), ref.get("subresource")), _at(e, "responseStatus", "code")
+    if what not in _WAYS_IN or (isinstance(code, int) and code >= 400) or e.get("stage") not in (None, *_FINAL):
+        return
+    if what[0] == "pods" and e.get("verb") not in ("patch", "update", "create"):
+        return
+    key = (_text(_at(e, "user", "username")), _text(e.get("verb")), "/".join(what), _text(ref.get("namespace")))
+    out.unsent[key] = out.unsent.get(key, 0) + 1
+
+
+#: A debug container that is added to a pod, and the kubelet by way of the API server.
+_WAYS_IN = (("pods", "ephemeralcontainers"), ("nodes", "proxy"))
 
 
 def _on_requests(ps: Sequence[eng.Policy], lines: Iterable[str], known: _Known, complete: bool, now: dt.datetime,
@@ -621,6 +659,7 @@ def _on_requests(ps: Sequence[eng.Policy], lines: Iterable[str], known: _Known, 
     def each(_: Any, e: Obj) -> None:
         got = obj.request(e)
         if got is None:
+            _unasked(e, out)
             return
         how, o = got
         stage = e.get("stage")
@@ -635,10 +674,14 @@ def _on_requests(ps: Sequence[eng.Policy], lines: Iterable[str], known: _Known, 
         if acting:
             told_of["actingAs"] = acting
         about = f"namespace {space}" if space else "the cluster"
+        one = (e.get("auditID"), when, who, space, name, ref.get("resource"), ref.get("subresource"))
+        final = stage is None or stage in _FINAL or (how == "kube" and stage == "ResponseStarted")
+        if not final:
+            if how != "unsent" and one not in told:
+                out.waiting.add(one)
+            return
+        out.waiting.discard(one)
         if how == "kube":
-            if stage not in _FINAL and stage != "ResponseStarted":
-                return
-            one = (e.get("auditID"), when, who, space, name, ref.get("subresource"))
             if one in told:
                 return
             told.add(one)
@@ -658,8 +701,7 @@ def _on_requests(ps: Sequence[eng.Policy], lines: Iterable[str], known: _Known, 
                 _tell(p, eng.decide(p, full, complete=complete, kind=eng.KUBE, missing=gone), at,
                       f"Pod/{name} in {space}", when, told_of)  # fmt: skip
             return
-        if stage is not None and stage not in _FINAL:
-            return
+        told.add(one)
         if how == "unsent":
             if not (isinstance(code, int) and code >= 400):
                 key = (who, _text(e.get("verb")), _text(ref.get("resource")), space)
@@ -730,6 +772,7 @@ def runtime(ps: Policies, objects: Sequence[Any], events: Iterable[str] | None, 
         for n, what in (
             (seen.unread, "line(s) of the events cannot be read as Tetragon's"),
             (seen.lost, "time(s) Tetragon says that it left out or throttled events"),
+            (seen.homeless, "process(es) of a container whose pod the sensor did not name"),
             (seen.more, f"process(es) past the first {MAX_PROCESSES}"),
             (before.unread if before else 0, "line(s) of the earlier export cannot be read"),
         ):  # fmt: skip
@@ -745,6 +788,8 @@ def runtime(ps: Policies, objects: Sequence[Any], events: Iterable[str] | None, 
         summary |= {"requests": got.events, "requestsAsked": got.asked, "refusedByRBAC": got.refused}
         if not got.events:
             opened.append("the log holds no audit event")
+        if got.waiting:
+            opened.append(f"{len(got.waiting)} request(s) of which the log holds no answer")
         if got.unread:
             opened.append(f"{got.unread} line(s) of the audit log cannot be read")
         if contained._ADMIN_ONLY in got.notes:
@@ -782,6 +827,8 @@ def exit_code(r: Obj) -> int:
         return 1
     if s["undetermined"] or r["notRead"] or r.get("refused") or r.get("notDetermined") or r.get("cannotAsk"):
         return 5
+    if r.get("notGiven"):
+        return 5
     if not s["policies"] or s.get("workloads") == 0:
         return 5
     return 0
@@ -812,7 +859,10 @@ def text(r: Obj, most: int = 60) -> str:
     out += [f"not read: {x['object']}: {x['why']}" for x in r["notRead"]]
     out += [f"not determined: {x}" for x in r.get("notDetermined", [])]
     out += [f"cannot be asked: {x['policy']}: {x['why']} (--skip leaves it out)" for x in r.get("cannotAsk", [])]
-    out += [f"not asked without {x['needs']}: {len(x['policies'])} policies" for x in r.get("notGiven", [])]
+    out += [
+        f"not asked without {x['needs']}: {len(x['policies'])} policies (--policy or --skip narrows)"
+        for x in r.get("notGiven", [])
+    ]
     never = r.get("centralNeverSees", [])
     for x in never[:12]:
         where = f" in {x['namespace']}" if x.get("namespace") else " in every namespace" if "namespace" in x else ""
@@ -826,6 +876,8 @@ def text(r: Obj, most: int = 60) -> str:
     counted = ", ".join(f"{s[k]} {what}" for k, what in words.items() if k in s)
     out.append(f"{s['policies']} policies on {counted}: "
                f"{s['violated']} violated, {s['undetermined']} not determined")  # fmt: skip
+    if s.get("excluded"):
+        out.append(f"note: {s['excluded']} times a policy leaves a workload out by its own scope or exclusions")
     if left := r["leftOut"].get("needOnlyTheImage"):
         out.append(f"note: {len(left)} policies ask only about the image and are left out (--no-image)")
     out += [f"note: {x}" for x in (*r.get("notes", []), *r["limits"])]

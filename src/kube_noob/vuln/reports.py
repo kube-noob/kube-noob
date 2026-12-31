@@ -218,6 +218,8 @@ def _dicts(value: Any) -> list[dict[str, Any]]:
 
 
 def _score(value: Any) -> float | None:
+    if isinstance(value, str) and re.fullmatch(r"\d{1,2}(\.\d{1,3})?", value.strip(), re.ASCII):
+        value = float(value)
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
     v = float(value)

@@ -19,6 +19,7 @@ from typing import Any
 
 from kube_noob import rhacs_engine as eng
 from kube_noob import rhacs_objects as objects
+from kube_noob import sanitize
 
 Obj = dict[str, Any]
 
@@ -227,6 +228,8 @@ _CONTAINER = {
 _KINDS = [
     {"apiGroups": ["apps"], "apiVersions": ["v1"], "operations": ["CREATE", "UPDATE"],
      "resources": ["deployments", "daemonsets", "statefulsets", "replicasets"]},
+    {"apiGroups": ["apps.openshift.io"], "apiVersions": ["v1"], "operations": ["CREATE", "UPDATE"],
+     "resources": ["deploymentconfigs"]},
     {"apiGroups": ["batch"], "apiVersions": ["v1"], "operations": ["CREATE", "UPDATE"],
      "resources": ["jobs", "cronjobs"]},
     {"apiGroups": [""], "apiVersions": ["v1"], "operations": ["CREATE", "UPDATE"],
@@ -235,7 +238,7 @@ _KINDS = [
 #: Whoever makes the pods of a workload that was asked about already.
 _MAKERS = (
     r"^(system:serviceaccount:kube-system:(replicaset|replication|deployment|daemon-set|statefulset|job|cronjob)"
-    r"-controller|system:kube-controller-manager)$"
+    r"-controller|system:serviceaccount:openshift-infra:deploymentconfig-controller|system:kube-controller-manager)$"
 )
 
 
@@ -250,17 +253,18 @@ def _source() -> tuple[str, str]:
     return f"({kind})", f"({where})"
 
 
-def _mounts(queries: Sequence[eng.Query]) -> str:
-    """The criteria about volumes: all of them have to match in one mount."""
+def _mounts(queries: Sequence[eng.Query], name: str) -> tuple[Obj, str]:
+    """The criteria about volumes, all of which have to match in one mount: a variable with the names of the volumes
+    that match, worked out once for the pod and not again for each mount, and what a container is asked."""
     kind, where = _source()
-    parts = ["v.name == m.name", "!has(v.secret)"]
+    volume, parts = ["!has(v.secret)"], [f"m.name in variables.{name}"]
     readonly = "(has(m.readOnly) && m.readOnly)"
     spread = "(has(m.mountPropagation) ? m.mountPropagation : 'None')"
     for q in queries:
         if q.name == "Volume Type":
-            parts.append(_asks(q, kind))
+            volume.append(_asks(q, kind))
         elif q.name == "Volume Source":
-            parts.append(_asks(q, where))
+            volume.append(_asks(q, where))
         elif q.name == "Volume Destination":
             parts.append(_asks(q, "m.mountPath"))
         elif q.name == "Volume Name":
@@ -270,7 +274,7 @@ def _mounts(queries: Sequence[eng.Query]) -> str:
             parts.append(f"!{readonly}" if wanted == {True} else readonly)
         elif q.name == "Writable Host Mount":
             if q.label == "Volume Type":
-                parts.append("has(v.hostPath)")
+                volume.append("has(v.hostPath)")
             else:
                 parts.append(f"!{readonly}" if eng._true(q.values[0]) else readonly)
         else:
@@ -282,8 +286,12 @@ def _mounts(queries: Sequence[eng.Query]) -> str:
                     q.negate,
                 )
             )
-    return ("has(c.volumeMounts) && c.volumeMounts.exists(m, variables.volumes.exists(v, "
-            + " && ".join(f"({x})" for x in parts) + "))")  # fmt: skip
+    held = " && ".join(f"({x})" for x in volume)
+    asked = " && ".join(f"({x})" for x in parts)
+    return (
+        {"name": name, "expression": f"variables.volumes.filter(v, {held}).map(v, v.name)"},
+        f"has(c.volumeMounts) && c.volumeMounts.exists(m, {asked})",
+    )
 
 
 _VOLUME = frozenset({"Volume Type", "Volume Source", "Volume Destination", "Volume Name", "Writable Mounted Volume",
@@ -306,6 +314,7 @@ def _workload(
     p: eng.Policy, cluster: str, notes: list[str], now: dt.datetime
 ) -> tuple[list[Obj], list[str], str, list[Obj]]:
     sections = []
+    matching: list[Obj] = []
     for s in p.sections:
         pod: list[str] = []
         container: list[str] = []
@@ -313,7 +322,9 @@ def _workload(
         if len({q.label for q in s.queries}) != len(s.queries):
             raise CannotCarry("two criteria about one field, which StackRox does not hold to one place")
         if mounts:
-            container.append(_mounts(mounts))
+            made, asks = _mounts(mounts, f"volumes{len(matching)}")
+            matching.append(made)
+            container.append(asks)
         for q in s.queries:
             if q.name in _VOLUME:
                 continue
@@ -356,11 +367,13 @@ def _workload(
         {"name": "name", "expression": "has(object.metadata.name) ? object.metadata.name : ''"},
         {"name": "labels", "expression": "has(object.metadata.labels) ? object.metadata.labels : "
                                          "{}"},
+        *matching,
     ]  # fmt: skip
     about = _about(p, cluster, "variables.name", "variables.labels", notes, now)
     notes.append("Central's sensor looks at the owner of a pod and never at a pod that names one; here only the pods "
                  "that Kubernetes' own controllers make are left to their owner")  # fmt: skip
-    notes.append("an update of a workload that breaks this already is refused as well, also a scale by kubectl edit")
+    notes.append("an update of a workload that breaks this already is refused as well")
+    notes.append("containers that `kubectl debug` adds to a pod are not looked at, by Central neither")
     return _KINDS, about, " || ".join(f"({x})" for x in sections), variables
 
 
@@ -383,8 +396,12 @@ def _used(variables: Sequence[Obj], expression: str) -> list[Obj]:
     return kept
 
 
-_ENFORCES = {"connect": {"FAIL_KUBE_REQUEST_ENFORCEMENT"},
-             "workload": {"FAIL_DEPLOYMENT_CREATE_ENFORCEMENT", "SCALE_TO_ZERO_ENFORCEMENT"}}  # fmt: skip
+#: What Central stops of a workload with each of its actions. The last two act on what is there, however it came.
+_ENFORCES = {
+    "FAIL_DEPLOYMENT_CREATE_ENFORCEMENT": {"CREATE"}, "FAIL_DEPLOYMENT_UPDATE_ENFORCEMENT": {"UPDATE"},
+    "SCALE_TO_ZERO_ENFORCEMENT": {"CREATE", "UPDATE"},
+    "UNSATISFIABLE_NODE_CONSTRAINT_ENFORCEMENT": {"CREATE", "UPDATE"},
+}  # fmt: skip
 
 
 def compile_policy(
@@ -413,7 +430,14 @@ def compile_policy(
         rules, about, wrong, more = _workload(p, cluster, notes, now)
     else:
         raise CannotCarry("it is only about the build")
-    acts = action or ("Deny" if _ENFORCES[what] & set(p.actions) else "Warn")
+    if what == "connect":
+        blocks = {"CONNECT"} if "FAIL_KUBE_REQUEST_ENFORCEMENT" in p.actions else set()
+    else:
+        blocks = set().union(*(_ENFORCES.get(x, set()) for x in p.actions))
+    acts = action or ("Deny" if blocks else "Warn")
+    if not action and what == "workload" and len(blocks) == 1:
+        rules = [{**r, "operations": sorted(blocks)} for r in rules]
+        notes.append(f"Central blocks this only on {next(iter(blocks))}, and so does this: --action Deny takes both")
     if not action and acts == "Warn":
         notes.append("Central only alerts on this policy, so this only warns: --action Deny blocks")
     variables = [*_SPACE, *more]
@@ -442,7 +466,7 @@ def compile_policy(
             **({"variables": used} if used else {}),
             "validations": [{
                 "expression": said,
-                "message": f"RHACS policy: {p.name}"[:900],
+                "message": sanitize.one_line(f"RHACS policy: {p.name}")[:900],
                 "reason": "Forbidden",
             }],
         },
@@ -459,10 +483,14 @@ def compile_policy(
 def compile_all(
     policies: Iterable[eng.Policy], *, cluster: str = "", action: str = "", pods: bool = False
 ) -> tuple[list[Compiled], list[Obj]]:
-    done, left = [], []
+    done: list[Compiled] = []
+    left: list[Obj] = []
     for p in policies:
         try:
-            done.append(compile_policy(p, cluster=cluster, action=action, pods=pods))
+            made = compile_policy(p, cluster=cluster, action=action, pods=pods)
+            if any(made.name == c.name for c in done):
+                raise CannotCarry("another policy here has the same name and id, and one would replace the other")
+            done.append(made)
         except (CannotCarry, eng.PolicyRefused, eng.Unsettled) as exc:
             left.append({"policy": p.name, "why": str(exc)})
     return done, left

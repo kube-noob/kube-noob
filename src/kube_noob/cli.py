@@ -1844,8 +1844,9 @@ def _build_cmd(a: argparse.Namespace, kit: Any, fmt: str) -> int:
     return 1 if cf.failed(rep, a.fail_on) else 0
 
 
-def _rhacs_asked(a: argparse.Namespace) -> tuple[Any, list[Any]]:
-    """The policies and the objects that `rhacs check` and `rhacs runtime` are given (G691)."""
+def _rhacs_asked(a: argparse.Namespace) -> tuple[Any, list[Any], list[tuple[str, str]]]:
+    """The policies and the objects that `rhacs check` and `rhacs runtime` are given (G691), and what of the files
+    cannot be read as one object."""
     from kube_noob import rhacs, rhacs_run
 
     try:
@@ -1853,7 +1854,20 @@ def _rhacs_asked(a: argparse.Namespace) -> tuple[Any, list[Any]]:
         policies = rhacs_run.read_policies(raw, a.policy, a.skip, a.disabled)
     except rhacs.RhacsError as exc:
         raise ConfigError(f"rhacs: {exc}") from exc
-    return policies, _objects_of(_yaml_files(a.file)) if a.file else []
+    if not a.file:
+        return policies, [], []
+    from kube_noob.attack_paths import refuse_if_no_objects
+    from kube_noob.yamlio import fmt_path, load_documents
+
+    objects, twice = [], []
+    found = [(name, d) for name, text in _yaml_files(a.file) for d in load_documents(text, as_kubectl=True)]
+    refuse_if_no_objects([d for _, d in found])
+    for name, d in found:
+        if d.duplicate_keys:
+            path, line = d.duplicate_keys[0]
+            twice.append((f"{name} line {line}", f"the key {fmt_path(path)} is there twice, and the two may differ"))
+        objects.append(d.data)
+    return policies, objects, twice
 
 
 def _yaml_or_json_files(paths: list[str]) -> list[tuple[str, str]]:
@@ -1876,12 +1890,11 @@ def _yaml_or_json_files(paths: list[str]) -> list[tuple[str, str]]:
 def _rhacs_run(a: argparse.Namespace, fmt: str) -> int:
     """`kube-noob rhacs check` and `kube-noob rhacs runtime` (G691)."""
     from kube_noob import rhacs_run
-    from kube_noob.attack_paths import refuse_if_no_objects
-    from kube_noob.yamlio import load_documents
 
     if a.rhacs_cmd == "check":
-        policies, objects = _rhacs_asked(a)
-        refuse_if_no_objects([d for _, text in _yaml_files(a.file) for d in load_documents(text)])
+        if [*a.file, *a.policies].count("-") > 1:
+            raise ConfigError("only one input can come from stdin")
+        policies, objects, twice = _rhacs_asked(a)
         report = rhacs_run.check(policies, objects, complete=a.complete, cluster=a.cluster, image=not a.no_image)
     else:
         if not a.events and not a.audit_log:
@@ -1894,13 +1907,14 @@ def _rhacs_run(a: argparse.Namespace, fmt: str) -> int:
             raise ConfigError("--complete is about manifests (-f)")
         if [*a.events, *a.audit_log, *a.learned, *a.file, *a.policies].count("-") > 1:
             raise ConfigError("only one input can come from stdin")
-        policies, objects = _rhacs_asked(a)
+        policies, objects, twice = _rhacs_asked(a)
 
         def lines(paths: list[str]) -> Iterable[str] | None:
             return (line for f in paths for line in _lines(f)) if paths else None
 
         report = rhacs_run.runtime(policies, objects, lines(a.events), lines(a.audit_log), learned=lines(a.learned),
                                    complete=a.complete, cluster=a.cluster)  # fmt: skip
+    report["notRead"] += [{"object": where, "why": why} for where, why in twice]
     _tprint(rhacs_run.text(report)) if a.format == "text" else _emit(report, fmt)
     return rhacs_run.exit_code(report)
 
@@ -1911,7 +1925,7 @@ def _rhacs_enforce(a: argparse.Namespace, fmt: str) -> int:
     from kube_noob.yamlio import dump_yaml
 
     a.file = []
-    policies, _ = _rhacs_asked(a)
+    policies, _, _ = _rhacs_asked(a)
     done, left = rhacs_enforce.compile_all(
         policies.held, cluster=a.cluster, action=a.action or "", pods=a.exclude_by_pod_name
     )
@@ -2015,6 +2029,7 @@ def _vuln_verdict(a: argparse.Namespace, s: Settings, fmt: str) -> int:
     try:
         expect = verdictmod.parse_digest(a.expect_digest, "--expect-digest") if a.expect_digest else ""
         running = verdictmod.parse_digest(a.running_digest, "--running-digest") if a.running_digest else ""
+        before = verdictmod.parse_digest(a.baseline_digest, "--baseline-digest") if a.baseline_digest else ""
         db_built = verdictmod.parse_time(a.db_built, "--db-built") if a.db_built else None
         clock = verdictmod.parse_time(a.at, "--at") if a.at else datetime.now(UTC)
         grants: tuple[verdictmod.Grant, ...] = ()
@@ -2073,6 +2088,8 @@ def _vuln_verdict(a: argparse.Namespace, s: Settings, fmt: str) -> int:
                 secrets,
                 placed,
                 kev,
+                before,
+                verdictmod.oddities(raw, doc),
             ),
             vex=index,
             products=tuple(a.product),
@@ -3581,7 +3598,12 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         "--baseline", default=None, help="a scan of the image that already runs, to tell a new hole from one"
     )
     vv.add_argument(
-        "--expect-digest", default="", help="the digest this change names (sha256:<64> or repo@sha256:<64>)"
+        "--baseline-digest", default="", help="the digest of the image that already runs, which --baseline has to be of"
+    )
+    vv.add_argument(
+        "--expect-digest",
+        default="",
+        help="the digest this change names (sha256:<64> or repo@sha256:<64>); without it nothing is allowed",
     )
     vv.add_argument(
         "--running-digest",
@@ -10866,6 +10888,8 @@ def _lines(path: str) -> Iterable[str]:
     if path == "-":
         yield from sys.stdin
         return
+    if Path(path).is_dir():
+        raise ConfigError(f"{path} is a folder: give the files in it by name")
     with Path(path).open(encoding="utf-8", errors="replace") as f:
         yield from f
 

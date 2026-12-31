@@ -267,8 +267,6 @@ Not gaps to be filled later. Different tools:
 
 `kube-noob vuln verdict` does not take vulnerability matching away from Trivy or Grype. It reads a report they already
 wrote and says whether a change of image is allowed, refused, or not determined. An empty report is not determined.
-The manifest in `deploy/watch/` is a read-only image-id comparison with a 100m CPU limit. It is not a release, it is
-not applied by the command, and it does not scan.
 
 ## Compliance mappings are evidence, not conclusions
 

@@ -368,3 +368,136 @@ def test_runtime_needs_an_input(capsys: pytest.CaptureFixture[str], tmp_path: Pa
     log.write_text(json.dumps(request("create", "pods", "exec")) + "\n")
     assert cli.main(["rhacs", "runtime", "--audit-log", str(log), "--format", "text"]) == 1
     assert "mallory: create pods/exec x, answered 200" in capsys.readouterr().out
+
+
+# -- what a red team found (31 December 2026)
+
+
+def test_a_program_named_like_a_runtime_is_a_program() -> None:
+    steal = policy("p", {"Process Arguments": ".*--steal.*"})
+    got = ask([steal], execs({"id": "2", "binary": "/tmp/crio-x", "args": "--steal 10.0.0.1"}))
+    assert got["summary"]["violated"] == 1
+    chain = execs(SHIM, JAVA, {"id": "2", "binary": "/tmp/conmon", "parent": "1"},
+                  {"id": "3", "binary": "/bin/sh", "parent": "2"})  # fmt: skip
+    assert ask([SHELL], chain)["summary"]["violated"] == 1
+    assert ask([steal], execs({"id": "2", "binary": "/proc/self/fd/7", "args": "--steal x"}))["results"] == []
+
+
+def test_a_container_the_sensor_cannot_place_is_no_pass() -> None:
+    for gone in ("pod", "name", "namespace"):
+        e = json.loads(execs({"id": "2", "binary": "/usr/bin/nmap"})[0])
+        p = e["process_exec"]["process"]
+        p["docker"] = "abc123"
+        del (p if gone == "pod" else p["pod"])[gone]
+        got = ask([policy("p", {"Process Name": "nmap"})], [*execs(JAVA), json.dumps(e)])
+        assert any("whose pod" in x for x in got["notDetermined"]) and rhacs_run.exit_code(got) == 5, gone
+
+
+def test_a_parent_without_a_container_id_is_not_the_edge() -> None:
+    lines = []
+    for text in execs(JAVA, {"id": "2", "binary": "/bin/sh", "parent": "1"}):
+        e = json.loads(text)
+        del e["process_exec"]["process"]["pod"]["container"]["id"]
+        lines.append(json.dumps(e))
+    assert ask([SHELL], lines)["results"][0]["result"] == "undetermined"
+
+
+def test_a_process_number_that_comes_again_hides_nothing() -> None:
+    got = ask([policy("p", {"Process Name": "nmap"})], execs(JAVA, {"id": "1", "binary": "/usr/bin/nmap"}))
+    assert got["summary"]["violated"] == 1
+
+
+def test_policies_that_were_not_asked_are_no_pass() -> None:
+    got = ask([policy("p", {"Process Name": "nmap"}), EXEC], execs(JAVA))
+    assert got["notGiven"] == [{"needs": "--audit-log", "policies": ["exec"]}] and rhacs_run.exit_code(got) == 5
+
+
+@pytest.mark.parametrize("stage", ["RequestReceived", "responsecomplete"])
+def test_a_request_without_an_answer_is_no_pass(stage: str) -> None:
+    got = ask([EXEC], log=[request("create", "pods", "exec", stage=stage)])
+    assert "no answer" in got["notDetermined"][0] and rhacs_run.exit_code(got) == 5
+    both = ask([EXEC], log=[request("create", "pods", "exec", stage=stage), request("create", "pods", "exec")])
+    assert both["notDetermined"] == [] and both["summary"]["violated"] == 1
+    bare = request("create", "pods", "exec")
+    del bare["stage"]
+    assert ask([EXEC], log=[bare])["summary"]["violated"] == 1
+
+
+def test_the_ways_in_that_no_policy_has_a_word_for_are_told() -> None:
+    got = ask([EXEC], log=[request("patch", "pods", "ephemeralcontainers"), request("create", "nodes", "proxy")])
+    assert {x["request"] for x in got["centralNeverSees"]} == {"patch pods/ephemeralcontainers", "create nodes/proxy"}
+
+
+PRIVILEGED = policy("priv", {"Privileged Container": "true"}, stage="DEPLOY")
+ROOT = {"containers": [{"name": "a", "image": "x", "securityContext": {"privileged": True}}]}
+
+
+@pytest.mark.parametrize(("o", "why"), [
+    ({"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "p", "ownerReferences": [
+        {"apiVersion": "apps/v1", "kind": "ReplicaSet", "name": "ghost"}]}, "spec": ROOT}, "ReplicaSet/ghost"),
+    ({"apiVersion": "extensions/v1beta1", "kind": "Deployment", "metadata": {"name": "p"},
+      "spec": {"template": {"spec": ROOT}}}, "not a kind StackRox watches"),
+    ({"apiVersion": "argoproj.io/v1alpha1", "kind": "Rollout", "metadata": {"name": "p"},
+      "spec": {"template": {"spec": ROOT}}}, "holds containers"),
+    ({"apiVersion": "v1", "kind": "pod", "metadata": {"name": "p"}, "spec": ROOT}, "not a kind"),
+    ({"apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"name": "p"}}, "no container"),
+    ([1], "no Kubernetes object"),
+])  # fmt: skip
+def test_an_object_that_is_passed_over_is_named(o: Any, why: str) -> None:
+    got = rhacs_run.check(rhacs_run.read_policies([PRIVILEGED]), [workload(), o], complete=True)
+    assert why in got["notRead"][0]["why"] and rhacs_run.exit_code(got) == 5
+
+
+def test_a_key_that_is_there_twice_and_stdin(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import io
+
+    text = yaml.safe_dump(workload(**ROOT)) + "kind: Deployment\n"
+    monkeypatch.setattr("sys.stdin", io.StringIO(text))
+    args = ["rhacs", "check", "-f", "-", "--policy", "Host*", "--policy", "Privileged Container", "--format", "text"]
+    args[4:6] = []
+    assert cli.main(args) == 1
+    assert "there twice" in capsys.readouterr().out
+
+
+def test_a_role_that_is_not_in_the_files_is_no_lack_of_rights() -> None:
+    def bound(role: str) -> list[Obj]:
+        return [workload(serviceAccountName="boss"), {
+            "apiVersion": "rbac.authorization.k8s.io/v1", "kind": "ClusterRoleBinding", "metadata": {"name": "b"},
+            "roleRef": {"kind": "ClusterRole", "name": role},
+            "subjects": [{"kind": "ServiceAccount", "name": "boss", "namespace": "shop"}]}]  # fmt: skip
+
+    held = rhacs_run.read_policies([policy("p", {"Minimum RBAC Permissions": "ELEVATED_IN_NAMESPACE"}, stage="DEPLOY")])
+    assert rhacs_run.exit_code(rhacs_run.check(held, bound("cluster-admin"), complete=True)) == 1
+    assert rhacs_run.exit_code(rhacs_run.check(held, bound("edit"), complete=True)) == 5
+    assert rhacs_run.exit_code(rhacs_run.check(held, [workload()], complete=True)) == 0
+
+
+def test_a_folder_for_the_events_is_a_usage_error(tmp_path: Path) -> None:
+    assert cli.main(["rhacs", "runtime", "--events", str(tmp_path)]) == 2
+
+
+@pytest.mark.parametrize(("actions", "action", "operations"), [
+    (["FAIL_DEPLOYMENT_CREATE_ENFORCEMENT"], "Deny", ["CREATE"]),
+    (["FAIL_DEPLOYMENT_UPDATE_ENFORCEMENT"], "Deny", ["UPDATE"]),
+    (["UNSATISFIABLE_NODE_CONSTRAINT_ENFORCEMENT"], "Deny", ["CREATE", "UPDATE"]),
+    ([], "Warn", ["CREATE", "UPDATE"]),
+])  # fmt: skip
+def test_it_blocks_what_central_blocks_and_when(actions: list[str], action: str, operations: list[str]) -> None:
+    made = compiled({**PRIVILEGED, "enforcementActions": actions})
+    rules = made.documents[0]["spec"]["matchConstraints"]["resourceRules"]
+    assert made.action == action and all(r["operations"] == operations for r in rules)
+    assert any("deploymentconfigs" in r["resources"] for r in rules)
+
+
+def test_two_policies_of_one_name_are_not_written_over_each_other() -> None:
+    other = {**policy("priv", {"Host PID": "true"}, stage="DEPLOY")}
+    done, left = rhacs_enforce.compile_all([eng.read_policy(PRIVILEGED), eng.read_policy(other)])
+    assert len(done) == 1 and "replace the other" in left[0]["why"]
+
+
+def test_volumes_are_looked_at_once_and_not_for_each_mount() -> None:
+    made = compiled(policy("p", {"Volume Source": "/etc/.*"}, stage="DEPLOY")).documents[0]["spec"]
+    assert "matches" not in made["validations"][0]["expression"]
+    assert [v["name"] for v in made["variables"]] == ["pod", "containers", "volumes", "volumes0"]

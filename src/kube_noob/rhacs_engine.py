@@ -1015,7 +1015,8 @@ def _ask(s: Section, o: Obj, paths: Mapping[str, tuple[str, str]], complete: boo
     sure, held = [], []
     lacks: list[str] = []
     for q in s.queries:
-        hit, miss = (True, True) if complete or paths is AUDIT_PATHS else _open(q, o, None)
+        whole = complete and (q.label != "Service Account Permission Level" or o.get("PermissionsWhole", True))
+        hit, miss = (True, True) if whole or paths is AUDIT_PATHS else _open(q, o, None)
         if hit:
             sure.append(q)
         if hit and miss:
