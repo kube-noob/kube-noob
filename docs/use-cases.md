@@ -1224,6 +1224,44 @@ ROX_API_TOKEN=<token> kube-noob --config rhacs.yaml rhacs compare --live
 only, a token that can read policies (the Analyst role is enough), a short random pause between requests; under the
 offline lock only an in-cluster Central (`*.svc`).
 
+### Can the RHACS policies be asked without Central, and enforced without its admission controller?
+
+`rhacs check` asks the deploy-time policies about manifests, and `rhacs runtime` asks the runtime policies about what
+Tetragon and the API server wrote down. Both decide a policy as StackRox's own engine does. The policies come from an
+export, from `SecurityPolicy` resources in Git, or from StackRox itself: the 89 it comes with are asked where `-p` is
+not given.
+
+```bash
+kube-noob rhacs check -f k8s/ -p policies.json --no-image --format text
+kube-noob rhacs runtime --events tetragon.log --audit-log audit.log -f k8s/ --format text
+kube-noob rhacs runtime --events today.log --learned last-week.log --policy 'Unauthorized Process*' --format text
+kube-noob rhacs enforce --policy 'Kubernetes Actions*' --action Deny --exclude-by-pod-name -o guards.yaml
+```
+
+| | RHACS | kube-noob |
+|---|---|---|
+| What has to run | Central, a sensor, a collector on each node, an admission controller | nothing |
+| What it cannot see | taken for not there | not determined, and exit 5 |
+| A policy that can never be violated | taken without a word | named, and exit 1 |
+| A list of every Secret | its reader drops it before a policy is asked | named under what Central never sees |
+| An exec by somebody who acts as another | the policy is told the other | both are named |
+| An image's packages and holes | scanned by it | not asked here: `vuln report` reads a scanner's report |
+| Network flows, files that were touched | yes | no, and each such policy is named |
+| Stopping a process that runs | kills the pod | no: `enforce` stops the request, `respond` writes the containment |
+
+What an event does not hold is not decided. A process whose parent is not in the export, a command line that the
+sensor cut, a pod whose workload is in no file: each is reported with what is missing. A baseline is an earlier export
+(`--learned`), and a container that is not in it has none. Tetragon does not write down what the kernel's buffer lost.
+
+`rhacs enforce` writes a ValidatingAdmissionPolicy for a policy on `kubectl exec`, `attach` and `port-forward` or on a
+setting of a workload. The API server asks it with nothing installed. A policy that cannot be carried over whole is
+named and not written, since one that guards less under the same name would look like a guard. An exclusion of a
+workload is one of those for an exec, because the request names only the pod: `--exclude-by-pod-name` takes the pod's
+name for it, which is wider. Nothing is applied. Try it with `--action Warn` first.
+
+How it is held to the originals: `scripts/rhacs_parity.py` asks StackRox's engine and the API server's CEL code the
+same made-up questions, and a part of the answers is kept in `tests/data/rhacs/`. No cluster was asked.
+
 ### Which exposure leads where? Attack paths
 
 `posture scan` follows what is exposed (a Route, an Ingress, a Gateway API HTTPRoute attached to a Gateway, an Istio

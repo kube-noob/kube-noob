@@ -59,7 +59,7 @@ class Policies:
 
 def bundled() -> list[Obj]:
     """The policies StackRox comes with, as they are in its source."""
-    text = resources.files("kube_noob").joinpath("data", "rhacs_default_policies.json").read_text(encoding="utf-8")
+    text = resources.files("kube_noob").joinpath("data", "rhacs", "default_policies.json").read_text(encoding="utf-8")
     return list(sanitize.loads_bounded(text)["policies"])
 
 

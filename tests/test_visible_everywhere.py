@@ -885,6 +885,9 @@ DRIVEN: dict[str, list[list[str]]] = {
         ["--format", "json", "-p", "KP", "-f", "M", "--complete"],
         ["-p", "KP", "-f", "M", "--report", "OUTY"],
     ],
+    "rhacs check": [["-f", "M"], ["--format", "json", "-f", "M", "--complete"]],
+    "rhacs runtime": [["--audit-log", "AL", "-f", "M"], ["--format", "json", "--audit-log", "AL"]],
+    "rhacs enforce": [["--policy", "Kube*"], ["--format", "json"], ["--policy", "Priv*", "-o", "OUTY"]],
     "policy materialize": [
         ["-p", "KG", "-f", "ON"],
         ["--format", "json", "-p", "KG", "-f", "ON"],
@@ -1230,7 +1233,7 @@ def test_a_command_driven_with_hostile_input_prints_none_of_it(
     rc = main(argv)
     out = capsys.readouterr()
     text = out.out + out.err
-    assert rc in (0, 1, 3), (rc, text[-500:])  # never 4: one hostile name must not fail the run
+    assert rc in (0, 1, 3, 5), (rc, text[-500:])  # never 4: one hostile name must not fail the run
     assert text.strip(), argv
     assert _clean(text) and "\ud800" not in text and "\x07" not in text, ascii(text)[:400]
 

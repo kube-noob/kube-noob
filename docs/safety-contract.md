@@ -334,6 +334,7 @@ Where it is applied (found in the code):
 - `kube_noob/cli.py` `_policy_verify_images` calls `sanitize.one_line`
 - `kube_noob/cli.py` `_posture_drift` calls `sanitize.defuse_workflow_commands`
 - `kube_noob/cli.py` `_posture_queries` calls `sanitize.loads_bounded`
+- `kube_noob/cli.py` `_rhacs_enforce` calls `sanitize.one_line`
 - `kube_noob/cli.py` `_unexpected` calls `sanitize.one_line`
 - `kube_noob/cli.py` `_unexpected` calls `sanitize.yaml_problem`
 - `kube_noob/cli.py` `_vuln_cmd` calls `sanitize.one_line`
@@ -446,6 +447,10 @@ Where it is applied (found in the code):
 - `kube_noob/receipt.py` `load` calls `sanitize.loads_bounded`
 - `kube_noob/report_html.py` `_esc` calls `sanitize.visible_lines`
 - `kube_noob/rhacs.py` `load` calls `sanitize.loads_bounded`
+- `kube_noob/rhacs_run.py` `bundled` calls `sanitize.loads_bounded`
+- `kube_noob/rhacs_run.py` `raw_policies` calls `sanitize.loads_bounded`
+- `kube_noob/rhacs_run.py` `read_processes` calls `sanitize.loads_bounded`
+- `kube_noob/rhacs_run.py` `text` calls `sanitize.one_line`
 - `kube_noob/schemas/validate.py` `_message` calls `sanitize.kind_of`
 - `kube_noob/schemas/validate.py` `validate_documents` calls `sanitize.one_line`
 - `kube_noob/seccomp.py` `_held` calls `sanitize.loads_bounded`
