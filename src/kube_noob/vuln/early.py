@@ -580,12 +580,6 @@ def _statements(cve: str, part: Obj, major: str) -> _Said:
     return out
 
 
-def _same_line(ours: str, builds: Iterable[str]) -> list[str]:
-    """The builds with a fix that were made for the minor release that ours was made for."""
-    mine = _TAG.search(ours)
-    return [b for b in builds if mine and (m := _TAG.search(b)) and m.groups() == mine.groups()]
-
-
 def _module_of(p: Package) -> tuple[str, str]:
     """name:stream of the module a package is of, and the version of that module's build."""
     u = parse_purl(p.purl) if p.purl else None
@@ -610,7 +604,7 @@ def _of_red_hat(p: Package, said: _Said) -> _Hit | None:
         return None
     builds = [s.fixed_version for s in stmts if s.status == "fixed" and s.fixed_version] + longer
     # A fix goes into each minor release that is supported, with a build of its own: ours is held to that one.
-    mine = [] if "module" in p.version else _same_line(p.version, builds)
+    mine = [] if "module" in p.version else vex.same_line(p.version, builds)
     orders = [compare("rpm", p.version, b) for b in mine]
     if any(o is not None and o >= 0 for o in orders):
         return _Hit(p, _NO, "Red Hat", "")

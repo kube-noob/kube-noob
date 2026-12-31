@@ -310,3 +310,22 @@ def test_an_image_is_asked_for(tmp_path: Path) -> None:
 
 def test_the_clock_of_the_ledger_is_utc() -> None:
     assert ledger._z(datetime(2026, 12, 31, 1, 2, 3, tzinfo=UTC)) == "2026-12-31T01:02:03Z"
+
+
+def test_a_build_for_an_older_minor_release_is_held_to_that_releases_fix() -> None:
+    """`vuln report` called 1.el9_2.7 affected because the fix for 9.4 has a higher number."""
+    from kube_noob.vuln import vex
+    from kube_noob.vuln.reports import Package
+
+    def said(version: str) -> str:
+        purl = "pkg:rpm/redhat/ssl@{}?epoch=0"
+        fixes = [
+            vex.Statement(CVE, "fixed", "RHEL", "cpe:/o:redhat:enterprise_linux:9", "ssl", purl.format(v))
+            for v in ("3.0.7-16.el9_2.7", "3.0.7-28.el9_4")
+        ]
+        d = vex.decide(Package("ssl", version, "rpm"), fixes)
+        return "has it" if d.drop else d.state
+
+    assert [said(f"3.0.7-{v}") for v in ("16.el9_2.7", "16.el9_2.6", "28.el9_4", "27.el9_4", "20.el9")] == [
+        "has it", "fixed", "has it", "fixed", "fixed",
+    ]  # fmt: skip
