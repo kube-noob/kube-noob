@@ -106,7 +106,9 @@ def text(r: Obj, most: int = 5) -> str:
     out = [f"{n} of {len(r['builds']) + len(r['notOnIt'])} images gain from a new build on {r['new']}"]
     for b in r["builds"]:
         counts = ", ".join(f"{v} {k}" for k, v in b["worth"].items() if v) or "none"
-        out.append(f"  {b['image']}: takes away {len(b['gone'])} holes ({counts}); {len(b['stay'])} stay")
+        out.append(
+            f"  {b['image']}: takes away {sanitize.many(len(b['gone']), 'hole')} ({counts}); {len(b['stay'])} stay"
+        )
         for h in b["gone"][:most]:
             used = ", used in attacks" if h["knownExploited"] else ""
             out.append(f"    gone: {h['cve']} {h['severity']} {h['package']} {h['installed']}{used}")

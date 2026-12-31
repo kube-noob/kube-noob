@@ -31,6 +31,7 @@ from kube_noob import accounts, follow, rhacs_run, sanitize
 from kube_noob import detections as sigma
 from kube_noob import rhacs_engine as eng
 from kube_noob.containment import processes, runtime, sensors
+from kube_noob.sanitize import many
 
 Obj = dict[str, Any]
 LEVELS = ("info", "low", "medium", "high", "critical")
@@ -773,7 +774,7 @@ def said(x: Obj) -> str:
         "silent": f"SILENT the log of {x.get('log')} has had nothing for {x.get('for')} seconds",
         "back": f"the log of {x.get('log')} goes on after {x.get('after')} seconds",
         "away": f"NOT WATCHED from {x.get('from')} to {x.get('to')}: look at that time with posture investigate",
-        "end": f"ended: {x.get('incidents')} incidents, and {x.get('odd')} odd things, in "
+        "end": f"ended: {many(x.get('incidents') or 0, 'incident')}, and {many(x.get('odd') or 0, 'odd thing')}, in "
         f"{x.get('processes')} programs and "
         f"{x.get('requests')} requests; {x.get('unread')} lines could not be read, {x.get('learning')} containers are "
         "still being learned",
@@ -936,7 +937,8 @@ def exit_code(r: Obj) -> int:
 
 def text(r: Obj, most: int = 40) -> str:
     one = sanitize.one_line
-    out = [f"{len(r['incidents'])} incidents in {r['programs']} programs and {r['requests']} requests"]
+    what = f"{many(r['programs'], 'program')} and {many(r['requests'], 'request')}"
+    out = [f"{many(len(r['incidents']), 'incident')} in {what}"]
     for i in r["incidents"]:
         where = f"{i['namespace']}/{i['pod']}" if i["namespace"] else i["pod"]
         out += ["", f"{i['level'].upper()} {i['id']} {where}, {i['opened']} to {i['last']}"]

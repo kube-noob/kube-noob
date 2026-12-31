@@ -409,6 +409,7 @@ Where it is applied (found in the code):
 - `kube_noob/hook_proof.py` `_call` calls `sanitize.loads_bounded`
 - `kube_noob/hook_proof.py` `_message` calls `sanitize.one_line`
 - `kube_noob/hook_proof.py` `_read` calls `sanitize.loads_bounded`
+- `kube_noob/image_gate.py` `text` calls `sanitize.many`
 - `kube_noob/image_gate.py` `text` calls `sanitize.one_line`
 - `kube_noob/insight.py` `_json` calls `sanitize.json_nesting_ok`
 - `kube_noob/insight.py` `insight` calls `sanitize.replace_surrogates`
@@ -511,6 +512,7 @@ Where it is applied (found in the code):
 - `kube_noob/vuln/osv.py` `Data.about` calls `sanitize.loads_bounded`
 - `kube_noob/vuln/osv.py` `Data.open` calls `sanitize.loads_bounded`
 - `kube_noob/vuln/osv.py` `build` calls `sanitize.loads_bounded`
+- `kube_noob/vuln/rebuild.py` `text` calls `sanitize.many`
 - `kube_noob/vuln/rebuild.py` `text` calls `sanitize.one_line`
 - `kube_noob/vuln/reports.py` `_s` calls `sanitize.visible_squeezed`
 - `kube_noob/vuln/reports.py` `parse` calls `sanitize.loads_bounded`

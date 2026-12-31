@@ -528,19 +528,22 @@ def text(r: Obj, most: int = 15) -> str:
     c = r["count"]
     out = [
         f"The API server {'refuses' if r['action'] == 'deny' else 'warns about'}: {'; '.join(r['refuses'])}",
-        f"{c['deny']} images are refused, {c['exempt']} are let through until a day, {c['ok']} have "
+        f"{sanitize.many(c['deny'], 'image is', 'images are')} refused, "
+        f"{sanitize.many(c['exempt'], 'is', 'are')} let through until a day, {c['ok']} have "
         "nothing against them" + (f", {c['unknown']} were not scanned whole" if c["unknown"] else ""),
     ]
     for v in [v for v in r["images"] if v["verdict"] != "ok"][:most]:
         until = f" until {v['until']} for {v['owner']} ({v['ticket']})" if v["verdict"] == "exempt" else ""
-        runs = f"; runs in {len(v['runsIn'])} containers, such as {v['runsIn'][0]}" if v["runsIn"] else ""
+        runs = (
+            f"; runs in {sanitize.many(len(v['runsIn']), 'container')}, such as {v['runsIn'][0]}" if v["runsIn"] else ""
+        )
         out.append(f"  {v['verdict']}{until}: {v['image']}: {v['why']}{runs}")
     if stops := r["couldNotStartAgain"]:
         then = f"They get {r['graceDays']} days where they have a digest." if r["graceDays"] else "See --grace."
-        out.append(f"{len(stops)} containers run and could not start again on another node. {then}")
+        out.append(f"{sanitize.many(len(stops), 'container')} could not start again on another node. {then}")
         out += [f"  {s['container']}: {s['why']}" for s in stops[:most]]
     if back := r["couldNotGoBackTo"]:
-        out.append(f"{len(back)} older revisions could not be rolled back to:")
+        out.append(f"{sanitize.many(len(back), 'older revision')} could not be rolled back to:")
         out += [f"  {s['container']}: {s['why']}" for s in back[:most]]
     out += [f"ended: {x}" for x in r["ended"]]
     out += [f"not determined: {x}" for x in r["notDetermined"]]
