@@ -316,6 +316,8 @@ class _Shelf:
     """The packages of one image, by the names a record can call them."""
 
     report: ScanReport
+    #: CVEs of Go code that no program of the image holds
+    left: set[str] = field(default_factory=set, init=False)
     exact: dict[tuple[str, str], list[Package]] = field(default_factory=dict)
     loose: dict[str, list[Package]] = field(default_factory=dict)
     repos: dict[str, list[Package]] = field(default_factory=dict)
@@ -467,7 +469,9 @@ def _by_meaning(shelf: _Shelf, entry: Obj, cve: str) -> Iterator[_Hit]:
 
 
 # Red Hat's own images: catalog.redhat.com is the collection, and the name is that of the repository.
-_IMAGE = re.compile(r"(?:(?P<host>[^/]+)/)?(?P<path>[^@]+?)(?::(?P<tag>[\w][\w.-]*))?(?:@sha256:[0-9a-f]+)?\Z")
+_IMAGE = re.compile(
+    r"(?:(?P<host>localhost|[^/]*[.:][^/]*)/)?(?P<path>[^@]+?)(?::(?P<tag>[\w][\w.-]*))?(?:@sha256:[0-9a-f]+)?\Z"
+)
 _BUILD = re.compile(r"v?(\d+)\.(\d+)(?:\.[\w.]+)*-\w[\w.]*\Z")
 _HOSTS = ("registry.redhat.io", "registry.access.redhat.com", "registry.connect.redhat.com")
 
@@ -498,27 +502,48 @@ def _images(shelf: _Shelf, part: Obj) -> Iterator[_Hit]:
         yield _of_image(p, build, tag, entries, any(m["host"] in _HOSTS for m in mine))
 
 
+def _lines(entry: Obj) -> set[str]:
+    """The releases of a product, as in 4.16, that an entry is for."""
+    found = (re.search(r":(\d+\.\d+)(?::|\Z)", str(c)) for c in _list(entry.get("cpes")))
+    return {m[1] for m in found if m}
+
+
 def _of_image(p: Package, build: str, tag: str, entries: list[Obj], red_hats: bool) -> _Hit:
-    fixes = [
-        _s(v.get("version"), 200).lstrip("v")
-        for e in entries
-        for v in _ds(e.get("versions"))
-        if v.get("status") == "unaffected"
-    ]
-    if all(e.get("defaultStatus") == "unaffected" for e in entries):
+    def builds(rows: list[Obj]) -> list[str]:
+        told = (v for e in rows for v in _ds(e.get("versions")) if v.get("status") == "unaffected")
+        return [_s(v.get("version"), 200).lstrip("v") for v in told if v.get("version")]
+
+    def hurt(e: Obj) -> bool:
+        return e.get("defaultStatus") != "unaffected" or any(
+            v.get("status") == "affected" for v in _ds(e.get("versions"))
+        )
+
+    if not any(hurt(e) for e in entries):
         return _Hit(p, _NO, "Red Hat", "")
-    same = [f for f in fixes if _line(f) and _line(f) == _line(tag)]
-    said = (
-        f"Red Hat has the fix in {', '.join(sorted(same or fixes)[:4])}" if fixes else "Red Hat has no build with a fix"
-    )
+    line, fixes = _line(tag), builds([e for e in entries if hurt(e)])
+    said = "Red Hat has no build with a fix"
+    if fixes:
+        said = (
+            f"Red Hat has the fix in {', '.join(sorted([f for f in fixes if _line(f) == line and line] or fixes)[:4])}"
+        )
     if not red_hats:
         return _Hit(p, _OPEN, "Red Hat", f"an image of Red Hat has this name, and this is another registry; {said}")
-    if not fixes and any(e.get("defaultStatus") == "affected" for e in entries):
-        lines = {
-            m[1] for e in entries for c in _list(e.get("cpes")) if (m := re.search(r":(\d+\.\d+)(?::|\Z)", str(c)))
-        }
-        if not lines or _line(tag) in lines:
-            return _Hit(p, _YES, "Red Hat", said)
+    if not line:
+        return _Hit(p, _OPEN, "Red Hat", f"which build this is cannot be told from its name; {said}")
+    mine = [e for e in entries if not _lines(e) or line in _lines(e) or any(_line(f) == line for f in builds([e]))]
+    if not mine:
+        return _Hit(p, _OPEN, "Red Hat", f"Red Hat does not speak of the release {line}; {said}")
+    if not any(hurt(e) for e in mine):
+        return _Hit(p, _NO, "Red Hat", "")
+    if (
+        any(v.get("status") == "affected" for e in mine for v in _ds(e.get("versions")))
+        or len({e.get("defaultStatus") for e in mine}) > 1
+    ):
+        return _Hit(p, _OPEN, "Red Hat", f"Red Hat says more than one thing of the release {line}; {said}")
+    same = [f for f in builds(mine) if _line(f) == line]
+    if not builds(mine):
+        sure = any(e.get("defaultStatus") == "affected" for e in mine)
+        return _Hit(p, _YES if sure else _OPEN, "Red Hat", said)
     if not build or not same:
         return _Hit(p, _OPEN, "Red Hat", f"which build this is cannot be told from its name; {said}")
     orders = [compare("rpm", build, f) for f in same]
@@ -693,7 +718,10 @@ def hits(shelf: _Shelf, cve: str, doc: Obj) -> list[_Hit]:
             continue
         new: list[_Hit] = []
         if known := _named(e):
-            new = list(_exact(shelf, known, e)) if _in_a_program(shelf, known, e) else []
+            new = list(_exact(shelf, known, e))
+            if new and not _in_a_program(shelf, known, e):
+                shelf.left |= {cve} if any(h.answer != _NO for h in new) else set()
+                new = []
         else:
             repo, part = _repository(e, links)
             new = [h for p in shelf.repos.get(repo, []) if repo and (h := _of_module(repo, part, p, e))]
@@ -895,8 +923,8 @@ def euvd_ids(lines: Iterable[str]) -> dict[str, list[str]]:
             re.findall(r"CVE-\d{4}-\d{4,19}", line[:10_000]),
             re.findall(r"EUVD-\d{4}-\d{1,19}", line[:10_000]),
         )
-        if len(set(ours)) == 1 and len(set(theirs)) == 1:
-            out.setdefault(ours[0], []).append(theirs[0])
+        if len(set(ours)) == 1 and len(set(theirs)) == 1 and theirs[0] not in out.setdefault(ours[0], []):
+            out[ours[0]].append(theirs[0])
     return out
 
 
@@ -1024,6 +1052,7 @@ def report(
             "alreadyListed": known,
             "withoutName": nameless,
             "withoutDate": undated,
+            "notInAnyProgram": sum(len(s.left) for s in shelves),
             "ratedByNobody": sum(not e["ratings"] for e in early),
             "ratedDifferently": sum(bool(e["dispute"]) for e in early),
         },
@@ -1097,10 +1126,11 @@ def _lead(r: Obj) -> list[str]:
     by: dict[str, list[float]] = {}
     for a in r["ahead"]:
         for s in a["scanners"]:
-            if s["hadItAfterHours"] is not None and s["notYetAfterHours"] is not None:
+            missed = s["notYetAfterHours"]
+            if s["hadItAfterHours"] is not None and missed is not None and missed >= a["toldHereAfterHours"]:
                 by.setdefault(s["scanner"], []).append(s["hadItAfterHours"] - a["toldHereAfterHours"])
     return [
-        f"{tool} had {len(late)} of them later than this said so, by {median(late):.0f} hours in the middle"
+        f"{len(late)} of them were told here first, and {tool} had them at most {median(late):.0f} hours later (median)"
         for tool, all_ in sorted(by.items())
         if (late := [x for x in all_ if x > 0])
     ]
@@ -1128,6 +1158,8 @@ def text(r: Obj, most: int = 5) -> str:
         out += [f"    {w['cve']} in {w['image']}" for w in r["withdrawn"]]
     if s["withoutName"]:
         out.append(f"note: {s['withoutName']} records do not name what they are about, and nothing could be looked for")
+    if s["notInAnyProgram"]:
+        out.append(f"note: {s['notInAnyProgram']} CVEs of Go code are left out: no program here holds it")
     out += [f"not determined: {x}" for x in r["notDetermined"]]
     out += [f"note: {x}" for x in r["limits"]]
     return "\n".join(" " * (len(x) - len(x.lstrip(" "))) + sanitize.one_line(x.lstrip(" ")) for x in out)

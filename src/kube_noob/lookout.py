@@ -78,7 +78,7 @@ class Usual:
         if path is None or not path.exists():
             return cls(learn)
         try:
-            doc = json.loads(path.read_text(encoding="utf-8"))
+            doc = sanitize.loads_bounded(path.read_text(encoding="utf-8"))
             held: dict[str, Obj] = {
                 str(k): {"from": str(v["from"]), "programs": dict(v["programs"])} for k, v in doc["usual"].items()
             }
@@ -646,7 +646,7 @@ def verify(path: Path) -> tuple[int, str]:
     chain, n, over = "0" * 64, 0, False
     for text in path.read_text(encoding="utf-8").splitlines():
         try:
-            row = json.loads(text)
+            row = sanitize.loads_bounded(text)
             if over:
                 return n, "something was written after its end"
             if "end" in row:

@@ -297,6 +297,7 @@ def _marks(names: Iterable[bytes]) -> Iterator[str]:
         yield mark(package, parts[0])
         if len(parts) > 1:
             yield mark(package, f"{parts[0]}.{parts[1]}")
+            yield mark(package, parts[1])  # some write a method without its type
 
 
 def _packages(data: bytes) -> tuple[list[str], list[str]] | None:
@@ -459,7 +460,7 @@ def collect(fs: Any, owner: Callable[[str], str]) -> Languages:
         raw = fs.kept.get(path)
         if not raw or not raw.startswith(b'{"p"') or reader(path) is None:
             continue
-        held = json.loads(raw)
+        held = sanitize.loads_bounded(raw)
         if by := owner(path):
             out.owned[path] = by
         layer = fs.layer_of.get(path, 0)

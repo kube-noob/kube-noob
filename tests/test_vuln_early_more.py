@@ -163,9 +163,12 @@ def test_another_fix_teaches_nothing(tmp_path: Path, capsys: pytest.CaptureFixtu
     assert run(tmp_path, capsys, report, said)["names"] == []
 
 
+ENTRY: Obj = {"published": "x", "told": "2026-12-30T12:00:00Z", "severity": "", "answer": "", "where": []}
 REST = '"names": [], "last": ""}'
 BROKEN = ["", "[]", "{}", f'{{"format": 2, "cves": {{}}, {REST}', f'{{"format": 1, "cves": {{"x": 1}}, {REST}']
 BROKEN += [f'{{"format": 1, "cves": {{"CVE-2026-1000": {{}}}}, {REST}']
+BAD = {**ENTRY, "scanners": {"trivy": {"with": 5}}}
+BROKEN += [json.dumps({"format": 1, "cves": {"CVE-2026-1000": BAD}, "names": [], "last": ""})]
 BROKEN += ['{"format": 1, "cves": {}, "names": [["a"]], "last": ""}']
 
 
@@ -204,7 +207,9 @@ def test_who_rates_it_otherwise_and_on_which_question(tmp_path: Path, capsys: py
 
 
 def test_the_european_id_stands_beside_it(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    (tmp_path / "euvd.csv").write_text(f"euvd_id,cve_id\nEUVD-2026-7,{CVE}\nEUVD-2026-8,CVE-2026-1001\n")
+    (tmp_path / "euvd.csv").write_text(
+        f"euvd_id,cve_id\nEUVD-2026-7,{CVE}\nEUVD-2026-7,{CVE}\nEUVD-2026-8,CVE-2026-1001\n"
+    )
     more = ("--euvd", str(tmp_path / "euvd.csv"))
     _, r = ask(tmp_path, capsys, sbom("pkg:npm/wsx@8.16.0"), named(), more=more)
     assert r["early"][0]["ids"] == ["GCVE-0-2026-1000", "EUVD-2026-7"]
@@ -326,6 +331,67 @@ def test_a_build_for_an_older_minor_release_is_held_to_that_releases_fix() -> No
         d = vex.decide(Package("ssl", version, "rpm"), fixes)
         return "has it" if d.drop else d.state
 
-    assert [said(f"3.0.7-{v}") for v in ("16.el9_2.7", "16.el9_2.6", "28.el9_4", "27.el9_4", "20.el9")] == [
-        "has it", "fixed", "has it", "fixed", "fixed",
+    asked = ("16.el9_2.7", "16.el9_2.6", "28.el9_4", "27.el9_4", "20.el9", "30.el9_5", "40.el9_3")
+    assert [said(f"3.0.7-{v}") for v in asked] == [
+        "has it", "fixed", "has it", "fixed", "fixed", "has it", "fixed",
     ]  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    ("name", "held"),
+    [
+        ("Framer.ReadFrame", True), ("(*Framer).ReadFrame", True), ("*Framer.ReadFrame", True), ("ReadFrame", True),
+        ("Framer::ReadFrame", True), ("http2.Framer.ReadFrame()", True),
+        ("golang.org/x/net/http2.Framer.ReadFrame", True),
+        ("ConfigureServer()", True), ("http2.ConfigureServer", True), ("any function that parses", True),
+        ("Framer.WriteData", False), ("http2.Other", False), ("(*Framer).WriteData", False),
+    ],
+)  # fmt: skip
+def test_a_function_is_known_however_a_record_writes_it(name: str, held: bool) -> None:
+    from kube_noob.build import lang
+    from kube_noob.vuln import scan
+
+    names = [b"golang.org/x/net/http2.(*Framer).ReadFrame", b"golang.org/x/net/http2.ConfigureServer"]
+    has = lang.Languages(holds={"a": frozenset({"golang.org/x/net/http2"})}, calls={"a": frozenset(lang._marks(names))})
+    for package in ("golang.org/x/net/http2", "golang.org/x/net/http2/"):
+        assert scan.reached(has, ["a"], package, [name]) is held
+
+
+def test_a_release_that_red_hat_calls_unaffected_is_not_taken_for_the_next(tmp_path: Path) -> None:
+    def entry(line: str, status: str, *versions: Obj) -> Obj:
+        return {"packageName": "openshift4/ose-cli", "defaultStatus": status, "versions": list(versions),
+                "collectionURL": "https://catalog.redhat.com/software/containers/",
+                "cpes": [f"cpe:/a:redhat:openshift:{line}::el9"]}  # fmt: skip
+
+    def said(image_: str, *entries: Obj) -> str:
+        shelf = early._Shelf.of(early.ScanReport("pods", early.ImageInfo(names=[image_]), [], [], sbom=False))
+        return next((h.answer for h in early._images(shelf, {"affected": list(entries)})), "none")
+
+    image_ = "registry.redhat.io/openshift4/ose-cli:v4.{}.0-202501010000.p0.g1.assembly.stream.el9"
+    two = (entry("4.16", "unaffected"), entry("4.17", "affected"))
+    assert [said(image_.format(n), *two) for n in (15, 16, 17)] == ["open", "clean", "affected"]
+    ranged = entry("4.16", "unaffected", {"version": "0", "lessThan": "v4.16.0-2099", "status": "affected"})
+    assert said(image_.format(16), ranged) == "open"
+    assert said("openshift4/ose-cli:v4.17.0-2025", two[1]) == "open", "a name without a registry"
+    fixed = entry("4.17", "affected", {"version": "v4.17.0-202506010000.p0.g2.el9", "status": "unaffected"})
+    assert [said(image_.format(17).replace("2025", y), fixed) for y in ("2025", "2026")] == ["affected", "clean"]
+
+
+def test_what_is_still_there_is_not_told_as_gone() -> None:
+    book = ledger.Ledger()
+    a, b = look("2026-12-30T12:00:00+00:00"), look("2026-12-30T12:00:00+00:00", version="2")
+    for hour in ("12", "13"):
+        got = tell(book, f"2026-12-30T{hour}:00:00+00:00", [a, b], {CVE: entry()})
+        assert got["since"]["gone"] == [], "two reports of one image, each of a part of it"
+    row = {"image": "x", "package": "openshift4/ose-cli", "installed": "v4", "ecosystem": "image"}
+    whole = ledger.Image("x", "trivy", None, frozenset(), frozenset(), True)
+    got = tell(ledger.Ledger(), "2026-12-30T12:00:00+00:00", [whole], {CVE: {**entry(), "where": [row]}})
+    assert got["since"]["gone"] == [] and [n["cve"] for n in got["since"]["new"]] == [CVE]
+
+
+def test_a_report_from_before_the_cve_is_no_sign_that_the_scanner_was_late() -> None:
+    book = ledger.Ledger()
+    tell(book, "2026-12-30T12:00:00+00:00", [look("2026-12-23T12:00:00+00:00")], {CVE: entry()})
+    got = tell(book, "2027-01-06T12:00:00+00:00", [look("2027-01-06T10:00:00+00:00", CVE)], {})
+    assert got["ahead"][0]["scanners"] == [{"scanner": "trivy", "notYetAfterHours": None, "hadItAfterHours": 168.0}]
+    assert early._lead(got) == []

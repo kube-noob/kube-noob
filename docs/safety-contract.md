@@ -315,6 +315,7 @@ Where it is applied (found in the code):
 - `kube_noob/build/analytics.py` `load_history` calls `sanitize.loads_bounded`
 - `kube_noob/build/containerfile.py` `audit` calls `sanitize.loads_bounded`
 - `kube_noob/build/lang.py` `_json` calls `sanitize.loads_bounded`
+- `kube_noob/build/lang.py` `collect` calls `sanitize.loads_bounded`
 - `kube_noob/cli.py` `_VisibleStream.__init__` calls `sanitize.CommandGuard`
 - `kube_noob/cli.py` `_VisibleStream.workflow_command` calls `sanitize.visible_lines`
 - `kube_noob/cli.py` `_VisibleStream.write` calls `sanitize.visible_lines`
@@ -429,7 +430,9 @@ Where it is applied (found in the code):
 - `kube_noob/learn/mechanism_html.py` `_text` calls `sanitize.one_line`
 - `kube_noob/learn/mechanism_html.py` `_whole` calls `sanitize.one_line`
 - `kube_noob/lookout.py` `Engine.process_line` calls `sanitize.loads_bounded`
+- `kube_noob/lookout.py` `Usual.open` calls `sanitize.loads_bounded`
 - `kube_noob/lookout.py` `_time_of` calls `sanitize.loads_bounded`
+- `kube_noob/lookout.py` `verify` calls `sanitize.loads_bounded`
 - `kube_noob/memory/importers.py` `parse` calls `sanitize.loads_bounded`
 - `kube_noob/memory/model.py` `Command._one_clean_line` calls `sanitize.has_invisible`
 - `kube_noob/memory/replay.py` `load_labels` calls `sanitize.safe_load_bounded`
@@ -505,6 +508,8 @@ Where it is applied (found in the code):
 - `kube_noob/vuln/layers.py` `text` calls `sanitize.one_line`
 - `kube_noob/vuln/ledger.py` `Ledger.open` calls `sanitize.loads_bounded`
 - `kube_noob/vuln/names.py` `read` calls `sanitize.has_invisible`
+- `kube_noob/vuln/osv.py` `Data.about` calls `sanitize.loads_bounded`
+- `kube_noob/vuln/osv.py` `Data.open` calls `sanitize.loads_bounded`
 - `kube_noob/vuln/osv.py` `build` calls `sanitize.loads_bounded`
 - `kube_noob/vuln/rebuild.py` `text` calls `sanitize.one_line`
 - `kube_noob/vuln/reports.py` `_s` calls `sanitize.visible_squeezed`

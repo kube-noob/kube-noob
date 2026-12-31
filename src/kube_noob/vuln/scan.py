@@ -480,15 +480,33 @@ def _once(hits: list[Hit]) -> list[Hit]:
     return out
 
 
+_NAME = re.compile(r"\w+(?:\.\w+)?\Z")
+
+
+def _spelled(package: str, function: str) -> list[str]:
+    """The ways to read how a record writes a function: Framer.ReadFrame, (*Framer).ReadFrame, http2.ConfigureServer(),
+    with the whole path in front. None of them when it is no name."""
+    text = re.sub(r"\(\s*\*?\s*(\w+)\s*\)", r"\1", function.strip().removesuffix("()")).replace("::", ".").lstrip("*")
+    text = text.rpartition("/")[2]
+    ways = [text]
+    if text.startswith(f"{package.rpartition('/')[2]}."):
+        ways.append(text.partition(".")[2])
+    return [w for w in ways if _NAME.match(w)]
+
+
 def reached(held: lang.Languages, paths: Iterable[str], package: str, functions: Sequence[str]) -> bool:
     """Whether one of the Go programs holds the package, and one of the functions where they are named."""
+    package = package.rstrip("/")
     low = osv.plain("golang", package)
+    ways = [_spelled(package, f) for f in functions]
+    # A name that cannot be read can be any function.
+    names = [w for way in ways for w in way] if all(ways) else []
     for path in paths:
         packages, calls = held.holds.get(path), held.calls.get(path)
         if packages is None:
             return True
         if any(osv.plain("golang", x) == low for x in packages) and (
-            not functions or calls is None or any(lang.mark(package, f) in calls for f in functions)
+            not names or calls is None or any(lang.mark(package, f) in calls for f in names)
         ):
             return True
     return False

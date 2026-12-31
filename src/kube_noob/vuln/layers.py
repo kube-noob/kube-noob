@@ -114,6 +114,8 @@ class Image:
     uneven: bool = False
     #: (package, version) -> where it lies, for those of which the report says it
     files: dict[tuple[str, str], list[str]] = field(default_factory=dict)
+    #: The kinds of packages that the report has results for: os-pkgs, lang-pkgs. None where it does not say
+    classes: set[str] | None = None
 
 
 def _history(entries: Iterable[tuple[str, bool]], shas: list[frozenset[str]], gaps: list[str]) -> list[Layer]:
@@ -195,6 +197,7 @@ def _trivy(doc: Obj) -> Image:
     for layer in layers:
         layer.size = next((sizes[d] for d in layer.digests if d in sizes), None)
     image = Image(_s(doc.get("ArtifactName"), 300) or "an image without a name", layers, _nowhere(), gaps=gaps)
+    image.classes = {_s(res.get("Class"), 40) for res in _dicts(doc.get("Results")) if res.get("Packages")}
     for res in _dicts(doc.get("Results")):
         target = _s(res.get("Target"), 200)
         for p in _dicts(res.get("Packages")):

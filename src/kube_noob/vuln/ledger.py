@@ -95,7 +95,9 @@ def _whole(e: Obj) -> bool:
         and isinstance(e.get("where"), list)
         and all(isinstance(w, list) and len(w) == 3 and all(isinstance(x, str) for x in w) for w in e["where"])
         and isinstance(e.get("scanners"), dict)
-        and all(isinstance(s, dict) for s in e["scanners"].values())
+        and all(isinstance(s, dict) and all(moment(x) for x in s.values()) for s in e["scanners"].values())
+        and all(isinstance(e.get(k, ""), str) for k in ("redHatKnew", "withdrawn"))
+        and moment(e["told"]) is not None
     )
 
 
@@ -119,12 +121,16 @@ def update(
     ``entries``: CVE -> its data, with ``where`` as rows of image, package and version, whether a scanner has it or not.
     """
     images = list(images)
-    by = {i.label: i for i in images}
+    by: dict[str, Image] = {}
+    for i in images:  # two reports of one image, each of a part of it
+        old_ = by.get(i.label)
+        packages = i.packages | (old_.packages if old_ else frozenset())
+        by[i.label] = Image(i.label, i.tool, i.made, i.cves, packages, i.whole and (old_ is None or old_.whole))
     gone_ = set(withdrawn)
     fresh: set[str] = set()
     since: Obj = {"last": ledger.last or None, "new": [], "rated": [], "gone": [], "listed": [], "withdrawn": []}
     for cve, e in sorted(entries.items()):
-        where = sorted([w["image"], w["package"], w["installed"]] for w in e["where"])
+        where = sorted([w["image"], w["package"], w["installed"]] for w in e["where"] if w.get("ecosystem") != "image")
         old = ledger.cves.get(cve)
         if old is None:
             old = {"published": e["published"], "redHatKnew": e["reportedToRedHat"] or "", "told": _z(now),
@@ -165,7 +171,7 @@ def update(
                     seen["with"] = at
                 elif at < seen["with"]:
                     seen["with"] = at
-            elif at > seen.get("without", "") and not seen.get("with"):
+            elif at > max(seen.get("without", ""), e["published"][:19] + "Z") and not seen.get("with"):
                 seen["without"] = at
     ledger.last = _z(now)
     return {"since": since, "ahead": ahead(ledger)}

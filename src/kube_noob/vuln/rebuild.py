@@ -37,6 +37,9 @@ def report(images: Sequence[layers.Image], old: layers.Image, new: layers.Image)
     if not any(x.packages for x in [*new.layers, new.nowhere]):
         gaps.append(f"{new.name}: its report lists no package, so nothing can be said to be gone")
     after = _holes(new)
+    has = {p for x in [*new.layers, new.nowhere] for p in x.packages}
+    if (a := [x.digests for x in old.layers if x.digests]) and a == [x.digests for x in new.layers if x.digests]:
+        gaps.append(f"{new.name} has the layers of {old.name}: it is no new base")
     builds: list[Obj] = []
     others: list[Obj] = []
     for image in images:
@@ -46,7 +49,23 @@ def report(images: Sequence[layers.Image], old: layers.Image, new: layers.Image)
             continue
         gaps += _blind(image)
         before = _holes(image, layers.BASE)
-        gone = [_row(h) for k, h in before.items() if k not in after]
+        gone, unsure = [], []
+        for k, h in before.items():
+            if k in after:
+                continue
+            kind = "lang-pkgs" if h["path"] else "os-pkgs"
+            if (h["package"], h["installed"]) in has:
+                unsure.append(
+                    {**_row(h), "why": "the new base has the same version of it, and its report does not list it"}
+                )
+            elif new.classes is not None and kind not in new.classes:
+                unsure.append({**_row(h), "why": "the report of the new base has no packages of this kind"})
+            else:
+                gone.append(_row(h))
+        if unsure:
+            gaps.append(
+                f"{image.name}: {len(unsure)} holes may be gone or not, such as {unsure[0]['cve']}: {unsure[0]['why']}"
+            )
         stay = [_row(h) for k, h in before.items() if k in after]
         fresh = [_row(h) for k, h in after.items() if k not in before]
         mine = _holes(image, layers.YOURS)
@@ -57,6 +76,7 @@ def report(images: Sequence[layers.Image], old: layers.Image, new: layers.Image)
                 "image": image.name,
                 "gone": gone,
                 "stay": stay,
+                "unsure": unsure,
                 "new": fresh,
                 "yours": len(mine),
                 "worth": layers._counts(gone),

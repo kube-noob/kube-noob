@@ -24,8 +24,9 @@ def hole(cve: str, layer: str, package: str = "ssl", severity: str = "HIGH") -> 
             "Severity": severity, "Layer": {"DiffID": layer}}  # fmt: skip
 
 
-def scan(at: Path, *holes: Obj, layers: tuple[str, ...] = (BASE_LAYER, OUR_LAYER), name: str = "shop:1") -> str:
-    packages = [{"Name": "ssl", "Version": "1", "Layer": {"DiffID": layers[0]}},
+def scan(at: Path, *holes: Obj, layers: tuple[str, ...] = (BASE_LAYER, OUR_LAYER), name: str = "shop:1",
+         ssl: str = "1") -> str:  # fmt: skip
+    packages = [{"Name": "ssl", "Version": ssl, "Layer": {"DiffID": layers[0]}},
                 {"Name": "app", "Version": "1.0.0", "FilePath": "usr/bin/app", "Layer": {"DiffID": layers[-1]},
                  "Identifier": {"PURL": "pkg:npm/app@1.0.0"}}]  # fmt: skip
     doc = {
@@ -145,7 +146,13 @@ def test_a_value_stays_a_value_in_a_rule() -> None:
 
 def test_which_builds_to_start(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     old = scan(tmp_path / "old.json", hole("CVE-2026-1", BASE_LAYER), layers=(BASE_LAYER,), name="base:1")
-    new = scan(tmp_path / "new.json", hole("CVE-2026-1009", OTHER), layers=(OTHER,), name="base:2")
+    new = scan(
+        tmp_path / "new.json",
+        {**hole("CVE-2026-1009", OTHER), "InstalledVersion": "2"},
+        layers=(OTHER,),
+        name="base:2",
+        ssl="2",
+    )
     ours = scan(
         tmp_path / "ours.json",
         hole("CVE-2026-1001", BASE_LAYER),
@@ -187,3 +194,23 @@ def test_a_rule_finds_every_pod_of_a_workload_and_the_next_one() -> None:
              "controller-revision-hash": "db-1", "rollouts-pod-template-hash": "6c",
              "zone": str(i % 2)} for i in range(3)]  # fmt: skip
     assert act._common(pods) == {"app": "db"}
+
+
+def test_a_hole_is_not_gone_while_the_new_base_has_the_same_version(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    old = scan(tmp_path / "old.json", layers=(BASE_LAYER,), name="base:1")
+    same = scan(tmp_path / "new.json", layers=(OTHER,), name="base:2")
+    ours = scan(tmp_path / "ours.json", hole("CVE-2026-1001", BASE_LAYER))
+    code, r = run(capsys, "rebuild", "-r", ours, "--old", old, "--new", same)
+    assert code == 5 and r["builds"][0]["gone"] == [] and "same version" in r["builds"][0]["unsure"][0]["why"]
+    doc = json.loads(Path(same).read_text())
+    doc["Results"][0] |= {
+        "Class": "os-pkgs",
+        "Packages": [{"Name": "musl", "Version": "1", "Layer": {"DiffID": OTHER}}],
+    }
+    Path(same).write_text(json.dumps(doc))
+    code, r = run(capsys, "rebuild", "-r", ours, "--old", old, "--new", same)
+    assert code == 5 and "of this kind" in r["builds"][0]["unsure"][0]["why"]
+    code, r = run(capsys, "rebuild", "-r", ours, "--old", old, "--new", old)
+    assert code == 5 and "it is no new base" in " ".join(r["notDetermined"])

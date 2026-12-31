@@ -392,7 +392,14 @@ def same_line(installed: str, builds: Iterable[str]) -> list[str]:
 
 
 def _installed_has_fix(installed: str, fixed: list[str]) -> bool:
-    fixed = ([] if _MODULAR.search(installed) else same_line(installed, fixed)) or fixed
+    same = [] if _MODULAR.search(installed) else same_line(installed, fixed)
+    mine = _LINE.search(installed)
+    if not same and mine and mine[2]:
+        # A higher number of an older minor release says nothing: its builds are counted apart.
+        later = [m for f in fixed if (m := _LINE.search(f)) and m[2] and m[1] == mine[1] and int(m[2]) > int(mine[2])]
+        if later:
+            return False
+    fixed = same or fixed
     try:
         return all(rpmver.compare_evr(installed, f) >= 0 for f in fixed)
     except ValueError:

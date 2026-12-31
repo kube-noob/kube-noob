@@ -312,7 +312,7 @@ class Data:
             raise OsvError(f"{path}: no such file. `kube-noob vuln db` makes it from advisories in the OSV format")
         try:
             db = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
-            about = json.loads(db.execute("SELECT value FROM meta WHERE key='about'").fetchone()[0])
+            about = sanitize.loads_bounded(db.execute("SELECT value FROM meta WHERE key='about'").fetchone()[0])
             if about["format"] != FORMAT:
                 raise OsvError(f"{path.name}: made by another version of kube-noob. Make it again with `vuln db`")
             return cls(path, dict(about["ecosystems"]), dict(about["newest"]), int(about["unread"]), db)
@@ -337,7 +337,7 @@ class Data:
                 if eco not in wanted or (ident, eco, entry) in seen:
                     continue
                 seen.add((ident, eco, entry))
-                b, e = json.loads(about), json.loads(entry)
+                b, e = sanitize.loads_bounded(about), sanitize.loads_bounded(entry)
                 if b["withdrawn"]:
                     continue
                 yield Advisory(
