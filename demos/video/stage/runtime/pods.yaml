@@ -1,0 +1,67 @@
+apiVersion: v1
+kind: List
+items:
+- apiVersion: v1
+  kind: Pod
+  metadata:
+    name: web-7d9f8b6c5d-x2k4q
+    namespace: shop
+    labels:
+      app: web
+    creationTimestamp: '2026-12-31T21:06:33Z'
+    ownerReferences:
+    - apiVersion: apps/v1
+      kind: ReplicaSet
+      name: web-7d9f8b6c5d
+      uid: '0'
+      controller: true
+  spec:
+    nodeName: worker-1
+    containers:
+    - name: c
+      image: registry.example.com/shop/web@sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1
+  status:
+    phase: Running
+    podIP: 10.42.0.11
+    startTime: '2026-12-31T21:06:33Z'
+    containerStatuses:
+    - name: c
+      ready: true
+      containerID: containerd://d02a476e2397a4b86f350573ae28cf145a168594654bd75e30420de5ad69b720
+      image: registry.example.com/shop/web@sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1
+      imageID: registry.example.com/shop/web@sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1
+      state:
+        running:
+          startedAt: '2026-12-31T21:06:33Z'
+- apiVersion: v1
+  kind: Pod
+  metadata:
+    name: redis-0
+    namespace: shop
+    labels:
+      app: redis
+    creationTimestamp: '2026-12-31T21:06:33Z'
+    ownerReferences:
+    - apiVersion: apps/v1
+      kind: StatefulSet
+      name: redis
+      uid: '0'
+      controller: true
+  spec:
+    nodeName: worker-1
+    containers:
+    - name: c
+      image: registry.example.com/shop/redis@sha256:b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2
+  status:
+    phase: Running
+    podIP: 10.42.0.12
+    startTime: '2026-12-31T21:06:33Z'
+    containerStatuses:
+    - name: c
+      ready: true
+      containerID: containerd://c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3
+      image: registry.example.com/shop/redis@sha256:b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2
+      imageID: registry.example.com/shop/redis@sha256:b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2
+      state:
+        running:
+          startedAt: '2026-12-31T21:06:33Z'

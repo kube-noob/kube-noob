@@ -252,6 +252,7 @@ def build(paths: Iterable[Path], target: Path) -> Obj:
                 "unread": len(unread)}  # fmt: skip
         db.execute("INSERT INTO meta VALUES('about', ?)", (json.dumps(said),))
         db.execute("CREATE INDEX by_name ON affected(kind, name)")
+        db.execute("CREATE INDEX by_id ON affected(id)")
         db.commit()
     fresh.replace(target)
     return {**said, "file": str(target), "unreadFiles": unread[:20], "otherEcosystems": skipped}
@@ -353,6 +354,26 @@ class Data:
         row = self._db.execute("SELECT 1 FROM affected WHERE kind=? AND name=? LIMIT 1", (kind, plain(kind, name)))
         return row.fetchone() is not None or (kind == "golang" and bool(self.inside(name)))
 
+    def rated(self, cves: Iterable[str]) -> dict[str, tuple[str, float | None, str]]:
+        """How severe other advisories call these CVEs at worst, and which one says so: a distribution often rates
+        nothing itself. One pass over all of them, since the file has no list by CVE."""
+        wanted, best = set(cves), dict[str, tuple[str, float | None, str]]()
+        if self._db is None or not wanted:
+            return best
+        for ident, about in self._db.execute("SELECT id, body FROM advisory ORDER BY id"):
+            if wanted.isdisjoint(_CVE.findall(about)):
+                continue
+            b = sanitize.loads_bounded(about)
+            if b["withdrawn"]:
+                continue
+            for (entry,) in self._db.execute("SELECT body FROM affected WHERE id=?", (ident,)):
+                e = sanitize.loads_bounded(entry)
+                for cve in wanted.intersection(b["cves"]):
+                    old = best.get(cve, ("unknown", None, ""))
+                    if SEVERITY_RANK.get(e["severity"], 0) > SEVERITY_RANK[old[0]]:
+                        best[cve] = e["severity"], e["score"], ident
+        return best
+
     def inside(self, name: str) -> list[str]:
         """The names below a Go module that advisories use: a package in it, or another module."""
         low = plain("golang", name)
@@ -367,6 +388,9 @@ class Data:
         if self._db is not None:
             self._db.close()
             self._db = None
+
+
+_CVE = re.compile(r"CVE-\d{4}-\d{4,19}")
 
 
 def worst(severities: Iterable[str]) -> str:

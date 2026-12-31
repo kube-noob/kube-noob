@@ -1728,6 +1728,10 @@ kube-noob vuln scan web.tar --db osv.db -o web.json --format text
 
 - The report that `-o` writes is in Trivy's format, so `vuln layers`, `vuln verdict`, `vuln coverage`, `policy images`
   and other tools read it.
+- `--sarif scan.sarif` writes it for GitHub code scanning and `--cyclonedx sbom.json` as an SBOM with its holes. What was
+  not looked at is in both: a page without findings is no clean image.
+- Where the distribution gives a hole no severity, the highest that another advisory gives the same CVE is taken, and
+  that advisory is named.
 - A folder with advisories of your own in OSV's format is read like the others. Nothing of it leaves the machine.
 - Exit 5 where the answer is not whole: the file has no advisories for the image's system, a program could not be read,
   or the data are older than `--max-age` (7 days). For Go take OSV's own archive: GitHub's has no advisories for Go's

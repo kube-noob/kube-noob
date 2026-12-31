@@ -2020,7 +2020,7 @@ def _vuln_scan(a: argparse.Namespace, fmt: str) -> int:
     from datetime import UTC, datetime, timedelta
 
     from kube_noob.build.oci import LayoutError
-    from kube_noob.vuln import kev, osv, scan
+    from kube_noob.vuln import exports, kev, osv, scan
 
     now = datetime.now(UTC)
     try:
@@ -2035,13 +2035,18 @@ def _vuln_scan(a: argparse.Namespace, fmt: str) -> int:
             data.close()
     except (osv.OsvError, scan.ScanError, LayoutError, kev.KevError, OSError) as exc:
         raise ConfigError(str(exc)) from exc
-    if a.output:
-        for n, r in enumerate(results):
-            base = Path(a.output)
+
+    def write(at: Path, what: dict[str, Any]) -> None:
+        at.write_text(_j.dumps(what, indent=1, sort_keys=False) + "\n", encoding="utf-8")
+        print(f"wrote {at}", file=sys.stderr)
+
+    for wanted, made in ((a.output, scan.trivy), (a.cyclonedx, lambda r, t: exports.cyclonedx(r, __version__, t))):
+        for n, r in enumerate(results if wanted else ()):
+            base = Path(wanted)
             tail = r.image.fs.platform.replace("/", "-") or str(n + 1)
-            at = base if len(results) == 1 else base.with_name(f"{base.stem}-{tail}{base.suffix}")
-            at.write_text(_j.dumps(scan.trivy(r, now), indent=1, sort_keys=False) + "\n", encoding="utf-8")
-            print(f"wrote {at}", file=sys.stderr)
+            write(base if len(results) == 1 else base.with_name(f"{base.stem}-{tail}{base.suffix}"), made(r, now))
+    if a.sarif:
+        write(Path(a.sarif), exports.sarif(results, __version__, a.fail_on))
     told = scan.report(results, data, a.fail_on)
     _tprint(scan.text(told)) if a.format == "text" else _emit(told, fmt)
     return scan.exit_code(told)
@@ -4075,6 +4080,10 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
     vs.add_argument("image", help="a folder with an OCI layout, or a .tar that holds one")
     vs.add_argument("--db", required=True, help="the file that `kube-noob vuln db` made")
     vs.add_argument("-o", "--output", default=None, help="also write the scan as a Trivy report, for other commands")
+    vs.add_argument("--sarif", default=None, metavar="FILE", help="also write it for code scanning (SARIF 2.1.0)")
+    vs.add_argument(
+        "--cyclonedx", default=None, metavar="FILE", help="also write the packages and their holes as an SBOM (1.6)"
+    )
     vs.add_argument("--name", default="", help="what to call the image (registry.example.com/shop:1.4)")
     vs.add_argument("--platform", default=None, help="only this one of several (linux/amd64)")
     vs.add_argument("--kev", default=None, help="CISA's catalogue of holes used in attacks (JSON)")

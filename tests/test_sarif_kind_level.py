@@ -376,7 +376,8 @@ def test_every_sarif_producer_is_one_these_tests_run() -> None:
         for p in src.rglob("*.py")
         if re.search(r'"version":\s*"2\.1\.0"', p.read_text(encoding="utf-8"))
     )
-    assert writers == ["containment/export.py", "gate.py"], writers
+    # vuln/exports.py is held to the same rule in tests/test_vuln_exports.py
+    assert writers == ["containment/export.py", "gate.py", "vuln/exports.py"], writers
 
 
 # -- rt26: each finding, at the call site ------------------------------------------------------------------------

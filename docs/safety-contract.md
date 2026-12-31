@@ -511,6 +511,7 @@ Where it is applied (found in the code):
 - `kube_noob/vuln/names.py` `read` calls `sanitize.has_invisible`
 - `kube_noob/vuln/osv.py` `Data.about` calls `sanitize.loads_bounded`
 - `kube_noob/vuln/osv.py` `Data.open` calls `sanitize.loads_bounded`
+- `kube_noob/vuln/osv.py` `Data.rated` calls `sanitize.loads_bounded`
 - `kube_noob/vuln/osv.py` `build` calls `sanitize.loads_bounded`
 - `kube_noob/vuln/rebuild.py` `text` calls `sanitize.many`
 - `kube_noob/vuln/rebuild.py` `text` calls `sanitize.one_line`

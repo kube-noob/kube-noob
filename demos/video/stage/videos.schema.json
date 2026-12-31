@@ -100,6 +100,8 @@
             "peers",
             "evidence",
             "shell",
+            "wire",
+            "tally",
             "cta",
             "end"
           ]
@@ -204,6 +206,23 @@
               ]
             }
           }
+        },
+        "runtime": {
+          "description": "For a wire or tally scene: the board of the runtime video, which ../facts.py fills from the commands run on stage/runtime/.",
+          "enum": [
+            "wire",
+            "tally"
+          ]
+        },
+        "limits": {
+          "description": "For an explain scene: the rows are limits, so they get a dash and no tick.",
+          "const": true
+        },
+        "pace": {
+          "description": "How fast this scene is spoken against the voice itself (1.0).",
+          "type": "number",
+          "minimum": 0.85,
+          "maximum": 1.15
         }
       },
       "dependentRequired": {
@@ -407,6 +426,67 @@
                 "enum": [
                   "files",
                   "sequence"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "wire"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "required": [
+              "runtime"
+            ],
+            "properties": {
+              "runtime": {
+                "const": "wire"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "tally"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "required": [
+              "runtime"
+            ],
+            "properties": {
+              "runtime": {
+                "const": "tally"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "runtime"
+            ]
+          },
+          "then": {
+            "properties": {
+              "kind": {
+                "enum": [
+                  "wire",
+                  "tally"
                 ]
               }
             }

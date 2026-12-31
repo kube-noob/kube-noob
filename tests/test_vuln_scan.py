@@ -546,3 +546,21 @@ def test_a_file_that_is_made_to_take_long_does_not() -> None:
     good = go("", ["a.b/c.F"])
     assert lang._packages(head * (lang._TABLES - 1) + good) is not None
     assert lang._packages(head * (lang._TABLES + 1) + good) is None, "not known, and so nothing is left out"
+
+
+def test_a_severity_that_the_distribution_does_not_give_is_taken_from_who_gives_one(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    layout = image(tmp_path / "i", dpkg(SSL) | {"usr/lib/libssl.so.3": ELF})
+    deb = adv("DEBIAN-CVE-2024-1001", "Debian:12", "openssl", *FIXED, upstream=["CVE-2024-1001"])
+    ghsa = adv("GHSA-aaaa-bbbb-cccc", "PyPI", "other", ("introduced", "0"), aliases=["CVE-2024-1001"],
+               severity=[{"type": "CVSS_V3", "score": LOUD}])  # fmt: skip
+    gone = adv("GHSA-dddd-eeee-ffff", "PyPI", "other", ("introduced", "0"), aliases=["CVE-2024-1001"],
+               severity=[{"type": "CVSS_V3", "score": LOUD}], withdrawn=NOW)  # fmt: skip
+    _, r = ask(tmp_path, capsys, layout, deb, ghsa)
+    (f,) = r["findings"]
+    assert (f["severity"], f["severityFrom"]) == ("critical", "GHSA-aaaa-bbbb-cccc") and "highest" in " ".join(
+        r["notes"]
+    )
+    code, r = ask(tmp_path, capsys, layout, deb, gone)
+    assert (r["findings"][0]["severity"], r["findings"][0]["severityFrom"], code) == ("unknown", None, 1)

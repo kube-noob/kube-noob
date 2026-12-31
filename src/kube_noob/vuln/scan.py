@@ -396,6 +396,7 @@ class Hit:
     severity: str
     score: float | None
     exploited: bool = False
+    rated: str = ""  # the advisory of somebody else that the severity is from
 
     @property
     def id(self) -> str:
@@ -671,6 +672,15 @@ def judge(
             continue
         hits += got
         unsure += open_
+    other = data.rated(h.cve for h in hits if h.severity == "unknown" and h.cve)
+    for h in hits:
+        if h.severity == "unknown" and h.cve in other:
+            h.severity, h.score, h.rated = other[h.cve]
+    if borrowed := sum(bool(h.rated) for h in hits):
+        image.notes.append(
+            f"{borrowed} have no severity from who made the package: theirs is the highest that another advisory "
+            "gives the same CVE, and is named beside it"
+        )
     if absent:
         image.notes.append(
             f"{absent} advisories are left out: they are about Go packages or functions that no program here holds, "
@@ -826,8 +836,15 @@ def _hit(result: Result, h: Hit) -> Obj:
     }
 
 
+def over(h: Hit, fail_on: str) -> bool:
+    """Whether a hole makes the scan exit 1. One that nobody rated is not a low one."""
+    return fail_on != "never" and (
+        h.exploited or SEVERITY_RANK[h.severity] >= SEVERITY_RANK[fail_on] or h.severity == "unknown"
+    )
+
+
 def report(results: Sequence[Result], data: osv.Data, fail_on: str = "high") -> Obj:
-    floor = SEVERITY_RANK.get(fail_on, 99)
+
     images = []
     for r in results:
         count = {s: sum(h.severity == s for h in r.hits) for s in SEVERITY_RANK}
@@ -842,12 +859,7 @@ def report(results: Sequence[Result], data: osv.Data, fail_on: str = "high") -> 
                 "count": {k: v for k, v in count.items() if v},
                 "exploited": sum(h.exploited for h in r.hits),
                 "fixable": sum(bool(h.fix) for h in r.hits),
-                # An unknown severity is not a low one.
-                "over": sum(
-                    h.exploited or SEVERITY_RANK[h.severity] >= floor or h.severity == "unknown" for h in r.hits
-                )
-                if fail_on != "never"
-                else 0,
+                "over": sum(over(h, fail_on) for h in r.hits),
                 "findings": [_said(h) for h in r.hits],
                 "notDetermined": r.gaps,
                 "accepted": r.accepted,
@@ -868,6 +880,7 @@ def _said(h: Hit) -> Obj:
         "id": h.id,
         "advisories": [a.id for a in h.advisories],
         "severity": h.severity,
+        "severityFrom": h.rated or None,
         "score": h.score,
         "exploited": h.exploited,
         "package": h.row.name,
@@ -898,9 +911,8 @@ def text(r: Obj, most: int = 20) -> str:
             fix = f"fixed in {f['fixedIn']}" if f["fixedIn"] else "no fix"
             use = ", used in attacks" if f["exploited"] else ""
             at = f", /{f['where'][0]}" if f["where"] else ""
-            out.append(
-                f"  {f['severity']}: {f['id']} {f['package']} {f['installed']}, {fix}{use} (layer {f['layer']}{at})"
-            )
+            rated = f"{f['severity']} by {f['severityFrom']}" if f["severityFrom"] else f["severity"]
+            out.append(f"  {rated}: {f['id']} {f['package']} {f['installed']}, {fix}{use} (layer {f['layer']}{at})")
         if len(i["findings"]) > most:
             out.append(f"  and {len(i['findings']) - most} more, which -o or --format json has")
         out += [f"  not determined: {g}" for g in i["notDetermined"]]

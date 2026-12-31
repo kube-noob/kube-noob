@@ -1,0 +1,41 @@
+kube-noob-node-threads	1
+node	kernel/hostname	worker-1
+process	32631	/kubepods/podweb-7d9f8b6c5d-x2k4q/d02a476e2397a4b86f350573ae28cf145a168594654bd75e30420de5ad69b720
+exe	/bin/busybox
+status	Name	httpd
+status	State	S (sleeping)
+status	PPid	1
+status	TracerPid	0
+status	Uid	0 0 0 0
+status	NSpid	32631 1
+status	Threads	1
+status	CapEff	0000000020000420
+status	NoNewPrivs	1
+status	Seccomp	0
+map	00401000-005a9000	r-xp	1542754	0	/bin/busybox
+map	7f9d75955000-7f9d75957000	r-xp	0	0	[vdso]
+map	ffffffffff600000-ffffffffff601000	--xp	0	0	[vsyscall]
+maps	300
+thread	32631	0	0000000020000420	0	1	0x469dd4	httpd
+rings	0
+end	32631
+process	32666	/kubepods/podweb-7d9f8b6c5d-x2k4q/d02a476e2397a4b86f350573ae28cf145a168594654bd75e30420de5ad69b720
+exe	/memfd:cache (deleted)
+status	Name	memfd:cache
+status	State	S (sleeping)
+status	PPid	32631
+status	TracerPid	0
+status	Uid	0 0 0 0
+status	NSpid	32666 23
+status	Threads	1
+status	CapEff	0000000020000420
+status	NoNewPrivs	1
+status	Seccomp	0
+map	00401000-00480000	r-xp	1050	0	/memfd:cache (deleted)
+map	7f2588cf8000-7f2588cfa000	r-xp	0	0	[vdso]
+map	ffffffffff600000-ffffffffff601000	--xp	0	0	[vsyscall]
+maps	300
+thread	32666	0	0000000020000420	0	1	0x414b94	memfd:cache
+rings	0
+end	32666
+done	2

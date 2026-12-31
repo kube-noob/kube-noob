@@ -315,6 +315,27 @@ html, body { margin: 0; width: 1920px; height: 1080px; overflow: hidden; backgro
   background: rgba(var(--kn-navy-night-rgb), .6); border: 1.5px solid rgba(var(--hc), .5); }
 .kb .badge .l { font: 500 22px/1.3 var(--sans); color: var(--kn-ink-soft); }
 .kb .badge .vc { margin-top: 12px; }
+/* the runtime video's boards: a policy and what went past it, and a threat model held to what was seen */
+.kb .node { position: absolute; top: 250px; width: 400px; height: 190px; border-radius: 22px; padding: 30px 26px; background: rgba(var(--kn-navy-night-rgb), .7); border: 2px solid rgba(var(--kn-sky-rgb), .5); }
+.kb .node .n { font: 700 34px/1.2 var(--sans); color: var(--kn-ink); }
+.kb .node .p { margin-top: 12px; font: 500 21px/1.35 var(--mono); color: var(--kn-muted); overflow-wrap: anywhere; }
+.kb .gatew { position: absolute; left: 842px; top: 178px; width: 16px; height: 330px; border-radius: 8px; background: rgba(var(--hc), .9); box-shadow: 0 0 34px rgba(var(--hc), .55); }
+.kb .rule { position: absolute; left: 600px; top: 88px; width: 500px; text-align: center; }
+.kb .rule .n { font: 600 24px var(--mono); color: var(--kn-ink); }
+.kb .rule .p { margin-top: 6px; font: 500 23px var(--sans); color: var(--kn-ink-soft); }
+.kb .lineup { position: absolute; left: 480px; top: 343px; width: 740px; height: 4px; background: rgba(var(--kn-sky-rgb), .25); }
+.kb .dotp { position: absolute; top: 345px; width: 26px; height: 26px; margin: -13px 0 0 -13px; border-radius: 7px; background: rgb(var(--hc)); box-shadow: 0 0 22px rgba(var(--hc), .8); }
+.kb .pw { position: absolute; top: 262px; width: 250px; margin-left: -125px; text-align: center; font: 700 24px var(--mono); color: var(--kn-ink); border-radius: 12px; padding: 12px 0; background: rgba(var(--kn-danger-rgb), .28); border: 2px solid rgba(var(--kn-danger-rgb), .9); }
+.kb .say { position: absolute; left: 60px; right: 60px; display: flex; align-items: center; gap: 22px; border-radius: 16px; padding: 18px 26px; font: 600 28px/1.3 var(--sans); color: var(--kn-ink); background: rgba(var(--hc), .13); border: 1.5px solid rgba(var(--hc), .7); }
+.kb .cnt { position: absolute; top: 84px; width: 380px; display: flex; align-items: center; gap: 18px; }
+.kb .cnt .big { font: 700 74px/1 var(--sans); color: rgb(var(--hc)); min-width: 48px; }
+.kb .cnt .u { font: 600 27px/1.2 var(--sans); color: var(--kn-ink); }
+.kb .tile { position: absolute; width: 222px; height: 196px; border-radius: 16px; padding: 18px 16px; background: rgba(var(--hc), .1); border: 1.5px solid rgba(var(--hc), .55); }
+.kb .tile .i { font: 700 24px var(--mono); color: rgb(var(--hc)); }
+.kb .tile .o { margin-top: 10px; font: 500 20px/1.3 var(--sans); color: var(--kn-muted); }
+.kb .tile .o b { display: block; font: 700 27px/1.25 var(--sans); color: var(--kn-ink); }
+.kb.long .head { font-size: 20px; }
+.kb .tile .w { position: absolute; left: 16px; bottom: 16px; font: 600 21px var(--sans); color: var(--kn-ink); }
 .kb .seq { position: absolute; left: 40px; top: 80px; font: 700 32px var(--sans); color: var(--kn-ink); }
 .kb .seq b { color: var(--kn-warning); font-weight: 700; }
 .kb .rail { position: absolute; left: 230px; top: 214px; width: 1240px; height: 6px; border-radius: 3px; background: rgba(var(--kn-sky-rgb), .16); }
@@ -879,6 +900,28 @@ function buildEvidence(b, i) {
     after: e.querySelectorAll('.flip .vc')[1], taken: [...e.querySelectorAll('.taken .row')], exit: e.querySelector('.exit'),
     note: e.querySelector('.note') };
 }
+function buildWire(b, i) {
+  const pod = r => { const [ns, rest] = r.split('/'); return [rest.split(/[-:]/)[0], `${ns}/${rest}`]; };
+  const [a, ap] = pod(b.from), [z, zp] = pod(b.to);
+  const e = reg('kb' + i, el($('front'), `<div class="kb">${kbHead({ ...b, verdict: 'not-contained' }, true)}
+    <div class="rule"><div class="n">${S(b.policy)}</div><div class="p"></div></div>
+    <div class="lineup"></div><div class="gatew"></div>
+    <div class="node" style="left:80px"><div class="n">${S(a)}</div><div class="p">${S(ap)}</div></div>
+    <div class="node" style="left:1220px"><div class="n">${S(z)}</div><div class="p">${S(zp)}</div></div>
+    ${[0, 1, 2, 3].map(() => '<div class="dotp"></div>').join('')}<div class="pw">AUTH ●●●●●●●●</div>
+    <div class="say not-contained" style="top:548px"><span class="vc">critical</span><span>${S(b.denied)}</span></div>
+    <div class="say not-contained" style="top:644px"><span class="vc">high</span><span>${S(b.secret)}</span></div></div>`));
+  return { e, wall: e.querySelector('.gatew'), rule: e.querySelector('.rule'), dots: [...e.querySelectorAll('.dotp')], pw: e.querySelector('.pw'),
+    says: [...e.querySelectorAll('.say')], exit: e.querySelector('.exit'), nodes: [...e.querySelectorAll('.node')] };
+}
+const TALLY = { happened: 'not-contained', contradicted: 'not-contained', 'not looked at': 'undetermined', 'a setting': 'pend', shown: 'undetermined', watched: 'pend' };
+function buildTally(b, i) {
+  const e = reg('kb' + i, el($('front'), `<div class="kb long">${kbHead({ ...b, verdict: 'not-contained' }, true)}
+    ${b.counts.map(([w, n], k) => `<div class="cnt ${TALLY[w]}" style="left:${60 + k * 405}px"><div class="big">${S(n)}</div><div class="u">${S(w === 'contradicted' ? 'went past a control' : w)}</div></div>`).join('')}
+    ${b.rows.map((r, k) => `<div class="tile pend" style="left:${44 + (k % 7) * 232}px;top:${206 + Math.floor(k / 7) * 214}px"><div class="i">${S(r.id)}</div><div class="o"><b>${S(r.of.split('/').pop())}</b>${r.of.includes('/') ? S(r.of.split('/')[0]) : 'application'}</div><div class="w">${S(r.word)}</div></div>`).join('')}
+    <div class="note" style="top:656px"></div></div>`));
+  return { e, cnt: [...e.querySelectorAll('.cnt')], tiles: [...e.querySelectorAll('.tile')], note: e.querySelector('.note'), exit: e.querySelector('.exit') };
+}
 const fadeUp = (n, p, dy = 16) => { n.style.opacity = p; n.style.transform = `translateY(${(1 - p) * dy}px)`; };
 function kbIn(e, L) { e.style.display = ''; const u = easeOut(clamp(L / 0.5)); e.style.opacity = u; e.style.transform = `translateY(${(1 - u) * 28}px)`; }
 
@@ -902,7 +945,7 @@ function caption(sc, L) {
 const DEFAULT_POS = { alarm: 'center', dust: 'center', arrive: 'center', split: 'center', install: 'lower',
   pod: 'top', loopback: 'top', lock: 'top', sidecarTerm: 'lower', gauge: 'lower', pullback: 'lower',
   desk: 'lower', beam: 'top', mcpTerm: 'lower', explain: 'lower', local: 'top', cta: 'lower', hops: 'top', shell: 'lower',
-  lanes: 'top', peers: 'top', evidence: 'top' };
+  lanes: 'top', peers: 'top', evidence: 'top', wire: 'top', tally: 'top' };
 const CAP_AT = { arrive: 2.5 };
 function endcard(L, dur) {
   const e = $('endcard'); e.style.display = '';
@@ -1168,14 +1211,16 @@ const KINDS = {
     an.style.left = '330px'; an.style.width = '1260px'; an.style.top = `${lerp(120, 40, u)}px`; an.style.opacity = u;
     if (!an.dataset.built) {
       an.innerHTML = `<div class="hdr">${esc(sc.answer[0])}</div>` + sc.answer.slice(1).map(a =>
-        `<div class="row"><div class="ck"><svg viewBox="0 0 26 26"><path d="M5 14 l5 6 l11 -14" fill="none" stroke="${KN.tokens.colors.navy}" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/></svg></div><div>${esc(a)}</div></div>`).join('') + '<div style="height:24px"></div>';
+        `<div class="row"><div class="ck"><svg viewBox="0 0 26 26"><path d="${sc.limits ? 'M6 13 H20' : 'M5 14 l5 6 l11 -14'}" fill="none" stroke="${KN.tokens.colors.navy}" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/></svg></div><div>${esc(a)}</div></div>`).join('') + '<div style="height:24px"></div>';
       an.dataset.built = '1';
     }
     an.querySelectorAll('.row').forEach((r, i) => {
       const p = clamp((L - (1.6 + i * 1.3)) / 0.35);
       const ck = r.querySelector('.ck');
-      ck.style.borderColor = p > 0 ? K.green : KN.tokens.colors.muted;
-      ck.style.background = p > 0 ? `rgba(${K.greenRgb}, ${0.3 + 0.7 * p})` : 'transparent'; // a navy tick on brand green
+      // A limit gets a dash on amber: a green tick would say that it is done.
+      const lit = sc.limits ? KN.tokens.colors.warning : K.green;
+      ck.style.borderColor = p > 0 ? lit : KN.tokens.colors.muted;
+      ck.style.background = p > 0 ? (sc.limits ? lit : `rgba(${K.greenRgb}, ${0.3 + 0.7 * p})`) : 'transparent'; // a navy tick on brand green
       ck.firstElementChild.style.opacity = p;
       ck.firstElementChild.style.transform = `scale(${back(p)})`;
       r.style.opacity = 0.45 + 0.55 * sstep(1.2 + i * 1.3, 1.6 + i * 1.3, L);
@@ -1310,6 +1355,57 @@ const KINDS = {
     K.exit.style.opacity = sstep(fa, fa + 0.3, L);
     fadeUp(K.note, sstep(dur * 0.78, dur * 0.78 + 0.5, L));
   },
+  // A policy that says no, and the packets of the same connection. First what is written, then what was sent.
+  wire(L, dur, sc, T) {
+    room(T, { color: TEAL.join(','), floor: false });
+    drawCubes(T, { color: TEAL.join(','), op: 0.25 });
+    const K = sc._k, seen = dur * 0.44, pass = dur * 0.7;
+    kbIn(K.e, L);
+    K.nodes.forEach((n, k) => fadeUp(n, sstep(0.3 + k * 0.25, 0.8 + k * 0.25, L)));
+    fadeUp(K.rule, sstep(1.0, 1.5, L));
+    const through = L >= seen;
+    K.wall.className = 'gatew ' + (through ? 'not-contained' : 'contained');
+    K.wall.style.opacity = sstep(1.0, 1.5, L) * (through ? 0.35 + 0.25 * Math.sin(T * 5) ** 2 : 1);
+    K.rule.querySelector('.p').textContent = through ? 'what the packets show' : 'only the api may come in';
+    K.dots.forEach((d, k) => {
+      const v = ((L - 1.8) / 2.2 + k / 4) % 1;
+      const reach = through ? 1 : 0.47;
+      const p = through ? v : (v < 0.75 ? v / 0.75 : 1 - (v - 0.75));
+      d.className = 'dotp ' + (through ? 'not-contained' : 'pend');
+      d.style.left = lerp(500, 1210, clamp(p) * reach) + 'px';
+      d.style.opacity = L < 1.8 ? 0 : through ? Math.min(1, v * 8, (1 - v) * 8) : v > 0.75 ? 1 - (v - 0.75) * 4 : 1;
+    });
+    const w = clamp((L - pass) / 3.2);
+    K.pw.style.left = lerp(560, 1140, easeIO(w)) + 'px';
+    K.pw.style.opacity = L < pass ? 0 : Math.min(1, w * 8, (1 - w) * 6);
+    fadeUp(K.says[0], sstep(seen + 1.2, seen + 1.7, L));
+    fadeUp(K.says[1], sstep(pass + 1.0, pass + 1.5, L));
+    K.exit.style.opacity = sstep(seen + 1.2, seen + 1.6, L);
+  },
+  // Every threat of the model as a tile. They light up as the voice names them: happened, went past, not looked at.
+  tally(L, dur, sc, T) {
+    room(T, { color: TEAL.join(','), floor: false });
+    drawCubes(T, { color: TEAL.join(','), op: 0.25 });
+    const K = sc._k, b = sc.board;
+    kbIn(K.e, L);
+    const at = { happened: 0.33, contradicted: 0.44, 'not looked at': 0.6 };
+    const when = w => dur * (at[w] ?? 0.72);
+    K.tiles.forEach((t, k) => {
+      const w = b.rows[k].word, lit = L >= when(w) + (k % 4) * 0.12;
+      fadeUp(t, sstep(0.5 + k * 0.09, 0.9 + k * 0.09, L) * (lit && w === 'a setting' ? 0.55 : 1));
+      t.className = 'tile ' + (lit ? TALLY[w] : 'pend');
+      t.querySelector('.w').style.opacity = lit ? 1 : 0;
+    });
+    b.counts.forEach(([w], k) => {
+      const p = clamp((L - when(w)) / 0.35);
+      K.cnt[k].style.opacity = p; K.cnt[k].style.transform = `scale(${0.85 + 0.15 * back(p)})`; K.cnt[k].style.transformOrigin = '0 50%';
+    });
+    const now = ['not looked at', 'contradicted', 'happened'].find(w => L >= when(w));
+    const row = now && b.rows.filter(r => r.word === now).pop();
+    K.note.textContent = row ? `${row.id}  ${row.title}` : '';
+    K.note.style.opacity = row ? sstep(when(now), when(now) + 0.4, L) : 0;
+    K.exit.style.opacity = sstep(when('happened'), when('happened') + 0.4, L);
+  },
   // A command run in your own terminal, and what it printed (the containment video). Not mcpTerm, whose title is the
   // Claude plugin, nor install, whose rocket gives a thumbs up: a verdict that a pod is not contained gets neither.
   // The terminal is as tall as its lines once they wrap, so the command at the top never scrolls out of the frame.
@@ -1328,7 +1424,7 @@ const KINDS = {
     drawCubes(T, { color: TEAL.join(','), op: 0.6 });
     deskBase(T, { op: 0.25 });
     const u = easeOut(clamp(L / 0.5));
-    drawTerm(TERM, { x: 300, y: 250, w: 1240, h: 330, ...GREEN, lines: sc.term, sched: sc._s, local: L, fs: 28, op: u, solid: true, title: 'Claude Code' });
+    drawTerm(TERM, { x: 300, y: 250, w: 1240, h: 330, ...GREEN, lines: sc.term, sched: sc._s, local: L, fs: 28, op: u, solid: true, title: TL.video === 'mcp' ? 'Claude Code' : 'you@laptop: ~' });
     const th = easeOut(clamp((L - 0.6) / 0.6));
     const R = [lerp(HANDS.restR[0], HANDS.thumbR[0], th), lerp(HANDS.restR[1], HANDS.thumbR[1], th)];
     drawRocket(ROCKET, { x: 1700, y: 700 + Math.sin(T * 1.6) * 6, sc: 0.72, t: T, right: R, thumb: th > 0.6, flame: 0.8 });
@@ -1375,7 +1471,7 @@ async function init() {
   const pay = TL.scenes.find(s => s.kind === 'payoff');
   if (pay) buildPayoff(pay.payoff);
   TL.scenes.forEach((sc, i) => { if (sc.kind === 'hops') sc._h = buildHops(sc.hops, i); });
-  const BOARDS = { lanes: buildLanes, peers: buildPeers, evidence: buildEvidence };
+  const BOARDS = { lanes: buildLanes, peers: buildPeers, evidence: buildEvidence, wire: buildWire, tally: buildTally };
   TL.scenes.forEach((sc, i) => { if (BOARDS[sc.kind]) sc._k = BOARDS[sc.kind](sc.board, i); });
   for (const s of TL.scenes) if (s.term) {
     const typedEnd = s.kind === 'install' ? s.dur * 0.62 : s.dur * 0.72;
