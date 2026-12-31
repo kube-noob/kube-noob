@@ -254,6 +254,9 @@ predicate, so a gap can neither hide in a format nor read as a pass (G272, seven
 - `policy images` (CLI) reads reports and writes manifests; it applies nothing. `kube_noob.image_gate` decides here and
   writes the answers down, and the policy in the API server only looks them up, by digest. Trust boundary: whoever may
   change the ConfigMap or the policy in the cluster.
+- `posture lookout` and `posture investigate` (CLI) share one engine, `kube_noob.lookout`, that reads Tetragon's export
+  and the audit log and calls nothing. Trust boundary: whoever can write into a pod chooses the names and arguments of
+  his programs, and what a client says of itself in a request is not believed. `kube_noob.follow` reads the files.
 - `vuln act` and `vuln rebuild` (CLI) read files and write rules; they apply nothing. `kube_noob.vuln.act` asks `early`,
   `layers` and `image_gate`, and `kube_noob.vuln.rebuild` compares two base images by their layers.
 - `vuln early` (CLI) reads files only: records of the CVE List from an archive, a folder or single files, one after

@@ -4113,8 +4113,8 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         "rebuild",
         help="A new base image is out: which of your images to build again, and what each gains",
         description="Tells by the layers which images were built on the old base image, and says for each which holes "
-        "a build on the new one takes away, which stay and which it brings, the most worthwhile first. Reads reports of "
-        "Trivy, of `vuln scan` or of RHACS. Exit 0 nothing is gained, 1 a build is worth starting, 5 not determined. "
+        "a build on the new one takes away, which stay and which it brings, the most worthwhile first. Reads reports "
+        "of Trivy, `vuln scan` or RHACS. Exit 0 nothing is gained, 1 a build is worth starting, 5 not determined. "
         "Example: kube-noob vuln rebuild -r web.json -r api.json --old ubi-9.4.json --new ubi-9.5.json --format text",
     )
     vb.add_argument("-r", "--report", action="append", required=True, help="the report of one of your images; repeat")
@@ -5698,6 +5698,55 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
     pin.add_argument(
         "--accept", action="append", default=[], metavar="KEY", help="an incident that is fine, as the report prints it"
     )
+    plo = posub.add_parser(
+        "lookout",
+        help="Tell of an attack while it happens, from Tetragon's export and the audit log, as one incident",
+        description="Reads both logs as they grow and makes one incident of what belongs together: who came into the "
+        "pod, what ran, and what the pod's token did afterwards. It learns what each container runs (--learn hours, "
+        "kept in --state) and tells of what is new, asks RHACS's policies and kube-noob's own rules, keeps the lines "
+        "of an incident before the pod is gone (--keep), and says when a log is silent, was cut or was not watched. "
+        "It kills nothing. --manifest prints what runs it on each node. Exit codes when it ends: 0 nothing, 1 an "
+        "incident, 5 not determined. Example: kube-noob posture lookout --events /var/run/cilium/tetragon/tetragon.log "
+        "--state state.json --keep evidence/",
+    )
+    plo.add_argument("--events", default=None, metavar="FILE", help="Tetragon's export on this node, or '-'")
+    plo.add_argument("--audit-log", default=None, metavar="FILE", help="the API server's audit log, or '-'")
+    plo.add_argument("--state", default=None, metavar="FILE", help="where to keep what is usual, over a restart")
+    plo.add_argument("--learn", type=int, default=24, metavar="HOURS", help="how long a new container is learned (24)")
+    plo.add_argument(
+        "--silence", type=int, default=300, metavar="SECONDS", help="tell of a log that is silent for so long"
+    )
+    plo.add_argument("--manifest", action="store_true", help="print the DaemonSets that run this, and do nothing else")
+    plo.add_argument("--image", default="ghcr.io/kube-noob/kube-noob:latest", help="the image in --manifest")
+    piv = posub.add_parser(
+        "investigate",
+        help="What happened in a pod, from logs that were kept: who came in, what ran, what the token did",
+        description="Puts Tetragon's export and the API server's audit log into one order of time and tells each "
+        "incident: how somebody came in and who, what was started, what the pod's own token did at the API server, "
+        "which lines show it, and which questions these logs cannot answer. --keep writes the lines with a chain of "
+        "sums, and --verify checks them later. Exit codes: 0 nothing found, 1 an incident, 5 not determined. Example: "
+        "kube-noob posture investigate --events tetragon.log --audit-log audit.log --pod shop/web-7d-x1",
+    )
+    piv.add_argument("--events", action="append", default=[], metavar="FILE", help="Tetragon's export; repeat, or '-'")
+    piv.add_argument("--audit-log", action="append", default=[], metavar="FILE", help="the audit log; repeat, or '-'")
+    piv.add_argument("--pod", default=None, metavar="NAMESPACE/POD", help="only this pod")
+    piv.add_argument("--after", default=None, metavar="TIME", help="leave out what was before")
+    piv.add_argument("--before", default=None, metavar="TIME", help="leave out what was after")
+    piv.add_argument("--learned", default=None, metavar="FILE", help="an earlier export: what is new since is told")
+    piv.add_argument(
+        "--verify", default=None, metavar="FILE", help="check the lines that --keep wrote, and nothing else"
+    )
+    for each in (plo, piv):
+        each.add_argument("--keep", default=None, metavar="FOLDER", help="keep the lines of each incident here")
+        each.add_argument("--rules", action="append", metavar="FILE", help="Sigma rules for the audit log; repeat")
+        each.add_argument(
+            "--policies", action="append", metavar="FILE", help="RHACS policies; repeat (default: its own)"
+        )
+        each.add_argument("--no-policies", action="store_true", help="ask no RHACS policy")
+        each.add_argument(
+            "--level", choices=["low", "medium", "high", "critical"], default="high" if each is plo else "medium",
+            help="the least that is told of (lookout: high, investigate: medium)",
+        )  # fmt: skip
     pdt = posub.add_parser(
         "detections",
         help="Whether your rules for the audit log fire on a real attack",
@@ -11619,6 +11668,96 @@ def _follow(a: argparse.Namespace, held: Any, given: dict[str, str], unused: set
     return follow.run(follower, source, ending)
 
 
+def _lookout_engine(a: argparse.Namespace, say: Any, learn: Any) -> Any:
+    from kube_noob import detections, lookout, rhacs_run
+    from kube_noob import rhacs_engine as eng
+    from kube_noob.yamlio import load_documents
+
+    files = [(n, load_documents(text)) for n, text in _yaml_files(a.rules)] if a.rules else [
+        ("rules.yml", load_documents(detections.own_rules()))]  # fmt: skip
+    raw = rhacs_run.raw_policies(_yaml_or_json_files(a.policies)) if a.policies else rhacs_run.bundled()
+    every = [] if a.no_policies else rhacs_run.read_policies(raw).held
+    held = [p for p in every if "RUNTIME" in p.stages and rhacs_run._source(p) == eng.PROCESS]
+    keep = Path(a.keep) if a.keep else None
+    if keep is not None:
+        keep.mkdir(parents=True, exist_ok=True)
+        keep.chmod(0o700)
+    state = Path(a.state) if getattr(a, "state", None) else None
+    return lookout.Engine(
+        say, rules=detections.rules(files, detections._Names({}))[0], policies=held,
+        usual=lookout.Usual.open(state, learn), keep=keep, least=a.level,
+    )  # fmt: skip
+
+
+def _posture_lookout(a: argparse.Namespace) -> int:
+    """`kube-noob posture lookout` (G703)."""
+    from datetime import UTC, datetime, timedelta
+
+    from kube_noob import follow, lookout
+    from kube_noob.yamlio import dump_documents
+
+    if not (a.events or a.audit_log):
+        raise ConfigError("give a log: Tetragon's export (--events), the API server's audit log (--audit-log), or both")
+    if a.manifest:
+        _write_document(dump_documents(lookout.manifests(a.image, a.events or "", a.audit_log or "")))
+        return 0
+    if not 0 <= a.learn <= 10_000 or not 0 <= a.silence <= 86_400:
+        raise ConfigError("--learn is a number of hours, and --silence one of seconds")
+    if a.events == a.audit_log == "-":
+        raise ConfigError("only one input can come from stdin")
+
+    def say(x: dict[str, Any]) -> None:
+        _write_document((json_document(x) if a.format == "json" else lookout.said(x)) + "\n")
+        sys.stdout.flush()
+
+    try:
+        engine = _lookout_engine(a, say, timedelta(hours=a.learn))
+        logs = {k: v for k, v in (("events", a.events), ("audit", a.audit_log)) if v}
+        sources = {k: follow.Source(v) for k, v in logs.items()}
+        ending = follow.Ending()
+        learning = engine.usual.learning(datetime.now(UTC))
+        say({"kind": "begin", "logs": ", ".join(logs.values()), "rules": len(engine.rules),
+             "policies": len(engine.policies), "usual": len(engine.usual.held) - learning,
+             "learning": learning})  # fmt: skip
+        return lookout.run(engine, sources, ending, silence=a.silence, state=Path(a.state) if a.state else None)
+    except (lookout.WatchError, OSError) as exc:
+        raise ConfigError(str(exc)) from exc
+
+
+def _posture_investigate(a: argparse.Namespace, fmt: str) -> int:
+    """`kube-noob posture investigate` (G704)."""
+    from datetime import timedelta
+
+    from kube_noob import lookout, rhacs_run
+
+    if a.verify:
+        n, wrong = lookout.verify(Path(a.verify))
+        _tprint(f"{n} lines are as they were written" + (f", and then {wrong}" if wrong else ""))
+        return 1 if wrong else 0
+    if not (a.events or a.audit_log):
+        raise ConfigError("give a log: Tetragon's export (--events), the API server's audit log (--audit-log), or both")
+    if [*a.events, *a.audit_log, a.learned].count("-") > 1:
+        raise ConfigError("only one input can come from stdin")
+    times = []
+    for flag, given in (("--after", a.after), ("--before", a.before)):
+        times.append(lookout._day(given) if given else None)
+        if given and times[-1] is None:
+            raise ConfigError(f"{flag}: give a time with its zone, such as 2026-12-31T14:00:00Z")
+    space, _, pod = a.pod.rpartition("/") if a.pod else ("", "", "")
+    engine = _lookout_engine(a, lambda _: None, timedelta(days=36_500))
+    if a.learned:
+        for p in rhacs_run.read_processes(_read(a.learned).splitlines()).known.values():
+            if p.pod and p.binary:
+                box = f"{p.namespace}/{engine._workload(p)}/{p.container}"
+                engine.usual.held.setdefault(box, {"from": "1900-01-01T00:00:00Z", "programs": {}})["programs"][
+                    p.binary
+                ] = 1
+    lines = [[x for f in files for x in _read(f).splitlines()] if files else None for files in (a.events, a.audit_log)]
+    told = lookout.investigate(engine, *lines, namespace=space, pod=pod, after=times[0], before=times[1])
+    _tprint(lookout.text(told)) if a.format == "text" else _emit(told, fmt)
+    return lookout.exit_code(told)
+
+
 def _posture_incidents(a: argparse.Namespace, fmt: str) -> int:
     """`kube-noob posture incidents` (G687)."""
     from kube_noob import detections, joined
@@ -11829,6 +11968,8 @@ def _posture(a: argparse.Namespace, s: Settings, fmt: str) -> int:
         "detections": _posture_detections,
         "queries": _posture_queries,
         "incidents": _posture_incidents,
+        "investigate": _posture_investigate,
+        "lookout": lambda a, _: _posture_lookout(a),
         "first-seen": _posture_first_seen,
         "left-behind": _posture_left_behind,
         "seccomp": _posture_seccomp,

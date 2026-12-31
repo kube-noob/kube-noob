@@ -2522,6 +2522,45 @@ It exits 0 when every attack is seen by a rule and every rule can fire, 1 when n
 `--log` it exits 0 when no rule fired and 1 when one did. The rules are read as the Sigma specification has it, and the tests
 hold that to the reference implementation, pySigma.
 
+### Tell us of an attack while it happens, without a page for every shell
+
+```bash
+kube-noob posture lookout --events /var/run/cilium/tetragon/tetragon.log --audit-log /var/log/kubernetes/audit/audit.log \
+  --state state.json --keep evidence/
+```
+
+```text
+2026-12-31T12:01:10Z HIGH cca8a6b23f shop/web-7d9f8b6c5d-x1abc, let in by mallory from 198.51.100.7
+    A command in a running container
+    somebody had a shell started in the container from outside
+    /tmp/x was started from a folder that anybody can write to
+    next: kube-noob respond web-7d9f8b6c5d-x1abc -n shop
+```
+
+- It needs Tetragon on the nodes (open source, one DaemonSet) for what runs in the pods, and the audit log for who did
+  it. One of the two is enough to begin with.
+- All that belongs to one pod is one incident. It is told once, and again when it gets worse. `--level medium` also tells
+  of a plain `kubectl exec`; without it those are counted at the end.
+- For `--learn` hours (24) it learns what each container runs. After that a program that never ran there is told. What
+  ran in an incident is not learned.
+- "SILENT", "LOST" and "NOT WATCHED" say that nothing is known of that time. That is no quiet night.
+- `kube-noob posture lookout --events ... --audit-log ... --manifest > lookout.yaml` prints two DaemonSets, one for each
+  node and one for the control plane. They read one log each, hold no token and can reach nothing. Your log collector
+  takes what they print. Since each sees one log, put both together afterwards with `posture investigate`.
+
+### Something happened in this pod: who came in, what did he do, and what do we not know?
+
+```bash
+kube-noob posture investigate --events tetragon.log --audit-log audit.log --pod shop/web-7d9f8b6c5d-x1abc \
+  --keep evidence/ --format text
+```
+
+It says who came in and with what, every program that was started, and what the pod's own token did at the API server
+afterwards. Then it lists what these logs cannot answer, such as what was sent out. `--learned last-week.log` also tells
+of programs that never ran there before. `kube-noob respond` then works out how to cut the pod off, and
+`posture left-behind` what the intruder made elsewhere. Hand on `evidence/` with the sum in the report:
+`kube-noob posture investigate --verify evidence/cca8a6b23f.jsonl` finds a line that was changed or taken out.
+
 ### Falco and Tetragon wrote twenty alerts. How many incidents is that?
 
 A sensor tells of processes. It does not know who had them started, so one intruder looks like twenty problems in four
