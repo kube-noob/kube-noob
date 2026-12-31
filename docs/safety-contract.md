@@ -314,6 +314,7 @@ Where it is applied (found in the code):
 - `kube_noob/audit/exceptions.py` `review` calls `sanitize.yaml_problem`
 - `kube_noob/build/analytics.py` `load_history` calls `sanitize.loads_bounded`
 - `kube_noob/build/containerfile.py` `audit` calls `sanitize.loads_bounded`
+- `kube_noob/build/lang.py` `_json` calls `sanitize.loads_bounded`
 - `kube_noob/cli.py` `_VisibleStream.__init__` calls `sanitize.CommandGuard`
 - `kube_noob/cli.py` `_VisibleStream.workflow_command` calls `sanitize.visible_lines`
 - `kube_noob/cli.py` `_VisibleStream.write` calls `sanitize.visible_lines`
@@ -407,6 +408,7 @@ Where it is applied (found in the code):
 - `kube_noob/hook_proof.py` `_call` calls `sanitize.loads_bounded`
 - `kube_noob/hook_proof.py` `_message` calls `sanitize.one_line`
 - `kube_noob/hook_proof.py` `_read` calls `sanitize.loads_bounded`
+- `kube_noob/image_gate.py` `text` calls `sanitize.one_line`
 - `kube_noob/insight.py` `_json` calls `sanitize.json_nesting_ok`
 - `kube_noob/insight.py` `insight` calls `sanitize.replace_surrogates`
 - `kube_noob/isolate.py` `_file` calls `sanitize.safe_load_all_bounded`
@@ -497,11 +499,13 @@ Where it is applied (found in the code):
 - `kube_noob/vuln/layers.py` `instruction` calls `sanitize.one_line`
 - `kube_noob/vuln/layers.py` `read` calls `sanitize.loads_bounded`
 - `kube_noob/vuln/layers.py` `text` calls `sanitize.one_line`
+- `kube_noob/vuln/osv.py` `build` calls `sanitize.loads_bounded`
 - `kube_noob/vuln/reports.py` `_s` calls `sanitize.visible_squeezed`
 - `kube_noob/vuln/reports.py` `parse` calls `sanitize.loads_bounded`
 - `kube_noob/vuln/sbom_diff.py` `read` calls `sanitize.loads_bounded`
 - `kube_noob/vuln/sbom_diff.py` `report` calls `sanitize.visible`
 - `kube_noob/vuln/sbom_diff.py` `report.side` calls `sanitize.visible`
+- `kube_noob/vuln/scan.py` `text` calls `sanitize.one_line`
 - `kube_noob/vuln/threat.py` `render_markdown` calls `sanitize.visible_lines`
 - `kube_noob/vuln/verdict.py` `load_grants` calls `sanitize.visible`
 - `kube_noob/vuln/verdict.py` `oddities` calls `sanitize.loads_bounded`

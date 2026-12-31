@@ -1714,6 +1714,53 @@ HIGH registry.example.com/web:1.4 has CVE-2026-1234
   into an older version, so an older version of one of its packages is not determined and no finding. Where a gem and a
   package of the distribution have one name, `--ecosystem gem` or `--ecosystem distribution` says which you mean.
 
+### Can we scan an image with nothing installed and nothing sent out?
+
+`vuln scan` reads the image as a folder or an archive (`docker save`, `skopeo copy`, `podman save`) and needs one file
+of advisories. OSV publishes them for free and without an account, one archive for each system:
+
+```bash
+curl -fsSLo debian.zip https://osv-vulnerabilities.storage.googleapis.com/Debian/all.zip
+curl -fsSLo pypi.zip https://osv-vulnerabilities.storage.googleapis.com/PyPI/all.zip
+kube-noob vuln db debian.zip pypi.zip our-own-advisories/ -o osv.db
+skopeo copy docker://registry.example.com/web:1.4 oci-archive:web.tar
+kube-noob vuln scan web.tar --db osv.db -o web.json --format text
+```
+
+- The report that `-o` writes is in Trivy's format, so `vuln layers`, `vuln verdict`, `vuln coverage`, `policy images`
+  and other tools read it.
+- A folder with advisories of your own in OSV's format is read like the others. Nothing of it leaves the machine.
+- Exit 5 where the answer is not whole: the file has no advisories for the image's system, a program could not be read,
+  or the data are older than `--max-age` (7 days). It never says clean then.
+- In a Go program the names of the functions say which packages are in it, also after `strip`. A hole in a package that
+  is not in it is left out, and the report counts those.
+
+### Can the cluster refuse images with known holes, without a webhook that can be down?
+
+```bash
+kubectl get pods -A -o json > pods.json
+kube-noob policy images -r web.json -r api.json --running pods.json --grace 14 -o gate.yaml --format text
+```
+
+It writes a ValidatingAdmissionPolicy, its binding and a ConfigMap with one line for each image. Read what it says could
+not start again, look at the warnings for a week, and write it again with `--deny`. An exemption is a file in Git:
+
+```yaml
+exemptions:
+  - image: registry.example.com/web@sha256:0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0
+    owner: payments
+    ticket: SEC-123
+    until: 2027-01-31
+    reason: the fix comes with the next release
+```
+
+- The API server ends it on that day, also when nobody runs kube-noob again. `--max-days` (90) is the longest one.
+- An image without a digest is refused, because nobody can say which image a tag will be tomorrow. `--allow-tags` lets
+  them through unjudged.
+- `--only-scanned` also refuses images without a report, and `--max-scan-age 7` lets a scan count for seven days. With
+  both, write the list again on each scan, or nothing new starts.
+- `kube-system` is left out. On OpenShift add `--openshift`.
+
 ### Which CVE of today touches our images, before the scanner says so?
 
 A CVE is public once it is in the CVE List, which is on GitHub, needs no account and is updated every few minutes. A

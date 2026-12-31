@@ -1995,6 +1995,105 @@ def _vuln_layers(a: argparse.Namespace, fmt: str) -> int:
     return 1 if 1 in codes else 5 if 5 in codes else 0
 
 
+def _vuln_db(a: argparse.Namespace, fmt: str) -> int:
+    """`kube-noob vuln db` (G697)."""
+    from kube_noob.vuln import osv
+
+    try:
+        told = osv.build([Path(p) for p in a.source], Path(a.output))
+    except (osv.OsvError, OSError) as exc:
+        raise ConfigError(str(exc)) from exc
+    if a.format == "text":
+        for name, at in sorted(told["newest"].items()):
+            n = sum(v for k, v in told["ecosystems"].items() if k.partition(":")[0] == name)
+            _tprint(f"{name}: {n} packages with advisories, the newest from {at[:10]}")
+        if told["unread"]:
+            _tprint(f"not read: {told['unread']} files, such as {told['unreadFiles'][0]}")
+    else:
+        _emit(told, fmt)
+    return 5 if told["unread"] else 0
+
+
+def _vuln_scan(a: argparse.Namespace, fmt: str) -> int:
+    """`kube-noob vuln scan` (G697)."""
+    import json as _j
+    from datetime import UTC, datetime, timedelta
+
+    from kube_noob.build.oci import LayoutError
+    from kube_noob.vuln import kev, osv, scan
+
+    now = datetime.now(UTC)
+    try:
+        data = osv.Data.open(Path(a.db))
+        try:
+            known = kev.load(Path(a.kev)) if a.kev else None
+            results = scan.scan(
+                Path(a.image), data, name=a.name, platform=a.platform, now=now,
+                max_age=timedelta(days=a.max_age), accept=a.accept, kev=known,
+            )  # fmt: skip
+        finally:
+            data.close()
+    except (osv.OsvError, scan.ScanError, LayoutError, kev.KevError, OSError) as exc:
+        raise ConfigError(str(exc)) from exc
+    if a.output:
+        for n, r in enumerate(results):
+            base = Path(a.output)
+            tail = r.image.fs.platform.replace("/", "-") or str(n + 1)
+            at = base if len(results) == 1 else base.with_name(f"{base.stem}-{tail}{base.suffix}")
+            at.write_text(_j.dumps(scan.trivy(r, now), indent=1, sort_keys=False) + "\n", encoding="utf-8")
+            print(f"wrote {at}", file=sys.stderr)
+    told = scan.report(results, data, a.fail_on)
+    _tprint(scan.text(told)) if a.format == "text" else _emit(told, fmt)
+    return scan.exit_code(told)
+
+
+def _policy_images(a: argparse.Namespace, fmt: str) -> int:
+    """`kube-noob policy images` (G698)."""
+    from datetime import UTC, datetime, timedelta
+
+    from kube_noob import image_gate as gate
+    from kube_noob.vuln import coverage, kev
+    from kube_noob.vuln import reports as rep
+    from kube_noob.yamlio import dump_documents, load_documents
+
+    now, rules = datetime.now(UTC), a.refuse or ["exploited", "critical-fixable"]
+    if min(a.grace, a.max_scan_age) < 0 or max(a.grace, a.max_scan_age, a.max_days) > 3650 or a.max_days < 1:
+        raise ConfigError("--grace, --max-scan-age and --max-days are numbers of days, up to 3650")
+    if [*a.report, *(a.running or [])].count("-") > 1:
+        raise ConfigError("only one input can come from stdin")
+    try:
+        found = []
+        for path in a.report:
+            if path != "-" and Path(path).is_file() and Path(path).stat().st_size > rep.MAX_BYTES:
+                raise ConfigError(f"{path}: larger than {rep.MAX_BYTES} bytes")
+            found.append(rep.parse(_read(path), path, sanitize.MAX_JSON_DEPTH_FILE))
+        known = frozenset(kev.load(Path(a.kev)).entries) if a.kev else frozenset()
+        exempt: list[gate.Exemption] = []
+        over: list[str] = []
+        if a.exemptions:
+            exempt, over = gate.exemptions([d.data for d in load_documents(_read(a.exemptions))], now, a.max_days)
+        objects = None
+        if a.running:
+            with _whole_cluster("policy images"):
+                read = [d.data for _, text in _yaml_files(a.running) for d in load_documents(text)]
+                objects = [o for o in read if isinstance(o, dict)]
+        plan = gate.plan(
+            found, rules=rules, now=now, exempt=exempt, over=over, exploited=known,
+            ages=[coverage.moment(r.says.get("made")) for r in found],
+            max_age=timedelta(days=a.max_scan_age) if a.max_scan_age else None, only_scanned=a.only_scanned,
+            tags=a.allow_tags, objects=objects, grace=timedelta(days=a.grace), spare=a.exclude_namespace,
+            openshift=a.openshift, deny=a.deny,
+        )  # fmt: skip
+    except (gate.GateError, rep.ReportError, kev.KevError) as exc:
+        raise ConfigError(str(exc)) from exc
+    if a.output:
+        Path(a.output).write_text(dump_documents(plan.documents), encoding="utf-8")
+        print(f"wrote {a.output}", file=sys.stderr)
+    told = gate.report(plan, rules, a.only_scanned, a.allow_tags, timedelta(days=a.grace))
+    _tprint(gate.text(told)) if a.format == "text" else _emit(told, fmt)
+    return gate.exit_code(told)
+
+
 def _vuln_early(a: argparse.Namespace, found: list[Any], fmt: str) -> int:
     """`kube-noob vuln early` (G696)."""
     from kube_noob.vuln import coverage, early
@@ -2223,6 +2322,10 @@ def _vuln_cmd(a: argparse.Namespace, s: Settings, fmt: str) -> int:
     try:
         if a.vuln_cmd == "layers":
             return _vuln_layers(a, fmt)
+        if a.vuln_cmd == "db":
+            return _vuln_db(a, fmt)
+        if a.vuln_cmd == "scan":
+            return _vuln_scan(a, fmt)
         if a.vuln_cmd == "verdict":
             return _vuln_verdict(a, s, fmt)
         if a.vuln_cmd == "early":
@@ -3819,6 +3922,37 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         "-r", "--report", action="append", required=True, help="the image's report (JSON), - for stdin; repeat"
     )
     vl.add_argument("--base", default=None, help="the report of the base image, from the same scanner")
+    vd = vu_sub.add_parser(
+        "db",
+        help="Make the data that `vuln scan` asks, from advisories in the OSV format",
+        description="Reads advisories in the OSV format once and writes one file for `vuln scan`: the archives that "
+        "osv.dev gives out for each ecosystem (Debian, Alpine, Red Hat, Ubuntu, Go, npm, PyPI and more), a copy of "
+        "the GitHub Advisory Database, folders or single files, your own included. You fetch them. Exit 0, or 5 when "
+        "files could not be read. Example: kube-noob vuln db Debian.zip Go.zip PyPI.zip -o advisories.db",
+    )
+    vd.add_argument("source", nargs="+", help="a .zip, a folder or a .json file with advisories")
+    vd.add_argument("-o", "--output", required=True, help="the file to write")
+    vs = vu_sub.add_parser(
+        "scan",
+        help="Scan an image on disk for known holes, and say what could not be looked at",
+        description="Looks for known vulnerabilities in an image on disk (an OCI layout, or an archive with one, as "
+        "`docker save` and `skopeo copy` write it): packages of the system (dpkg, apk, rpm) and of Python, Node, "
+        "Java, Go, Rust, Ruby, PHP and .NET, against the data `vuln db` made. For Go it reads from the program which "
+        "packages it really holds. No records, old or missing data, or a program nobody can name end in exit 5 and "
+        "not in a clean result. Offline; nothing in the image is run. Exit 0 nothing at --fail-on, 1 something, 5 not "
+        "determined. Example: kube-noob vuln scan image.tar --db advisories.db -o report.json --format text",
+    )
+    vs.add_argument("image", help="a folder with an OCI layout, or a .tar that holds one")
+    vs.add_argument("--db", required=True, help="the file that `kube-noob vuln db` made")
+    vs.add_argument("-o", "--output", default=None, help="also write the scan as a Trivy report, for other commands")
+    vs.add_argument("--name", default="", help="what to call the image (registry.example.com/shop:1.4)")
+    vs.add_argument("--platform", default=None, help="only this one of several (linux/amd64)")
+    vs.add_argument("--kev", default=None, help="CISA's catalogue of holes used in attacks (JSON)")
+    vs.add_argument("--max-age", type=int, default=7, help="how many days old the data may be (default: 7)")
+    vs.add_argument(
+        "--accept", action="append", default=[], help="a program without a package that you know (opt/tool*); repeat"
+    )
+    vs.add_argument("--fail-on", default="high", choices=["low", "medium", "high", "critical", "never"])
     ve = vu_sub.add_parser(
         "early",
         help="Which newly published CVEs touch your images, before the scanner says so",
@@ -4553,6 +4687,33 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         help="a namespace to leave alone (repeat); kyverno-defaults for the four Kyverno's own configuration names",
     )
     psc.add_argument("--context", default=None, help="the kubeconfig context to read (default: the current one)")
+    pim = psub.add_parser(
+        "images",
+        help="Make the API server refuse images with holes, from scan reports, without a webhook",
+        description="Turns scan reports into a ValidatingAdmissionPolicy and a ConfigMap with one entry for each image "
+        "by digest, so the API server itself refuses them and nothing can be down. An exemption needs an owner, a "
+        "ticket and a day, and the server ends it on that day. Images that run and would be refused get --grace days "
+        "and are listed with the pods. Warns unless you give --deny. Writes files and applies nothing. Exit 0, 1 when "
+        "an exemption is over or something that runs could not start again, 5 when a report is of no use here. "
+        "Example: kube-noob policy images -r shop.json --running pods.json --grace 7 --deny -o gate.yaml --format text",
+    )
+    pim.add_argument("-r", "--report", action="append", required=True, help="a scan report of an image; repeat")
+    pim.add_argument(
+        "--refuse", action="append", choices=["exploited", "critical", "critical-fixable", "high", "high-fixable"],
+        help="what an image is refused for; repeat (default: exploited and critical-fixable)",
+    )  # fmt: skip
+    pim.add_argument("--kev", default=None, help="CISA's catalogue of holes used in attacks (JSON)")
+    pim.add_argument("--only-scanned", action="store_true", help="also refuse every image without a report here")
+    pim.add_argument("--max-scan-age", type=int, default=0, help="a scan counts for this many days, then no more")
+    pim.add_argument("--allow-tags", action="store_true", help="let images without a digest through, unjudged")
+    pim.add_argument("--exemptions", default=None, help="YAML: image or vulnerability, owner, ticket, until, reason")
+    pim.add_argument("--max-days", type=int, default=90, help="the longest an exemption may last (default: 90)")
+    pim.add_argument("--running", action="append", help="the pods that run (kubectl get pods -A -o json); repeat")
+    pim.add_argument("--grace", type=int, default=0, help="days for images that run now and would be refused")
+    pim.add_argument("--exclude-namespace", action="append", default=[], help="a namespace to leave out; repeat")
+    pim.add_argument("--openshift", action="store_true", help="leave out the namespaces openshift-*")
+    pim.add_argument("--deny", action="store_true", help="refuse, instead of a warning (needs --running)")
+    pim.add_argument("-o", "--output", default=None, help="the file to write the policy to")
     prd = psub.add_parser(
         "ready",
         help="Which policies may go from warning to refusing, and what would stop when they do",
@@ -8034,6 +8195,8 @@ def _policy(a: argparse.Namespace, s: Settings, kit: Any, fmt: str) -> int:
         return _policy_admit(a, fmt)
     if a.policy_cmd == "scan":
         return _policy_scan(a, s, fmt)
+    if a.policy_cmd == "images":
+        return _policy_images(a, fmt)
     if a.policy_cmd == "ready":
         return _policy_ready(a, fmt)
     if a.policy_cmd == "default-deny":

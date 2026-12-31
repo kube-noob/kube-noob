@@ -1,0 +1,797 @@
+"""``kube-noob vuln scan``: look for known holes in an image on disk, and say how far the look reached (G697).
+
+It reads the final filesystem of an image from an OCI layout, takes the packages of the operating system from its own
+records and those of programming languages from the files they leave, and asks advisories in the OSV format
+(`vuln.osv`) about each. Whoever runs it fetched both; nothing is downloaded, extracted or run.
+
+A scanner's zero means one of two things: nothing is wrong, or nothing was looked at. Every way to the second one is
+an answer of its own here, and none of them exits 0:
+
+- there are no package records, they were cut, or they are of a kind that is not read;
+- the data hold nothing for this operating system or this language, or they are old;
+- a program or a jar says nothing of what it is made of;
+- a version cannot be compared with what an advisory says;
+- an advisory is about a package inside a module, and which of them a program holds is not known.
+
+An operating system's package is judged by that system's advisories alone, because a distribution takes fixes into old
+versions, and so are the Python or Node packages its own packages carry. The report can be written in Trivy's format,
+which the rest of kube-noob and many other tools read.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import fnmatch
+import re
+import tarfile
+import tempfile
+from collections.abc import Iterable, Iterator, Sequence
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from functools import cmp_to_key
+from pathlib import Path
+from typing import Any
+from urllib.parse import quote
+
+from kube_noob import sanitize
+from kube_noob.build import contents, inventory, lang, oci
+from kube_noob.vuln import coverage, osv, rpmver, sbom_diff
+from kube_noob.vuln.kev import Kev
+from kube_noob.vuln.reports import SEVERITY_RANK
+
+Obj = dict[str, Any]
+_KIND = {"dpkg": "deb", "apk": "apk", "rpm": "rpm"}
+_TRIVY = {
+    "pypi": ("Python", "python-pkg"), "npm": ("Node.js", "node-pkg"), "maven": ("Java", "jar"),
+    "gem": ("Ruby", "gemspec"), "golang": ("Go", "gobinary"), "cargo": ("Rust", "rustbinary"),
+    "composer": ("PHP", "composer"), "nuget": (".NET", "dotnet-core"),
+}  # fmt: skip
+_NEEDS = {v: k for k, v in osv.KIND.items() if v not in {"deb", "rpm", "apk"}}
+MAX_TAR = 40_000_000_000
+LIMITS = [
+    "It finds what somebody wrote an advisory about and the data you gave hold. Nobody has listed the others.",
+    "Whether the program ever runs the code with the hole is not looked at.",
+    "The kernel is the node's and not the image's.",
+    "Code that was copied into a program (C libraries built in, scripts packed into one file) leaves no trace to find.",
+]
+
+
+class ScanError(ValueError):
+    """An image or data that cannot be scanned at all."""
+
+
+# -- versions ----------------------------------------------------------------------------------------------------------
+
+_MAVEN = {"alpha": 0, "a": 0, "beta": 1, "b": 1, "milestone": 2, "m": 2, "rc": 3, "cr": 3, "snapshot": 4, "": 5,
+          "final": 5, "ga": 5, "release": 5, "sp": 6}  # fmt: skip
+
+
+def _maven(text: str) -> list[tuple[int, int, str]]:
+    """The parts of a version as Maven orders them: words by their meaning, then unknown words, then numbers."""
+    out: list[tuple[int, int, str]] = []
+    for part in re.findall(r"\d+|[a-z]+", text.lower()):
+        if part.isdigit():
+            out.append((8, int(part), ""))
+        else:
+            while out and out[-1] == (8, 0, ""):  # 2.0-rc1 is 2-rc1
+                out.pop()
+            out.append((_MAVEN[part], 0, "") if part in _MAVEN else (7, 0, part))
+    while out and out[-1] in ((8, 0, ""), (5, 0, "")):
+        out.pop()
+    return out
+
+
+def _gem(text: str) -> list[tuple[int, int, str]]:
+    """RubyGems: a part with letters comes before its release."""
+    parts = [(1, int(p), "") if p.isdigit() else (0, 0, p) for p in re.findall(r"\d+|[a-zA-Z]+", text)]
+    while parts and parts[-1] == (1, 0, ""):
+        parts.pop()
+    return parts
+
+
+def order(kind: str, a: str, b: str) -> int | None:
+    """1 when ``a`` is newer, -1 when ``b`` is, 0 when they are the same, None when that is not known."""
+    if a == b:
+        return 0
+    if kind in {"maven", "gem"}:
+        if not re.match(r"\d", a) or not re.match(r"\d", b) or max(len(a), len(b)) > 200:
+            return None
+        x, y = (_maven if kind == "maven" else _gem)(a), (_maven if kind == "maven" else _gem)(b)
+        end = (5, 0, "") if kind == "maven" else (1, 0, "")
+        size = max(len(x), len(y))
+        x, y = x + [end] * (size - len(x)), y + [end] * (size - len(y))
+        return (x > y) - (x < y)
+    if kind == "golang":
+        a, b = (re.sub(r"\A(?:go|v)(?=\d)", "", v).removesuffix("+incompatible") for v in (a, b))
+        a, b = (f"{v}.0" if re.fullmatch(r"\d+\.\d+", v) else v for v in (a, b))
+    if kind == "composer":
+        a, b = (v.removeprefix("v") for v in (a, b))
+    if kind == "pypi" and "+" not in b:
+        a = a.partition("+")[0]
+    got = sbom_diff.compare(kind, a, b)
+    if got is None and kind in {"npm", "cargo", "golang", "nuget"}:
+        # What follows a + has no order, and to an advisory it is the same version.
+        got = sbom_diff.compare(kind, a.partition("+")[0], b.partition("+")[0])
+    return got
+
+
+def _sorted(kind: str) -> Any:
+    def both(a: str, b: str) -> int:
+        return order(kind, a, b) or 0
+
+    return cmp_to_key(both)
+
+
+def speaks(kind: str, ours: str, adv: osv.Advisory) -> tuple[bool | None, str]:
+    """Whether an advisory's ranges hold a version, None when that cannot be told; and the version that has the fix."""
+    if ours in adv.versions:
+        inside: bool | None = True
+    else:
+        inside = False
+    fixes: list[str] = []
+    unclear = False
+    for r in adv.ranges:
+        if r["type"] == "GIT":
+            continue
+        held: dict[str, list[str]] = {"introduced": [], "fixed": [], "last_affected": [], "limit": []}
+        for e in r["events"]:
+            for key, v in e.items():
+                if key in held and isinstance(v, str):
+                    held[key].append(v)
+        ends = [(v, order(kind, ours, v)) for v in held["fixed"]]
+        last = [(v, order(kind, ours, v)) for v in held["last_affected"]]
+        limits = [order(kind, ours, v) for v in held["limit"] if v != "*"]
+        fixes += [v for v, o in ends if o is not None and o < 0]
+        if any(o is not None and o >= 0 for o in limits):
+            continue
+        for start in held["introduced"]:
+            began = 1 if start == "0" else order(kind, ours, start)
+            if began is None:
+                unclear = True
+                continue
+            if began < 0:
+                continue
+            # A fix or a last version between the start of this range and ours ends it.
+            over: bool | None = False
+            for v, o in [(v, None if o is None else o >= 0) for v, o in ends] + [
+                (v, None if o is None else o > 0) for v, o in last
+            ]:
+                since = 1 if start == "0" else order(kind, v, start)
+                if o and since is not None and since >= 0:
+                    over = True
+                    break
+                if o is None or since is None:
+                    over = None
+            if over is None:
+                unclear = True
+            elif not over:
+                inside = True
+    fix = min(fixes, key=_sorted(kind), default="")
+    if inside:
+        return True, fix
+    if unclear:
+        return None, fix
+    told = bool(adv.versions) or any(r["type"] != "GIT" for r in adv.ranges)
+    return (False, "") if told else (None, "")
+
+
+# -- what the image is -------------------------------------------------------------------------------------------------
+
+
+def ecosystems(system: dict[str, str], known: Iterable[str]) -> tuple[list[str], str]:
+    """How OSV writes this operating system, of the names the data hold; and what it was looked for as."""
+    name, version = system.get("ID", "").lower(), system.get("VERSION_ID", "")
+    major = version.split(".")[0]
+    two = ".".join(version.split(".")[:2])
+    exact = {
+        "debian": [f"Debian:{major}"],
+        "ubuntu": [f"Ubuntu:{version}", f"Ubuntu:{version}:LTS"],
+        "alpine": [f"Alpine:v{two}"],
+        "wolfi": ["Wolfi"],
+        "chainguard": ["Chainguard", "Wolfi"],
+        "rocky": [f"Rocky Linux:{major}"],
+        "almalinux": [f"AlmaLinux:{major}"],
+        "rhel": [f"Red Hat:enterprise_linux:{major}", f"Red Hat:enterprise_linux:{two}"],
+        "opensuse-leap": [f"openSUSE:Leap {version}"],
+        "opensuse-tumbleweed": ["openSUSE:Tumbleweed"],
+        "azurelinux": [f"Azure Linux:{major}"],
+        "mariner": [f"Azure Linux:{major}"],
+        "photon": [f"Photon OS:{two}"],
+        "mageia": [f"Mageia:{major}"],
+        "openeuler": [f"openEuler:{version}"],
+    }.get(name, [])
+    if name == "sles" and version:
+        service = f" SP{version.split('.')[1]}" if "." in version else ""
+        shape = re.compile(rf"SUSE:Linux Enterprise .*\b{re.escape(major)}{service}(?![\d ]*SP\d)(?:-LTSS)?\Z")
+        return [e for e in known if shape.match(e)], f"SUSE:Linux Enterprise ... {major}{service}"
+    held = [e for e in known if any(e == x or (name == "rhel" and e.startswith(f"{x}::")) for x in exact)]
+    return held, exact[0] if exact else ""
+
+
+@dataclass
+class Row:
+    """One package, wherever in the image it is found."""
+
+    kind: str
+    name: str
+    version: str
+    purl: str
+    source: str = ""
+    arch: str = ""
+    layer: int = 0
+    paths: list[str] = field(default_factory=list)
+
+
+@dataclass
+class Image:
+    fs: oci.ImageFiles
+    label: str
+    system: dict[str, str]
+    rows: list[Row] = field(default_factory=list)
+    languages: lang.Languages = field(default_factory=lang.Languages)
+    gaps: list[str] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
+    kind: str = ""
+
+
+def _keep(path: str) -> Any:
+    held = contents._wanted(path)
+    if held is True:
+        return True
+    return lang.reader(path) or held
+
+
+def _since(fs: oci.ImageFiles, kind: str) -> dict[tuple[str, str], int]:
+    """The layer in which each version of a dpkg or apk package first stands in the records."""
+    out: dict[tuple[str, str], int] = {}
+    for texts in fs.was.values():
+        for li, _size, raw in texts:
+            text = raw.decode("utf-8", "replace")
+            pairs = (
+                re.findall(r"^Package: (\S+)\n(?:[^\n]+\n)*?Version: (\S+)$", text, re.MULTILINE)
+                if kind == "dpkg"
+                else [
+                    (n[1], v[1])
+                    for s in text.split("\n\n")
+                    if (n := re.search(r"^P:(\S+)$", s, re.MULTILINE))
+                    and (v := re.search(r"^V:(\S+)$", s, re.MULTILINE))
+                ]
+            )
+            for key in pairs:
+                out[key] = min(out.get(key, li), li)
+    return out
+
+
+def read(fs: oci.ImageFiles, label: str) -> Image:
+    system = contents._os(fs)
+    if system.get("ID") in {"redhat"}:
+        system["ID"] = "rhel"
+    out = Image(fs, label, system)
+    said = contents._Report()
+    contents._judge_records(fs, system, said)
+    held = inventory.read(fs)
+    if held is not None:
+        out.kind = _KIND[held.kind]
+        first = _since(fs, held.kind) if held.kind != "rpm" else {}
+        where = {"dpkg": (contents._DPKG,), "apk": contents._APK, "rpm": contents._RPM}[held.kind]
+        last = max((fs.layer_of.get(at, 0) for p in where if (at := fs.resolve(p))), default=0)
+        spaces = {"apk": system.get("ID", "alpine"), "deb": system.get("ID", "debian")}
+        space = spaces.get(out.kind, {"rhel": "redhat"}.get(system.get("ID", ""), system.get("ID", "")))
+        for p in held.packages:
+            version = rpmver.normalise(p.version) if out.kind == "rpm" else p.version
+            epoch, colon, rest = version.partition(":") if out.kind == "rpm" else ("", "", version)
+            query = [f"arch={quote(p.arch)}"] if p.arch else []
+            query += [f"distro={quote(system.get('ID', ''))}-{quote(system.get('VERSION_ID', ''))}"] if system else []
+            query += [f"epoch={epoch}"] if colon else []
+            query += [f"upstream={quote(p.source)}"] if p.source and p.source != p.name else []
+            purl = f"pkg:{out.kind}/{quote(space)}/{quote(p.name)}@{quote(rest if colon else version, safe='+~')}"
+            at_layer = first.get((p.name, p.version), last)
+            row = Row(
+                out.kind, p.name, version, "?".join([purl, "&".join(query)] if query else [purl]), p.source or p.name
+            )
+            row.arch, row.layer = p.arch, at_layer
+            out.rows.append(row)
+    owners = held.owner if held else None
+    out.languages = lang.collect(fs, lambda path: owners is not None and path in owners)
+    grouped: dict[tuple[str, str, str], Row] = {}
+    for f in out.languages.packages:
+        at = f"{f.path}!{f.inside}" if f.inside else f.path
+        one = grouped.setdefault((f.ecosystem, f.name, f.version), Row(f.ecosystem, f.name, f.version, f.purl))
+        one.paths.append(at)
+        one.layer = min(one.layer or f.layer, f.layer)
+    out.rows += grouped.values()
+    # A program from nowhere but Go modules is what an image without a system is made of, and it says what it holds.
+    whole = bool(out.languages.packages) and not system and held is None
+    out.gaps += [f["title"] + ": " + f["detail"] for f in said.findings]
+    out.gaps += [u["what"] for u in said.unsettled if not (whole and u["key"] == "no-system")]
+    if owners is None and held is not None:
+        out.gaps.append(
+            "the package records do not say which files are theirs, so a language's package may be the system's own"
+        )
+    out.gaps += [f"not read: {x}" for x in fs.not_read]
+    support = contents._Report()
+    contents._judge_support(system, None, support, datetime.now(UTC).date())
+    out.notes += [f"{f['title']}. {f['detail']}" for f in support.findings]
+    return out
+
+
+# -- asking the data ---------------------------------------------------------------------------------------------------
+
+
+@dataclass
+class Hit:
+    row: Row
+    advisories: list[osv.Advisory]
+    fix: str
+    cve: str
+    severity: str
+    score: float | None
+    exploited: bool = False
+
+    @property
+    def id(self) -> str:
+        return self.cve or self.advisories[0].id
+
+
+_EL = re.compile(r"\.el(\d+)(?:_(\d+))?")
+
+
+def _same_minor(ours: str, theirs: str) -> bool:
+    a, b = _EL.search(ours), _EL.search(theirs)
+    return bool(a and b and a.groups() == b.groups())
+
+
+def _applies(row: Row, adv: osv.Advisory) -> bool:
+    """Whether an advisory that was found under the name of the source is about this binary package."""
+    return not adv.binaries or row.name in adv.binaries or row.name == row.source
+
+
+def ask(row: Row, data: osv.Data, ecos: Sequence[str], longer: Sequence[str] = ()) -> tuple[list[Hit], list[str]]:
+    names = [row.name, row.source]
+    found: dict[str, list[tuple[osv.Advisory, str]]] = {}
+    unsure: list[str] = []
+    advs = [a for a in data.about(row.kind, names, ecos) if _applies(row, a)]
+    modular = ".module" in row.version
+    held_by: set[str] = set()
+    if longer:  # a release that is supported for longer has builds of its own with the same fixes
+        for a in data.about(row.kind, names, longer):
+            fixes = [e["fixed"] for r in a.ranges for e in r["events"] if isinstance(e.get("fixed"), str)]
+            if any(_same_minor(row.version, f) and (order("rpm", row.version, f) or 0) >= 0 for f in fixes):
+                held_by |= {a.id, *a.cves}
+    clean: set[str] = set()
+    for a in advs:
+        fixes = [e["fixed"] for r in a.ranges for e in r["events"] if isinstance(e.get("fixed"), str)]
+        if row.kind == "rpm" and fixes and all((".module" in f) != modular for f in fixes):
+            continue  # a build of a module and one outside of it count apart
+        inside, fix = speaks(row.kind, row.version, a)
+        keys = a.cves or (a.id,)
+        if row.kind == "rpm" and any(
+            _same_minor(row.version, f) and (order("rpm", row.version, f) or 0) >= 0 for f in fixes
+        ):
+            clean |= set(keys)
+        if inside is None:
+            unsure.append(f"{row.name} {row.version}: {a.id} does not say it in a way this can compare")
+        elif inside:
+            for key in keys:
+                found.setdefault(key, []).append((a, fix))
+    out = []
+    for key, rows in found.items():
+        if key in held_by or key in clean:
+            continue
+        best = [a for a, _ in rows]
+        fixes = [f for _, f in rows if f]
+        fix = min(fixes, key=_sorted(row.kind), default="")
+        severity = osv.worst(a.severity for a in best)
+        cve = key if key.startswith("CVE-") else ""
+        out.append(Hit(row, best, fix, cve, severity, max((a.score or 0 for a in best), default=0) or None))
+    return _once(out), unsure
+
+
+def _once(hits: list[Hit]) -> list[Hit]:
+    """One hole told by several advisories, some of which name no CVE, is one."""
+    named = {i for h in hits if h.cve for a in h.advisories for i in (a.id, *a.aliases)}
+    out: list[Hit] = []
+    seen: set[str] = set()
+    one: dict[str, Hit] = {}
+    for h in hits:
+        if h.id in one:
+            same = one[h.id]
+            same.advisories += [a for a in h.advisories if a not in same.advisories]
+            same.severity = osv.worst((same.severity, h.severity))
+            same.score = max(same.score or 0, h.score or 0) or None
+        else:
+            one[h.id] = h
+    hits = list(one.values())
+    for h in sorted(hits, key=lambda h: (not h.cve, h.id)):
+        ids = {i for a in h.advisories for i in (a.id, *a.aliases)}
+        if not h.cve and (ids & named or ids & seen):
+            continue
+        seen |= ids if not h.cve else set()
+        out.append(h)
+    return out
+
+
+def _go(
+    row: Row, hits: list[Hit], data: osv.Data, holds: dict[str, frozenset[str] | None]
+) -> tuple[list[Hit], int, list[str]]:
+    """What of a Go module's holes is in the programs: a module is named whole, and a program holds the packages of it
+    that it uses. The names of its functions say which. Returns the hits, how many are in code that no program holds,
+    and what cannot be told."""
+    tables = [holds.get(p) for p in row.paths]
+    known = [t for t in tables if t is not None]
+    held = {osv.plain("golang", x) for t in known for x in t}
+    whole = len(known) == len(tables)
+    kept, absent = [], 0
+    for h in hits:
+        named = [i for a in h.advisories for i in a.imports] if all(a.imports for a in h.advisories) else []
+        if named and whole and not any(osv.plain("golang", i) in held for i in named):
+            absent += 1
+        else:
+            kept.append(h)
+    unsure = []
+    if row.name != "stdlib":
+        low = osv.plain("golang", row.name)
+        for name in data.inside(row.name):
+            if re.match(r"v\d+(?:/|\Z)", name[len(low) + 1 :]):
+                continue  # another major version, which is another module
+            for a in data.about("golang", [name], ["Go"]):
+                if speaks("golang", row.version, a)[0] is not True:
+                    continue
+                if not whole:
+                    what = f"{a.id} is about {name}, and whether a program holds it is not known"
+                    unsure.append(f"{row.name} {row.version}: {what}")
+                elif name in held:
+                    fix = speaks("golang", row.version, a)[1]
+                    kept.append(Hit(row, [a], fix, a.cves[0] if a.cves else "", a.severity, a.score))
+                else:
+                    absent += 1
+    return _once(kept), absent, unsure
+
+
+# -- the scan ----------------------------------------------------------------------------------------------------------
+
+
+@contextlib.contextmanager
+def layout(path: Path) -> Iterator[Path]:
+    """The OCI layout at a path, or in the archive that `docker save` (25 and later) or `skopeo copy` writes."""
+    if path.is_dir():
+        yield path
+        return
+    if not path.is_file():
+        raise ScanError(f"{path}: no such file or folder")
+    wanted = re.compile(r"(?:\./)?(oci-layout|index\.json|blobs/sha256/[0-9a-f]{64})\Z")
+    with tempfile.TemporaryDirectory(prefix="kube-noob-") as tmp:
+        left = MAX_TAR
+        try:
+            with tarfile.open(path) as tar:
+                for m in tar:
+                    name = wanted.match(m.name)
+                    if not name or not m.isfile():
+                        continue
+                    left -= m.size
+                    if left < 0:
+                        raise ScanError(f"{path.name}: larger than can be read")
+                    body = tar.extractfile(m)
+                    target = Path(tmp, name[1])
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    with target.open("wb") as f:
+                        while body is not None and (piece := body.read(1 << 20)):
+                            f.write(piece)
+        except (tarfile.TarError, OSError, EOFError) as exc:
+            raise ScanError(f"{path.name}: not an archive that can be read: {str(exc)[:100]}") from exc
+        if not Path(tmp, "index.json").is_file():
+            raise ScanError(
+                f"{path.name}: holds no OCI layout. Write one with `skopeo copy docker-daemon:NAME:TAG oci:FOLDER`"
+            )
+        yield Path(tmp)
+
+
+@dataclass
+class Result:
+    image: Image
+    hits: list[Hit]
+    gaps: list[str]
+    accepted: list[str]
+    config: Obj
+    manifest: Obj
+
+
+def _brief(rows: list[str], most: int = 5) -> str:
+    return ", ".join(rows[:most]) + (f" and {len(rows) - most} more" if len(rows) > most else "")
+
+
+def judge(
+    image: Image,
+    data: osv.Data,
+    now: datetime,
+    max_age: timedelta,
+    accept: Sequence[str] = (),
+    kev: Kev | None = None,
+) -> Result:
+    gaps = list(image.gaps)
+    accepted: list[str] = []
+    ecos, looked = ecosystems(image.system, data.ecosystems)
+    longer: list[str] = []
+    major = image.system.get("VERSION_ID", "").split(".")[0]
+    if image.system.get("ID") == "rhel":
+        shape = re.compile(rf"Red Hat:rhel_(?:eus|e4s|aus|tus|els)(?:_long_life)?:{re.escape(major)}(?:\.\d+)?(?::|\Z)")
+        longer = [e for e in data.ecosystems if shape.match(e)]
+    asked: set[str] = set()
+    if image.kind:
+        name = image.system.get("PRETTY_NAME") or image.system.get("ID") or "this system"
+        if not ecos:
+            gaps.append(f"the data hold no advisories for {name}" + (f" (looked for {looked})" if looked else ""))
+        else:
+            asked |= {e.partition(":")[0] for e in ecos}
+            image.notes += [
+                f"the advisories of {b} come with a fix, so a hole that {b} has not fixed is in none of them"
+                for b in sorted(asked & osv.FIXED_ONLY)
+            ]
+    kinds = {r.kind for r in image.rows} - {"deb", "rpm", "apk"}
+    for kind in sorted(kinds):
+        if _NEEDS[kind] in data.ecosystems:
+            asked.add(_NEEDS[kind])
+        else:
+            n = sum(r.kind == kind for r in image.rows)
+            gaps.append(f"the data hold no advisories for {_NEEDS[kind]}, and {n} packages of the image are from there")
+    for base in sorted(asked):
+        at = coverage.moment(data.newest.get(base))
+        if at is None or now - at > max_age:
+            days = f"{(now - at).days} days old" if at else "of no known age"
+            gaps.append(f"the newest advisory for {base} in the data is {days}: what was found since is not in there")
+    if data.unread:
+        gaps.append(f"{data.unread} files could not be read when the data were made")
+    hits: list[Hit] = []
+    unsure: list[str] = []
+    absent = 0
+    for row in image.rows:
+        if row.kind == image.kind:
+            if not ecos:
+                continue
+            got, open_ = ask(row, data, ecos, longer)
+        elif _NEEDS[row.kind] in data.ecosystems:
+            got, open_ = ask(row, data, [_NEEDS[row.kind]])
+            if row.kind == "golang":
+                got, gone, more = _go(row, got, data, image.languages.holds)
+                absent += gone
+                open_ += more
+        else:
+            continue
+        hits += got
+        unsure += open_
+    if absent:
+        image.notes.append(
+            f"{absent} advisories are left out: they are about Go packages that no program here holds, going by the "
+            "names of its functions"
+        )
+    for h in hits:
+        entry = kev.get(h.cve) if kev and h.cve else None
+        h.exploited = entry is not None
+
+    def taken(path: str) -> bool:
+        ok = any(fnmatch.fnmatchcase(path, a.lstrip("/")) for a in accept)
+        if ok:
+            accepted.append(path)
+        return ok
+
+    by_what: dict[str, list[str]] = {}
+    for path, what in sorted(image.languages.unnamed.items()):
+        if not taken(path):
+            by_what.setdefault(re.sub(r" \(.*", "", what), []).append(f"/{path}")
+    for what, paths in sorted(by_what.items()):
+        why = " of no package, which does not say what it is made of" if what in {"a program", "a library"} else ""
+        gaps.append(f"{what}{why}: {_brief(paths)}")
+    for path, names in sorted(image.languages.versionless.items()):
+        spoken = [n for n in names if data.speaks_of("golang", n)]
+        if spoken and not taken(path):
+            gaps.append(
+                f"/{path} was built from a folder, so {_brief(spoken, 3)} in it has no version, and there are "
+                "advisories about it"
+            )
+    broken = [f"/{p} ({what})" for p, what in sorted(image.languages.broken.items()) if not taken(p)]
+    if broken:
+        gaps.append(f"could not be read: {_brief(broken)}")
+    if unsure:
+        gaps.append(f"{len(unsure)} answers are open: {'; '.join(unsure[:5])}" + ("; ..." if len(unsure) > 5 else ""))
+    hits.sort(key=lambda h: (not h.exploited, -SEVERITY_RANK[h.severity], h.row.name, h.id))
+    return Result(image, hits, list(dict.fromkeys(gaps)), accepted, {}, {})
+
+
+def scan(
+    path: Path,
+    data: osv.Data,
+    *,
+    name: str = "",
+    platform: str | None = None,
+    now: datetime | None = None,
+    max_age: timedelta = timedelta(days=7),
+    accept: Sequence[str] = (),
+    kev: Kev | None = None,
+) -> list[Result]:
+    out = []
+    with layout(path) as root:
+        trace = {contents._DPKG, *contents._APK}
+        for fs in oci.each(root, keep=_keep, platform=platform, absent=[], trace=trace.__contains__):
+            label = name or fs.annotations.get("io.containerd.image.name") or path.name
+            result = judge(read(fs, label), data, now or datetime.now(UTC), max_age, accept, kev)
+            with contextlib.suppress(oci.LayoutError):
+                result.manifest = oci._json(oci._small_blob(root, fs.manifest), "manifest")
+                config = result.manifest.get("config")
+                digest = config.get("digest") if isinstance(config, dict) else None
+                result.config = {**oci._json(oci._small_blob(root, digest), "image config"), "digest": digest}
+            fs.kept, fs.was = {}, {}
+            out.append(result)
+    if not out:
+        raise ScanError(f"{path}: holds no image for {platform or 'Linux'}")
+    return out
+
+
+# -- what is written ---------------------------------------------------------------------------------------------------
+
+
+def _layer(result: Result, li: int) -> Obj:
+    layers = result.manifest.get("layers")
+    digest = ""
+    if isinstance(layers, list) and 0 < li <= len(layers) and isinstance(layers[li - 1], dict):
+        digest = str(layers[li - 1].get("digest") or "")
+    diffs = result.image.fs.diff_ids
+    held = {"Digest": digest, "DiffID": diffs[li - 1] if 0 < li <= len(diffs) else ""}
+    return {k: v for k, v in held.items() if v}
+
+
+def trivy(result: Result, made: datetime) -> Obj:
+    """The scan as Trivy writes one (schema 2), with what was not determined beside it under a name of its own."""
+    image = result.image
+    fs = image.fs
+    name, _, _tag = image.label.partition("@")
+    os_ = {"rhel": "redhat"}.get(image.system.get("ID", ""), image.system.get("ID", ""))
+    config = {k: v for k, v in result.config.items() if k in {"architecture", "os", "created", "history", "rootfs"}}
+    meta: Obj = {
+        "ImageID": result.config.get("digest") or "",
+        "DiffIDs": list(fs.diff_ids),
+        "RepoTags": [name] if ":" in name.rpartition("/")[2] else [],
+        # A pod can name the image or the list of its platforms, and both are this image.
+        "RepoDigests": sorted(
+            f"{re.sub(r':[^:/]+$', '', name)}@{d}" for d in fs.digests - {result.config.get("digest")}
+        ),
+        "ImageConfig": config,
+    }
+    if os_:
+        meta["OS"] = {"Family": os_, "Name": image.system.get("VERSION_ID", "")}
+    by: dict[str, list[Hit]] = {}
+    for h in result.hits:
+        by.setdefault(h.row.kind, []).append(h)
+    results = []
+    for kind in sorted({r.kind for r in image.rows}, key=lambda k: (k != image.kind, k)):
+        rows = [r for r in image.rows if r.kind == kind]
+        target, type_ = (
+            (f"{image.label} ({os_} {image.system.get('VERSION_ID', '')})", os_) if kind == image.kind else _TRIVY[kind]
+        )
+        held: Obj = {"Target": target, "Class": "os-pkgs" if kind == image.kind else "lang-pkgs", "Type": type_}
+        held["Packages"] = [
+            {
+                "Name": r.name,
+                "Identifier": {"PURL": r.purl},
+                "Version": r.version,
+                **({"Arch": r.arch} if r.arch else {}),
+                **({"SrcName": r.source} if r.source else {}),
+                **({"FilePath": r.paths[0]} if r.paths else {}),
+                "Layer": _layer(result, r.layer),
+            }
+            for r in rows
+        ]
+        held["Vulnerabilities"] = [_hit(result, h) for h in by.get(kind, [])]
+        results.append(held)
+    return {
+        "SchemaVersion": 2,
+        "CreatedAt": made.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "ArtifactName": image.label,
+        "ArtifactType": "container_image",
+        "Metadata": meta,
+        "Results": results,
+        "KubeNoob": {"scanner": "kube-noob vuln scan", "notDetermined": result.gaps, "accepted": result.accepted},
+    }
+
+
+def _hit(result: Result, h: Hit) -> Obj:
+    first = h.advisories[0]
+    score = {"CVSS": {"ghsa": {"V3Score": h.score}}} if h.score else {}
+    return {
+        "VulnerabilityID": h.id,
+        "VendorIDs": sorted({a.id for a in h.advisories} - {h.id}),
+        "PkgName": h.row.name,
+        "PkgIdentifier": {"PURL": h.row.purl},
+        "InstalledVersion": h.row.version,
+        **({"PkgPath": h.row.paths[0]} if h.row.paths else {}),
+        **({"FixedVersion": h.fix, "Status": "fixed"} if h.fix else {"Status": "affected"}),
+        "Severity": {"negligible": "LOW"}.get(h.severity, h.severity.upper()),
+        "Title": first.title,
+        "Layer": _layer(result, h.row.layer),
+        "SeveritySource": "ghsa",
+        **score,
+    }
+
+
+def report(results: Sequence[Result], data: osv.Data, fail_on: str = "high") -> Obj:
+    floor = SEVERITY_RANK.get(fail_on, 99)
+    images = []
+    for r in results:
+        count = {s: sum(h.severity == s for h in r.hits) for s in SEVERITY_RANK}
+        images.append(
+            {
+                "image": r.image.label,
+                "digest": r.image.fs.manifest,
+                "platform": r.image.fs.platform,
+                "system": r.image.system.get("PRETTY_NAME", ""),
+                "packages": len(r.image.rows),
+                "bySystem": sum(x.kind == r.image.kind for x in r.image.rows),
+                "count": {k: v for k, v in count.items() if v},
+                "exploited": sum(h.exploited for h in r.hits),
+                "fixable": sum(bool(h.fix) for h in r.hits),
+                # An unknown severity is not a low one.
+                "over": sum(
+                    h.exploited or SEVERITY_RANK[h.severity] >= floor or h.severity == "unknown" for h in r.hits
+                )
+                if fail_on != "never"
+                else 0,
+                "findings": [_said(h) for h in r.hits],
+                "notDetermined": r.gaps,
+                "accepted": r.accepted,
+                "notes": r.image.notes,
+            }
+        )
+    return {
+        "command": "vuln scan",
+        "failOn": fail_on,
+        "data": {"ecosystems": len(data.ecosystems), "newest": max(data.newest.values(), default="")},
+        "images": images,
+        "limits": LIMITS,
+    }
+
+
+def _said(h: Hit) -> Obj:
+    return {
+        "id": h.id,
+        "advisories": [a.id for a in h.advisories],
+        "severity": h.severity,
+        "score": h.score,
+        "exploited": h.exploited,
+        "package": h.row.name,
+        "installed": h.row.version,
+        "kind": h.row.kind,
+        "fixedIn": h.fix or None,
+        "layer": h.row.layer,
+        "where": h.row.paths[:10],
+        "title": h.advisories[0].title,
+    }
+
+
+def exit_code(r: Obj) -> int:
+    if any(i["over"] for i in r["images"]):
+        return 1
+    return 5 if any(i["notDetermined"] for i in r["images"]) else 0
+
+
+def text(r: Obj, most: int = 20) -> str:
+    out: list[str] = []
+    for i in r["images"]:
+        count = ", ".join(f"{n} {s}" for s, n in i["count"].items()) or "none known"
+        place = f" ({i['platform']})" if i["platform"] else ""
+        out.append(f"{i['image']}{place}: {len(i['findings'])} vulnerabilities in {i['packages']} packages: {count}")
+        if i["findings"]:
+            out.append(f"  {i['fixable']} have a fix, {i['exploited']} are used in attacks")
+        for f in i["findings"][:most]:
+            fix = f"fixed in {f['fixedIn']}" if f["fixedIn"] else "no fix"
+            use = ", used in attacks" if f["exploited"] else ""
+            at = f", /{f['where'][0]}" if f["where"] else ""
+            out.append(
+                f"  {f['severity']}: {f['id']} {f['package']} {f['installed']}, {fix}{use} (layer {f['layer']}{at})"
+            )
+        if len(i["findings"]) > most:
+            out.append(f"  and {len(i['findings']) - most} more, which -o or --format json has")
+        out += [f"  not determined: {g}" for g in i["notDetermined"]]
+        out += [f"  note: {n}" for n in i["notes"]]
+        if i["accepted"]:
+            out.append(f"  accepted by you without a look: {_brief(['/' + p for p in i['accepted']])}")
+    out += [f"note: {x}" for x in r["limits"]]
+    return "\n".join(("  " if x.startswith("  ") else "") + sanitize.one_line(x) for x in out)

@@ -312,6 +312,10 @@ def test_the_mustgather_report_markdown(tmp_path: Path) -> None:
 #: (file, the exact source of the expression) -> why it may stay outside sanitize.py. One entry per pattern, not
 #: per file, so a second list added to an allowed file is still caught.
 ALLOWED_PRIVATE: dict[tuple[str, str], str] = {
+    (
+        "src/kube_noob/build/lang.py",
+        'rb"(?:[\\xf0\\xf1]\\xff\\xff\\xff|\\xff\\xff\\xff[\\xf0\\xf1])\\x00\\x00[\\x01\\x02\\x04][\\x04\\x08]"',
+    ): "the first bytes of the table of functions in a Go program, which is found by them; it shows nothing (G697)",
     ("src/kube_noob/cel.py", 'r"[\\x00-\\x20\\x7f\\"#%/<>?@\\\\^`{|}]"'): (
         "the bytes Go's url.ParseRequestURI refuses in a host, so that isURL() answers as the API server does; it "
         "decides and shows nothing (G648)"
@@ -1156,6 +1160,7 @@ NOT_DRIVEN: dict[str, str] = {
             "must-gather analyze",
             "policy default-deny",
             "policy migrate-check",
+            "policy images",
             "policy ready",
             "posture tokens",
             "posture unguarded",
@@ -1172,9 +1177,11 @@ NOT_DRIVEN: dict[str, str] = {
             "vuln affected",
             "vuln compare",
             "vuln coverage",
+            "vuln db",
             "vuln early",
             "vuln report",
             "vuln rollback",
+            "vuln scan",
             "vuln layers",
             "vuln verdict",
         ],
