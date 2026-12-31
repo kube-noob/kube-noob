@@ -281,7 +281,7 @@ _FUNCTION = re.compile(rb"(?:[\w.~%+-]+/)*[\w~%+-]+(?=\.)")
 
 def mark(package: str, function: str) -> str:
     """A function under a short name: a program holds a hundred thousand. Two that share one read as being there."""
-    return hashlib.blake2b(f"{package.lower()}\0{function}".encode(), digest_size=6).hexdigest()
+    return hashlib.sha256(f"{package.lower()}\0{function}".encode()).hexdigest()[:12]
 
 
 def _marks(names: Iterable[bytes]) -> Iterator[str]:
