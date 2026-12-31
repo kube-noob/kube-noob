@@ -278,7 +278,9 @@ _CLOCK = (
 _HELD = "params.?data[?('sha256-' + i.split('@sha256:')[1])].orValue('')"
 
 
-def policy(only_scanned: bool, tags: bool, spare: Sequence[str], openshift: bool, deny: bool) -> list[Obj]:
+def policy(
+    only_scanned: bool, tags: bool, spare: Sequence[str], openshift: bool, deny: bool, name: str = NAME
+) -> list[Obj]:
     """The policy and its binding. Each check names what it refuses."""
     ended = (
         "(!e.startsWith('until ') || (variables.clock.size() > 0 && "
@@ -332,9 +334,9 @@ def policy(only_scanned: bool, tags: bool, spare: Sequence[str], openshift: bool
             {"name": "not-openshift", "expression": "!object.metadata.?namespace.orValue('').startsWith('openshift-')"}
         ]
     bound: Obj = {
-        "policyName": NAME,
+        "policyName": name,
         "validationActions": ["Deny"] if deny else ["Warn", "Audit"],
-        "paramRef": {"name": NAME, "namespace": NAMESPACE, "parameterNotFoundAction": "Deny"},
+        "paramRef": {"name": name, "namespace": NAMESPACE, "parameterNotFoundAction": "Deny"},
         "matchResources": {
             "namespaceSelector": {
                 "matchExpressions": [
@@ -345,12 +347,12 @@ def policy(only_scanned: bool, tags: bool, spare: Sequence[str], openshift: bool
     }
     api = "admissionregistration.k8s.io/v1"
     return [
-        {"apiVersion": api, "kind": "ValidatingAdmissionPolicy", "metadata": {"name": NAME}, "spec": spec},
-        {"apiVersion": api, "kind": "ValidatingAdmissionPolicyBinding", "metadata": {"name": NAME}, "spec": bound},
+        {"apiVersion": api, "kind": "ValidatingAdmissionPolicy", "metadata": {"name": name}, "spec": spec},
+        {"apiVersion": api, "kind": "ValidatingAdmissionPolicyBinding", "metadata": {"name": name}, "spec": bound},
     ]
 
 
-def params(verdicts: Iterable[Verdict]) -> Obj:
+def params(verdicts: Iterable[Verdict], name: str = NAME) -> Obj:
     data = {f"sha256-{v.digest}": _entry(v) for v in sorted(verdicts, key=lambda v: v.digest)}
     size = len(json.dumps(data))
     if size > MAX_BYTES:
@@ -358,7 +360,7 @@ def params(verdicts: Iterable[Verdict]) -> Obj:
             f"{len(data)} images take {size} bytes, more than a ConfigMap holds. Give the reports of what this "
             "cluster runs, or write a list of refused images alone (without --only-scanned)"
         )
-    return {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": NAME, "namespace": NAMESPACE}, "data": data}
+    return {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": name, "namespace": NAMESPACE}, "data": data}
 
 
 # -- the whole ---------------------------------------------------------------------------------------------------------

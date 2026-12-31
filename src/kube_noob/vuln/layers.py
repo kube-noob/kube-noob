@@ -112,6 +112,8 @@ class Image:
     base: str = ""
     #: The history and the layers are not as many as each other, so no owner is told from them
     uneven: bool = False
+    #: (package, version) -> where it lies, for those of which the report says it
+    files: dict[tuple[str, str], list[str]] = field(default_factory=dict)
 
 
 def _history(entries: Iterable[tuple[str, bool]], shas: list[frozenset[str]], gaps: list[str]) -> list[Layer]:
@@ -196,7 +198,10 @@ def _trivy(doc: Obj) -> Image:
     for res in _dicts(doc.get("Results")):
         target = _s(res.get("Target"), 200)
         for p in _dicts(res.get("Packages")):
-            _put(image, _dict(p.get("Layer"))).packages.add((_s(p.get("Name"), 200), _s(p.get("Version"), 100)))
+            key = (_s(p.get("Name"), 200), _s(p.get("Version"), 100))
+            _put(image, _dict(p.get("Layer"))).packages.add(key)
+            if path := _s(p.get("FilePath"), 300):
+                image.files.setdefault(key, []).append(path)
         for v in _dicts(res.get("Vulnerabilities")):
             cve, name, version = (_s(v.get(k), 200) for k in ("VulnerabilityID", "PkgName", "InstalledVersion"))
             fixes = [x.strip() for x in _s(v.get("FixedVersion"), 300).split(",") if x.strip()]

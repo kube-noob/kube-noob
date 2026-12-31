@@ -1806,7 +1806,29 @@ CVE-2026-33818 high (CISA-ADP 7.5), public since 2026-08-13 21:58
   severity and somebody has rated, and what was withdrawn since, are listed apart.
 - The archive also holds old records that changed. `--published-since 2026-12-30` leaves them out.
 
-Then `vuln affected` says which workloads run it.
+Then `vuln act` says what to do about it.
+
+### A CVE came out: what do we do, in which order?
+
+```bash
+kubectl get pods -A -o json > pods.json
+kube-noob vuln act CVE-2026-33818 -r web.json --cve-list records.zip --running pods.json --base ubi.json \
+  --events tetragon.jsonl --grace 7 --deny -o fix/ --format text
+```
+
+It says which images have it, where they run, which build step brought it, whether that is your step or the base image's,
+and whether the program was ever started, going by Tetragon's export. Then it lists what to do and who does it.
+`fix/gate.yaml` keeps these images from being started again. The image is known by its scanner's report, and with
+`--cve-list` also before the scanner knows the CVE.
+
+- Where the hole is used with a request you can describe, add it: `--request 'path=/actuator/*;method=POST'` or
+  `--request 'header:X-Route=*exec(*'`. `fix/istio.yaml` and `fix/modsecurity.conf` then refuse such a request. Istio has
+  no rule for the query, the body or a `*` in the middle, and that is told. It is a patch and no fix: the hole can often
+  be used with another request.
+- "Not seen" means that the program was not started while Tetragon was recording. For a library in source it is not known,
+  because a sensor sees the program that loads it.
+- A new base image is out: `kube-noob vuln rebuild -r web.json -r api.json --old ubi-old.json --new ubi-new.json` says
+  which images stand on the old one and which build takes away the most.
 
 ### What would a rollback bring back?
 

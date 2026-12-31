@@ -493,6 +493,8 @@ Where it is applied (found in the code):
 - `kube_noob/verify.py` `hook_message` calls `sanitize.clean`
 - `kube_noob/verify.py` `show` calls `sanitize.visible`
 - `kube_noob/versions.py` `shown_version` calls `sanitize.one_line`
+- `kube_noob/vuln/act.py` `shape` calls `sanitize.has_invisible`
+- `kube_noob/vuln/act.py` `text` calls `sanitize.one_line`
 - `kube_noob/vuln/early.py` `record` calls `sanitize.loads_bounded`
 - `kube_noob/vuln/early.py` `text` calls `sanitize.one_line`
 - `kube_noob/vuln/kev.py` `parse` calls `sanitize.loads_bounded`
@@ -500,7 +502,9 @@ Where it is applied (found in the code):
 - `kube_noob/vuln/layers.py` `read` calls `sanitize.loads_bounded`
 - `kube_noob/vuln/layers.py` `text` calls `sanitize.one_line`
 - `kube_noob/vuln/ledger.py` `Ledger.open` calls `sanitize.loads_bounded`
+- `kube_noob/vuln/names.py` `read` calls `sanitize.has_invisible`
 - `kube_noob/vuln/osv.py` `build` calls `sanitize.loads_bounded`
+- `kube_noob/vuln/rebuild.py` `text` calls `sanitize.one_line`
 - `kube_noob/vuln/reports.py` `_s` calls `sanitize.visible_squeezed`
 - `kube_noob/vuln/reports.py` `parse` calls `sanitize.loads_bounded`
 - `kube_noob/vuln/sbom_diff.py` `read` calls `sanitize.loads_bounded`

@@ -2123,6 +2123,64 @@ def _programs_of(paths: list[str], named: list[tuple[str, Any]]) -> tuple[list[t
     return out, programs
 
 
+def _vuln_act(a: argparse.Namespace, fmt: str) -> int:
+    """`kube-noob vuln act` (G701)."""
+    from datetime import UTC, datetime, timedelta
+
+    from kube_noob import image_gate, rhacs_run
+    from kube_noob.vuln import act, early, layers
+    from kube_noob.vuln import reports as rep
+    from kube_noob.yamlio import dump_documents, load_documents
+
+    if [*a.report, a.base, a.events, *(a.running or [])].count("-") > 1:
+        raise ConfigError("only one input can come from stdin")
+    if not 0 <= a.grace <= 3650:
+        raise ConfigError("--grace is a number of days, up to 3650")
+    try:
+        cve = a.id.upper()
+        record, source = None, early.Records()
+        for path in a.cve_list:
+            for _, raw in source.of(Path(path)):
+                doc = early.record(raw)
+                if doc and doc["cveMetadata"]["cveId"] == cve:
+                    if doc["cveMetadata"]["state"] == "REJECTED":
+                        raise act.ActError(f"{cve} was withdrawn")
+                    record = doc
+        if a.cve_list and record is None:
+            raise act.ActError(f"{cve} is not in the records that were given")
+        found = []
+        for path in a.report:
+            text = _read(path)
+            r = rep.parse(text, path, sanitize.MAX_JSON_DEPTH_FILE)
+            image = None
+            with contextlib.suppress(layers.LayerError):
+                image = layers.read(text, path)
+            found.append((path, r, image))
+        objects = None
+        if a.running:
+            with _whole_cluster("vuln act"):
+                read = [d.data for _, text in _yaml_files(a.running) for d in load_documents(text)]
+                objects = [o for o in read if isinstance(o, dict)]
+        asked = act.Asked(
+            cve, record, found, layers.read(_read(a.base), a.base) if a.base else None, objects,
+            rhacs_run.read_processes(_read(a.events).splitlines()) if a.events else None,
+            [act.shape(s) for s in a.request], timedelta(days=a.grace), a.deny,
+        )  # fmt: skip
+        told, files = act.act(asked, datetime.now(UTC))
+    except (act.ActError, early.EarlyError, rep.ReportError, layers.LayerError, image_gate.GateError) as exc:
+        raise ConfigError(str(exc)) from exc
+    if a.output:
+        folder = Path(a.output)
+        folder.mkdir(parents=True, exist_ok=True)
+        for name, body in files.items():
+            text = body if isinstance(body, str) else dump_documents(body)
+            (folder / name).write_text(text, encoding="utf-8")
+    else:
+        told["files"] = []
+    _tprint(act.text(told)) if a.format == "text" else _emit(told, fmt)
+    return act.exit_code(told)
+
+
 def _vuln_early(a: argparse.Namespace, found: list[Any], fmt: str) -> int:
     """`kube-noob vuln early` (G696)."""
     from kube_noob import running as running_
@@ -2373,6 +2431,20 @@ def _vuln_cmd(a: argparse.Namespace, s: Settings, fmt: str) -> int:
     try:
         if a.vuln_cmd == "layers":
             return _vuln_layers(a, fmt)
+        if a.vuln_cmd == "act":
+            return _vuln_act(a, fmt)
+        if a.vuln_cmd == "rebuild":
+            from kube_noob.vuln import layers, rebuild
+
+            if [*a.report, a.old, a.new].count("-") > 1:
+                raise ConfigError("only one input can come from stdin")
+            try:
+                images = [layers.read(_read(f), f) for f in a.report]
+                built = rebuild.report(images, layers.read(_read(a.old), a.old), layers.read(_read(a.new), a.new))
+            except layers.LayerError as exc:
+                raise ConfigError(str(exc)) from exc
+            _tprint(rebuild.text(built)) if a.format == "text" else _emit(built, fmt)
+            return rebuild.exit_code(built)
         if a.vuln_cmd == "db":
             return _vuln_db(a, fmt)
         if a.vuln_cmd == "scan":
@@ -4037,6 +4109,39 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
     ve.add_argument(
         "--published-since", default=None, help="leave out CVEs published before this day or time (2026-12-20)"
     )
+    vb = vu_sub.add_parser(
+        "rebuild",
+        help="A new base image is out: which of your images to build again, and what each gains",
+        description="Tells by the layers which images were built on the old base image, and says for each which holes "
+        "a build on the new one takes away, which stay and which it brings, the most worthwhile first. Reads reports of "
+        "Trivy, of `vuln scan` or of RHACS. Exit 0 nothing is gained, 1 a build is worth starting, 5 not determined. "
+        "Example: kube-noob vuln rebuild -r web.json -r api.json --old ubi-9.4.json --new ubi-9.5.json --format text",
+    )
+    vb.add_argument("-r", "--report", action="append", required=True, help="the report of one of your images; repeat")
+    vb.add_argument("--old", required=True, help="the report of the base image that they were built on")
+    vb.add_argument("--new", required=True, help="the report of the new base image")
+    va = vu_sub.add_parser(
+        "act",
+        help="From a CVE to what is to be done: images, workloads, who brought it, whether it ran, what keeps it out",
+        description="Says which images have a hole, where they run, which build step brought it and whose that is, "
+        "whether the program was ever started, and what to do in which order. With -o it writes a policy by which the "
+        "API server keeps these images out and, for the shape of a request that you give, rules for Istio, ModSecurity "
+        "and Coraza. Applies nothing. Exit 0 no image has it, 1 one has it, 5 something is to check. Example: "
+        "kube-noob vuln act CVE-2026-1234 -r web.json --cve-list records.zip --running pods.json -o fix/ --format text",
+    )
+    va.add_argument("id", help="the hole, such as CVE-2026-1234")
+    va.add_argument("-r", "--report", action="append", required=True, help="an image's report or SBOM; repeat")
+    va.add_argument("--cve-list", action="append", default=[], help="records of the CVE List with this one; repeat")
+    va.add_argument("--running", action="append", help="the pods that run (kubectl get pods -A -o json); repeat")
+    va.add_argument("--base", default=None, help="the base image's own report, to know which steps are its")
+    va.add_argument("--events", default=None, help="Tetragon's export, to look whether the program was ever started")
+    va.add_argument(
+        "--request", action="append", default=[], help="the request that uses the hole: path=/a/*;method=POST;"
+        "header:NAME=*x*;query=*x*;body=*x*; repeat",
+    )  # fmt: skip
+    va.add_argument("--grace", type=int, default=0, help="days for the images that run now, before they are refused")
+    va.add_argument("--deny", action="store_true", help="the policy refuses, instead of a warning")
+    va.add_argument("-o", "--output", default=None, help="the folder to write the rules to")
     vt = vu_sub.add_parser(
         "threat",
         help="STRIDE threat model of the applications in manifests",
