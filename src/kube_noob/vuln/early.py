@@ -629,7 +629,7 @@ def _ratings(doc: Obj) -> list[Obj]:
     return out
 
 
-def _known(doc: Obj) -> tuple[str, str]:
+def _in_use(doc: Obj) -> tuple[str, str]:
     """What CISA says of its use: active, poc, none, or nothing; and since when it is on CISA's list."""
     said = listed = ""
     for part in _ds(doc["containers"].get("adp")):
@@ -656,7 +656,7 @@ def _red_hat_knew(doc: Obj) -> str:
 def _about(cve: str, doc: Obj) -> Obj:
     meta, cna = doc["cveMetadata"], doc["containers"]["cna"]
     ratings = _ratings(doc)
-    used, listed = _known(doc)
+    used, listed = _in_use(doc)
     title = _s(cna.get("title"), 200)
     if not title:
         texts = [_s(x.get("value"), 200) for x in _ds(cna.get("descriptions")) if _s(x.get("lang")).startswith("en")]
