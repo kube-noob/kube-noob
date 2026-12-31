@@ -106,8 +106,11 @@ def raw_policies(files: Iterable[tuple[str, str]]) -> list[Any]:
         if not found:
             for d in load_documents(text):
                 o = d.data
-                if isinstance(o, dict) and o.get("kind") == "SecurityPolicy" and str(o.get("apiVersion")).startswith(
-                    "config.stackrox.io/"):  # fmt: skip
+                if (
+                    isinstance(o, dict)
+                    and o.get("kind") == "SecurityPolicy"
+                    and str(o.get("apiVersion")).partition("/")[0] == "config.stackrox.io"
+                ):
                     out.append(_from_resource(o))
                     found += 1
         if not found:

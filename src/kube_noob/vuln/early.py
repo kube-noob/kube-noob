@@ -337,7 +337,7 @@ class _Shelf:
                 s.loose.setdefault(name, []).append(p)
             if p.ecosystem == "golang":
                 s.modules.setdefault(re.sub(r"/v\d+\Z", "", full), []).append(p)
-            if p.ecosystem == "golang" and full.startswith("github.com/") and full.count("/") >= 2:
+            if p.ecosystem == "golang" and full.split("/")[0] == "github.com" and full.count("/") >= 2:
                 s.repos.setdefault("/".join(full.split("/")[1:3]), []).append(p)
         for f in (*r.findings, *r.suppressed):
             for i in {f.cve, f.vuln_id, *f.aliases}:
@@ -472,7 +472,7 @@ def _by_meaning(shelf: _Shelf, entry: Obj, cve: str) -> Iterator[_Hit]:
 _IMAGE = re.compile(
     r"(?:(?P<host>localhost|[^/]*[.:][^/]*)/)?(?P<path>[^@]+?)(?::(?P<tag>[\w][\w.-]*))?(?:@sha256:[0-9a-f]+)?\Z"
 )
-_BUILD = re.compile(r"v?(\d+)\.(\d+)(?:\.[\w.]+)*-\w[\w.]*\Z")
+_BUILD = re.compile(r"v?(\d+)\.(\d+)(?:\.[\w.]+)?-\w[\w.]*\Z")
 _HOSTS = ("registry.redhat.io", "registry.access.redhat.com", "registry.connect.redhat.com")
 
 

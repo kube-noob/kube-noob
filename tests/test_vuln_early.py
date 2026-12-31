@@ -14,6 +14,7 @@ import pytest
 from kube_noob import cli
 from kube_noob.vuln import early
 from kube_noob.vuln.reports import ImageInfo, ScanReport
+from tests import bounds
 
 Obj = dict[str, Any]
 
@@ -596,3 +597,12 @@ def test_many_entries_and_links_take_time_in_proportion() -> None:
     finally:
         early._GITHUB = real
     assert calls <= 2 * n + 10
+
+
+def test_a_tag_made_to_take_long_does_not() -> None:
+    bad = "0.0." + ".." * 40_000
+    with bounds.bounded(bounds.LINEAR, honest_seconds=0.02, guards="a tag's parts are read once"):
+        assert early._BUILD.match(bad) is None
+    for tag, line in (("v4.16.3.a.b-202401", ("4", "16")), ("9.4-1194", ("9", "4"))):
+        assert (m := early._BUILD.match(tag)) and m.groups() == line
+    assert early._BUILD.match("9.4") is None
