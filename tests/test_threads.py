@@ -169,3 +169,10 @@ def test_the_command(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None
     g.write_text(json.dumps(pods("web-0")[0]))
     assert main(["posture", "threads", str(f), "-f", str(g)]) == 1
     assert "shop/web-0/c" in capsys.readouterr().out
+
+
+def test_code_that_can_be_written_while_it_runs_and_was_changed_is_told() -> None:
+    r = one(node(process(7, 1, "map\t7f00-7f90\trwxp\t99\t64\t/usr/lib/libc.so.6")))
+    assert [x["what"] for x in r["findings"]] == ["code in memory is not what the file says"]
+    assert "still be written to" in r["findings"][0]["why"] and T.exit_code(r) == 1
+    assert not one(node(process(7, 1, "map\t7f00-7f90\trwxp\t99\t0\t/usr/lib/libc.so.6")))["findings"]

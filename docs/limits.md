@@ -274,10 +274,13 @@ Not gaps to be filled later. Different tools:
 - **`posture sensor --refuse`** stops only the start of what was written after the container began. An interpreter that is
   in the image can still run a script that is not. It fails open: when it hangs, starts in those containers wait up to
   about two seconds and then go on, and it says that it no longer refuses. If the whole pod of the sensor is frozen, they
-  wait until it is not. It was tried on Linux 6.18 with runc and overlayfs, and not on a cluster, CRI-O or OpenShift.
+  wait until it is not. A node that starts very much at once is held off by a fixed number of starts that may wait: what
+  does not fit is let through where nothing is refused, and counted as lost in the log. It was tried on Linux 6.18 with runc and overlayfs, and not on a cluster, CRI-O or OpenShift.
 - **`posture threads`** sees one moment, and does not read memory. In Java, Node and .NET it finds foreign code only
   while a thread of it waits in the kernel.
 - **`posture packets`** sees what the capture holds. DNS inside HTTPS looks like HTTPS, and QUIC is not opened.
+  For a connection that is older than the capture it does not know who began it, so it only says when the policies allow
+  it in neither direction. A part of a path that is no plain word is written as "(not shown)", because it may be a token.
 
 `kube-noob vuln scan` finds known holes in an image by its own reading. It was held to made-up advisories for
 distributions and not yet to a large set of real images against Trivy and Grype, so use those beside it.

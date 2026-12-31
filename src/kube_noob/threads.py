@@ -25,7 +25,7 @@ from dataclasses import dataclass, field
 from importlib import resources
 from typing import Any
 
-from kube_noob import applied
+from kube_noob import applied, limits
 from kube_noob.sanitize import many, one_line
 
 Obj = dict[str, Any]
@@ -248,13 +248,17 @@ def signs(p: Process) -> tuple[list[Sign], list[str]]:
             )
         )  # fmt: skip
     makes = makers(p)
-    changed = [m for m in p.maps if m.own and m.inode != "0" and "w" not in m.may and not m.path.startswith("/memfd:")]
-    for path in sorted({m.path for m in changed}):
-        size = sum(m.own for m in changed if m.path == path)
+    sizes, writable = Counter[str](), set[str]()
+    for m in p.maps:
+        if m.own and m.inode != "0" and not m.path.startswith("/memfd:"):
+            sizes[m.path] += m.own
+            writable |= {m.path} if "w" in m.may else set()
+    for path, size in sorted(sizes.items()):
         out.append(
             Sign(
                 f"changed-code:{path}", "medium", "code in memory is not what the file says",
-                f"{size} KiB of {one_line(path)[:120]} were changed in process {p.pid} after it was loaded",
+                f"{size} KiB of {one_line(path)[:120]} were changed in process {p.pid} after it was loaded"
+                + (", and it can still be written to while it can run" if path in writable else ""),
                 "a tracer that puts its hooks there does this, and so does somebody who puts his own code there: find "
                 "out which tracer runs on this node",
             )
@@ -351,6 +355,7 @@ def report(nodes: Iterable[tuple[str, str]], objects: Iterable[Obj] = (), accept
     unread = set[str]()  # workloads of which not all was read
     for n in held:
         for p in n.processes:
+            limits.check_time("reading the processes", evidence=True)
             ident = _ident(p.group)
             seen.add(ident)
             processes += 1

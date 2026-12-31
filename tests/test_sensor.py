@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import json
 import os
 import signal
 import sys
@@ -15,6 +16,7 @@ import yaml
 
 from kube_noob import lookout, sensor
 from kube_noob.cli import main
+from tests import bounds
 
 ID = "ab" * 32
 linux = pytest.mark.skipif(not sys.platform.startswith("linux"), reason="it reads /proc and ends processes")
@@ -108,10 +110,13 @@ def test_one_that_gives_no_sign_is_ended() -> None:
         time.sleep(60)
         os._exit(0)
     began = time.monotonic()
-    code = sensor._watch(child, hear, [], strict=True)
+    with bounds.within_deadline(
+        deadline_seconds=sensor._HUNG, source="sensor._HUNG", ignored_would_take=60, guards="one that hangs is ended"
+    ):
+        code = sensor._watch(child, hear, [], strict=True)
     os.close(beat)
     os.close(hear)
-    assert code == -1 and 1.5 < time.monotonic() - began < 10
+    assert code == -1 and time.monotonic() - began > 1.5
     with pytest.raises(ProcessLookupError):
         os.kill(child, signal.SIGCONT)
 
@@ -140,3 +145,70 @@ def test_what_it_would_put_on_a_node(capsys: pytest.CaptureFixture[str]) -> None
     assert first["args"][-2:] == ["--refuse", "shop"]
     assert main(["posture", "sensor", "--manifest", "--refuse", "Not A Name"]) == 2
     assert main(["posture", "sensor", "--manifest", "--image", "i:latest"]) == 2
+
+
+@linux
+def test_a_program_that_was_brought_along_is_told_when_a_script_starts_it(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    script, evil = tmp_path / "s", tmp_path / "evil"
+    script.write_text(f"#!{evil}\n")
+    evil.write_text("x")
+    for began, want in ((time.time() - 60, [str(script), str(evil)]), (time.time() + 60, [str(script)]), (0.0, None)):
+        w, out = worker(monkeypatch, tmp_path)
+        w.boxes[ID] = sensor.Box(ID, began, "shop", "web-0", "web")
+        for f in (script, evil):
+            fd = os.open(f, os.O_RDONLY)
+            w._started(time.time(), fd, os.getpid(), False, ID)
+            os.close(fd)
+        told = [json.loads(x)["process_exec"]["process"]["binary"] for x in out.getvalue().splitlines()]
+        assert told == (want or [str(script), str(evil)])  # when it is not known, it is told
+
+
+@linux
+def test_a_name_that_is_no_text_does_not_end_the_telling(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    w, _ = worker(monkeypatch, tmp_path)
+    to = tmp_path / "log"
+    name = os.fsencode(tmp_path) + b"/x\xff"
+    Path(os.fsdecode(name)).write_text("x")
+    with sensor._File(to) as f:
+        w.out = f  # type: ignore[assignment]
+        fd = os.open(name, os.O_RDONLY)
+        w._started(time.time(), fd, os.getpid(), False, "")
+        os.close(fd)
+    assert json.loads(to.read_text())["process_exec"]["process"]["binary"].endswith("/x\\xff")
+
+
+@linux
+def test_one_that_cannot_be_told_is_counted_and_the_next_is_told(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    w, out = worker(monkeypatch, tmp_path)
+    said = list[str]()
+    w.tell = said.append
+    real = w._started
+
+    def once(at: float, fd: int, pid: int, no: bool, ident: str) -> None:
+        if at == 0:
+            raise UnicodeEncodeError("utf-8", "x", 0, 1, "no")
+        real(at, fd, pid, no, ident)
+
+    monkeypatch.setattr(w, "_started", once)
+    monkeypatch.setattr(w, "_sweep", lambda: None)
+    for at in (0.0, 1.0):
+        w.work.put((at, os.open("/dev/null", os.O_RDONLY), os.getpid(), False, ""))
+    w.stop.set()
+    w._write_all()
+    lines = [json.loads(x) for x in out.getvalue().splitlines()]
+    assert {k for x in lines for k in x} >= {"process_exec", "rate_limit_info"} and w.lost == 1
+    assert said and said[0].startswith("NOT TOLD")
+
+
+def test_what_waits_never_uses_up_the_files() -> None:
+    import resource
+
+    before = resource.getrlimit(resource.RLIMIT_NOFILE)
+    room = sensor._room()
+    now = resource.getrlimit(resource.RLIMIT_NOFILE)[0]
+    resource.setrlimit(resource.RLIMIT_NOFILE, before)
+    assert room >= 16 and (now == resource.RLIM_INFINITY or room + sensor._AT_ONCE * 2 < now)

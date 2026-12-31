@@ -24,7 +24,7 @@ LOGS = Path("/var/log/containers")
 
 
 def run(*c: str, ok: bool = True) -> subprocess.CompletedProcess[str]:
-    r = subprocess.run(c, check=False, capture_output=True, text=True, timeout=60)
+    r = subprocess.run(c, check=False, capture_output=True, text=True, errors="replace", timeout=180)
     if ok and r.returncode:
         raise SystemExit(f"{' '.join(c)}: {r.stderr.strip()}")
     return r
@@ -37,7 +37,7 @@ class Machine:
         for d in ("bin", "proc", "dev", "sys", "tmp", "vol"):
             (self.image / d).mkdir(parents=True)
         shutil.copy(shutil.which("busybox") or "", self.image / "bin/busybox")
-        for n in ("sh", "sleep", "cat", "cp", "chmod", "id"):
+        for n in ("sh", "sleep", "cat", "cp", "chmod", "id", "dd", "rm", "true"):
             (self.image / "bin" / n).symlink_to("busybox")
         (at / "ov").mkdir()
         run("mount", "-t", "tmpfs", "t", str(at / "ov"))
@@ -75,6 +75,17 @@ class Machine:
         run("umount", str(self.at / "ov"), ok=False)
 
 
+FLOOD = (
+    "cd /vol; for i in 1 2 3 4 5 6 7 8; do cp /bin/busybox b$i; "
+    "dd if=/dev/zero bs=1M count=60 2>/dev/null >> b$i; done; for i in 1 2 3 4 5 6 7 8; do ./b$i true & done; "
+    "n=0; while [ $n -lt 1500 ]; do /bin/id >/dev/null & n=$((n+1)); done; wait; rm -f b?"
+)
+
+
+def _binary(line: str) -> str:
+    return str(json.loads(line).get("process_exec", {}).get("process", {}).get("binary", ""))
+
+
 def main() -> int:
     wrong: list[str] = []
 
@@ -91,7 +102,19 @@ def main() -> int:
             m.start("shop", "web-0")
             time.sleep(1.2)
             sensor = subprocess.Popen(
-                [sys.executable, "-m", "kube_noob", "posture", "sensor", "--out", str(out), "--refuse", "prod"],
+                [  # noqa: S607
+                    "prlimit",
+                    "--nofile=512:512",
+                    sys.executable,
+                    "-m",
+                    "kube_noob",
+                    "posture",
+                    "sensor",
+                    "--out",
+                    str(out),
+                    "--refuse",
+                    "prod",
+                ],
                 stderr=(Path(folder) / "said").open("w"),
             )
             time.sleep(4)
@@ -119,6 +142,27 @@ def main() -> int:
             late = [x for x in told if x.get("kube_noob", {}).get("writtenAfterStart")]
             want("each of them was told", len(late), 7)
             want("and which were refused", sum(bool(x["kube_noob"].get("refused")) for x in late), 4)
+            m.exec("web-0", "cp /bin/busybox /vol/evil; printf '#!/vol/evil\\n' > /vol/s; chmod +x /vol/s; /vol/s")
+            m.exec("web-0", "f=/vol/$(printf 'x\\377'); cp /bin/busybox $f; $f true")
+            m.exec("web-0", "cp /bin/busybox /vol/after; /vol/after true")
+            time.sleep(1)
+            names = [_binary(x) for x in out.read_text().splitlines()]
+            want("the program behind a script is told", any(x.endswith("/vol/evil") for x in names), True)
+            want("a name that is no text is told", any(x.endswith("/vol/x\\xff") for x in names), True)
+            want("and what comes after it", any(x.endswith("/vol/after") for x in names), True)
+            # Slow ones to sum up, and many at once behind them: more than the sensor may have files open.
+            names_before = sum(x.endswith("/bin/busybox") for x in names)
+            m.exec("web-0", FLOOD)
+            want("a neighbour that starts much disarms nothing", m.exec("api-0", drop.format("/vol/again"))[0], 126)
+            time.sleep(3)
+            lost = sum(
+                int(json.loads(x).get("rate_limit_info", {}).get("number_of_dropped_process_events", 0))
+                for x in out.read_text().splitlines()
+            )
+
+            seen = [json.loads(x).get("process_exec", {}).get("process", {}) for x in out.read_text().splitlines()]
+            ids = sum(x.get("binary", "").endswith("/bin/busybox") for x in seen) - names_before
+            want("each of the 1,500 is told or counted as lost", ids + lost >= 1500, True)
             kid = int(run("pgrep", "-P", str(sensor.pid)).stdout.split()[0])
             os.kill(kid, signal.SIGSTOP)
             want("while it hangs, another namespace does not wait", m.exec("web-0", "id")[1] < 1, True)

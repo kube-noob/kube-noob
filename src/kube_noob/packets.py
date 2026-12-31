@@ -25,7 +25,6 @@ import base64
 import binascii
 import hashlib
 import ipaddress
-import json
 import math
 import re
 import struct
@@ -39,13 +38,14 @@ from typing import Any, BinaryIO
 from kube_noob import limits, x509
 from kube_noob.containment import runtime
 from kube_noob.debug import netpol
-from kube_noob.sanitize import many, one_line
+from kube_noob.sanitize import loads_bounded, many, one_line
 
 Obj = dict[str, Any]
 Ends = tuple[str, int, str, int]
 MAX_BYTES = 4 * 1024 * 1024 * 1024
 _PACKET = 256 * 1024  # no packet that a kernel hands out is larger
 _FLOWS = 200_000
+_SHORT_LIVED = 32_768  # Linux gives the ports from here on to who asks
 _HEAD = 32 * 1024  # of each direction: a handshake or the head of a request is in it
 _LEVELS = {"critical": 0, "high": 1, "medium": 2, "look": 3}
 _METADATA = {"169.254.169.254", "fd00:ec2::254", "169.254.170.2", "169.254.170.23", "fd00:ec2::23", "100.100.100.200"}
@@ -54,6 +54,9 @@ _CREDENTIALS = re.compile(
     r"|/metadata/identity/oauth2/token|/opc/v[12]/identity|/ram/security-credentials/[^/?]+"
 )
 _METHODS = (b"GET ", b"POST ", b"PUT ", b"HEAD ", b"DELETE ", b"PATCH ", b"OPTIONS ", b"CONNECT ")
+_NEXT_HEAD = re.compile(rb"\r\n(?=" + b"|".join(_METHODS) + rb")")
+#: What of a path is a word, a version, a day or a small number. Anything else may be a token, and is not shown.
+_WORD = re.compile(r"[A-Za-z][A-Za-z._-]{0,23}(?:-?\d{1,3})?|\d{4}-\d\d-\d\d|\d{1,3}")
 _TLS = {0x0300: "SSL 3.0", 0x0301: "TLS 1.0", 0x0302: "TLS 1.1", 0x0303: "TLS 1.2", 0x0304: "TLS 1.3"}
 _MESH = {15006, 15008, 4143}  # Istio's proxies, its ztunnel, and Linkerd's proxy
 _SCAN = 20  # different doors that did not open, from one address
@@ -209,6 +212,7 @@ class Packet:
     data: bytes = b""
     size: int = 0
     link: bool = False  # came over the loopback of the place it was taken at
+    carrier: Packet | None = None  # the packet of a tunnel that it was in
 
 
 _FIN, _SYN, _RST, _ACK = 1, 2, 4, 16
@@ -296,18 +300,28 @@ def _l4(
     if proto == 17:
         sport, dport = struct.unpack(">HH", d[:4])
         inner = d[8:]
+        outer = Packet(at, src, dst, "UDP", sport, dport, data=inner, size=max(size - 8, 0))
         if deep < 2 and dport in (4789, 8472) and len(inner) > 22 and inner[0] & 8 and not any(inner[1:4]):
-            return decode(at, 1, inner[8:], cap, arp, deep + 1)
+            return _inside(decode(at, 1, inner[8:], cap, arp, deep + 1), outer)
         if deep < 2 and dport == 6081 and len(inner) > 22 and inner[0] >> 6 == 0 and inner[2:4] == b"\x65\x58":
-            return decode(at, 1, inner[8 + (inner[0] & 63) * 4 :], cap, arp, deep + 1)
-        return Packet(at, src, dst, "UDP", sport, dport, data=inner, size=max(size - 8, 0))
+            return _inside(decode(at, 1, inner[8 + (inner[0] & 63) * 4 :], cap, arp, deep + 1), outer)
+        return outer
     if proto == 4 and deep < 2:
-        return _v4(at, d, cap, arp, deep + 1)
+        return _inside(_v4(at, d, cap, arp, deep + 1), Packet(at, src, dst, "IPIP", size=size))
     if proto == 41 and deep < 2:
-        return _v6(at, d, cap, arp, deep + 1)
+        return _inside(_v6(at, d, cap, arp, deep + 1), Packet(at, src, dst, "IPIP", size=size))
     if proto in (50, 51):
         cap.unread["packets inside IPsec"] += 1
     return None
+
+
+def _inside(p: Packet | None, outer: Packet) -> Packet | None:
+    last = p
+    while last is not None and last.carrier is not None:
+        last = last.carrier
+    if last is not None:
+        last.carrier = outer
+    return p
 
 
 # -- connections -------------------------------------------------------------------------------------------------------
@@ -322,22 +336,37 @@ class _Way:
     top: int = 0
     parts: dict[int, bytes] = field(default_factory=dict)
     held: int = 0
+    sure: bool = False  # the packet that opened it was seen
 
     def add(self, p: Packet) -> None:
-        if p.proto != "TCP":
+        at_, tcp = p.seq, p.proto == "TCP"
+        if tcp and p.flags & _SYN:
+            # The number of the first byte is known, so a gap in front of what comes next is seen as one.
+            at_ = (p.seq + 1) & 0xFFFFFFFF
+            if self.base is None:
+                self.base = self.top = at_
+        if tcp and self.base is not None and p.size and not self.sure:
+            # What was sent earlier came later: the beginning is where it begins and not what was seen first.
+            back = (self.base - at_) & 0xFFFFFFFF
+            if 0 < back < _HEAD:
+                self.parts = {k + back: v for k, v in self.parts.items()}
+                self.base, self.size = at_, self.size + back
+        if tcp and p.flags & _SYN:
+            self.sure = True
+        if not tcp:
             self.size += p.size
         elif p.size:
             # By the numbers and not by adding up: a packet that was sent twice, or seen on two cards, counts once.
             if self.base is None:
-                self.base = self.top = p.seq
-            more = (p.seq + p.size - self.top) & 0xFFFFFFFF
+                self.base = self.top = at_
+            more = (at_ + p.size - self.top) & 0xFFFFFFFF
             if more < 0x80000000:
-                self.size, self.top = self.size + more, (p.seq + p.size) & 0xFFFFFFFF
+                self.size, self.top = self.size + more, (at_ + p.size) & 0xFFFFFFFF
         if not p.data or self.held >= _HEAD * 2:
             return
         if self.base is None:
-            self.base = p.seq
-        at = (p.seq - self.base) & 0xFFFFFFFF
+            self.base = at_
+        at = (at_ - self.base) & 0xFFFFFFFF
         if at > 0x80000000 or at >= _HEAD or (at in self.parts and len(self.parts[at]) >= len(p.data)):
             return
         self.parts[at] = p.data
@@ -396,14 +425,19 @@ class Table:
                 self.over += 1
                 return None
             # Without its first packet, the side with the lower port is taken for the server and that is not relied on.
-            turned = p.proto == "TCP" and not syn and (p.flags & (_SYN | _ACK) == _SYN | _ACK or p.sport < p.dport)
+            turned = not syn and (
+                (p.flags & (_SYN | _ACK) == _SYN | _ACK or p.sport < p.dport)
+                if p.proto == "TCP"
+                else p.sport < _SHORT_LIVED <= p.dport
+            )
             key = back if turned else there
-            f = Flow(*key[1], p.proto, p.at, p.at, asked=syn or p.proto == "UDP")
+            f = Flow(*key[1], p.proto, p.at, p.at, asked=syn or (p.proto == "UDP" and not turned))
             self.flows[key] = f
             way, forth = (f.down, False) if turned else (f.up, True)
         f.last = max(f.last, p.at)
         if p.proto == "TCP":
-            f.answered |= not forth and p.flags & (_SYN | _ACK) == _SYN | _ACK
+            # Whoever says that he has received something was spoken to: one lost packet does not undo a connection.
+            f.answered |= bool(p.flags & _ACK) and not p.flags & _RST
             f.refused |= not forth and bool(p.flags & _RST)
         else:
             f.answered |= not forth
@@ -570,10 +604,29 @@ def server_hello(b: bytes) -> int:
         return 0
 
 
+def _way(path: str) -> str:
+    """A path to show: without who asks, without what is asked for, and without what may be a secret."""
+    rest = re.split(r"[?#;]", path, maxsplit=1)[0]
+    if m := re.match(r"(?i)[a-z][a-z0-9+.-]*://([^/]*)", rest):
+        rest = _host(m[1]) + rest[m.end() :]
+        host, slash, rest = rest.partition("/")
+    else:
+        host = slash = ""
+    return (host + slash + "/".join(x if not x or _WORD.fullmatch(x) else "(not shown)" for x in rest.split("/")))[:160]
+
+
+def _host(name: str) -> str:
+    """The name of a host without a user, a password or a port. Nothing when it is no such name."""
+    name = name.rpartition("@")[2]
+    if m := re.fullmatch(r"(\[[0-9a-fA-F:.]{2,45}\]|[A-Za-z0-9._-]{1,253})(?::\d{0,5})?", name):
+        return m[1]
+    return ""
+
+
 def _account(token: str) -> str:
     """Whose token it is, when it is one of Kubernetes. The token itself goes nowhere."""
     try:
-        body = json.loads(base64.urlsafe_b64decode(token.split(".")[1] + "=="))
+        body = loads_bounded(base64.urlsafe_b64decode(token.split(".")[1] + "=="))
         who = body.get("sub", "") if isinstance(body, dict) else ""
     except (IndexError, ValueError, binascii.Error, RecursionError):
         return ""
@@ -585,10 +638,10 @@ def _requests(data: bytes) -> Iterator[tuple[str, str, dict[str, str]]]:
     at = 0
     while at < len(data):
         if not data.startswith(_METHODS, at):
-            later = [i for m in _METHODS if (i := data.find(b"\r\n" + m, at)) >= 0]
-            if not later:
+            later = _NEXT_HEAD.search(data, at)
+            if later is None:
                 return
-            at = min(later) + 2
+            at = later.start() + 2
             continue
         end = data.find(b"\r\n\r\n", at)
         lines = data[at : end if end >= 0 else len(data)].decode("latin-1").split("\r\n")
@@ -663,6 +716,12 @@ class Cluster:
     def pod(self, ip: str, at: float) -> Pod | None:
         there = [p for p in self.pods.get(ip, []) if not p.host and p.start and p.start - 1 <= at <= p.end + 1]
         return there[0] if len(there) == 1 else None
+
+    def carries(self, p: Packet) -> bool:
+        """Whether a tunnel is one of the cluster's own. A pod can write any packet it likes into one that it sends."""
+        if any(not q.host for ip in (p.src, p.dst) for q in self.pods.get(ip, [])):
+            return False
+        return all(ip in self.nodes or _own(ip) for ip in (p.src, p.dst))
 
     def who(self, ip: str, at: float) -> str:
         if pod := self.pod(ip, at):
@@ -822,16 +881,36 @@ class Reader:
                 self.notes[f"times a connection was not held to the policies: it {why}"] += 1
         elif not f.asked:
             self.notes["connections began before the capture, so who began them is not known"] += 1
+            self._older(f)
         up, down = f.up.text(), f.down.text()
         if f.proto == "UDP":
             if f.sport == 443 and f.up.size:
                 self.notes["QUIC connections were not looked into"] += 1
             self._out(f, "")
             return
-        if len(up) < f.up.size and f.up.parts and f.up.base is not None and len(up) < min(f.up.size, 512):
+        if len(up) < min(f.up.size, 512):
             self.gaps["connections whose beginning has a gap, so what they carried is not known"] += 1
         name = self._tls(f, up, down) if up[:1] == b"\x16" and up[1:2] == b"\x03" else self._clear(f, up, down, local)
         self._out(f, name)
+
+    def _older(self, f: Flow) -> None:
+        """Who began it is not known, so it is held to the policies from both ends."""
+        if f.refused and not (f.up.size and f.down.size):
+            return
+        turned = Flow(f.server, f.sport, f.client, f.cport, f.proto, f.first, f.last)
+        (a, why), (b, _) = self.cluster.judged(f), self.cluster.judged(turned)
+        if a == b == "denied":
+            self.policy["denied"] += 1
+            self.asked[self.cluster.who(f.server, f.first)]["denied"] += 1
+            self.tell(
+                "medium", "a connection that is older than the capture is allowed by the NetworkPolicies in neither "
+                "direction", why,
+                "if it is also older than the policy, some network plugins leave it open: end it, and see whether it "
+                "comes back", f,
+            )  # fmt: skip
+        elif "denied" in (a, b) or "unknown" in (a, b):
+            self.policy["unknown"] += 1
+            self.notes["times a connection was not held to the policies: it began before the capture"] += 1
 
     def _out(self, f: Flow, name: str) -> None:
         if not f.asked or not (f.answered or f.up.size) or _own(f.server) or f.server in self.cluster.services:
@@ -901,13 +980,18 @@ class Reader:
     def _clear(self, f: Flow, up: bytes, down: bytes, local: bool) -> str:
         host = ""
         for method, path, heads in _requests(up):
-            host = host or heads.get("host", "").rpartition(":")[0] or heads.get("host", "")
+            host = host or _host(heads.get("host", ""))
+            if not local and re.match(r"(?i)[a-z][a-z0-9+.-]*://[^/?#@]*:[^/?#@]+@", path):
+                self.tell(
+                    "high", "a password was sent in clear", f"in the address of {method} {_way(path)}",
+                    "whoever is on the way has it: change it, and speak TLS there", f,
+                )  # fmt: skip
             self._metadata(f, method, path, down)
             kind, _, value = heads.get("authorization", "").partition(" ")
             if value and kind.lower() in ("bearer", "basic", "token") and not local:
                 who = _account(value)
                 what = "service account token" if who else "password" if kind.lower() == "basic" else "token"
-                where = one_line(path.partition("?")[0])[:120]
+                where = one_line(_way(path))[:120]
                 self.tell(
                     "high", f"a {what} was sent in clear",
                     f"in the Authorization header of {method} {where}" + (f"; it is of {one_line(who)}" if who else ""),
@@ -930,7 +1014,7 @@ class Reader:
     def _metadata(self, f: Flow, method: str, path: str, down: bytes) -> None:
         if f.server not in _METADATA:
             return
-        clean = one_line(path.partition("?")[0])[:160]
+        clean = one_line(_way(path))[:160]
         if _CREDENTIALS.search(path) and re.match(rb"HTTP/1\.[01] 200", down):
             self.tell(
                 "high", "the cloud gave its credentials to who asked the metadata service",
@@ -1076,12 +1160,23 @@ def report(
             cap.packets += 1
             cap.first, cap.last = min(cap.first or at, at), max(cap.last, at)
             p = decode(at, link, raw, cap, lambda ip, mac: reader.macs[ip].add(mac))
-            if p is not None and (reader.packet(p) or True):
+            way = []
+            while p is not None and p.carrier is not None:
+                way.append(p)
+                p = p.carrier
+            for inner in reversed(way):
+                # From the outside in, and no further than the first tunnel that is not the cluster's.
+                if p is None or not cluster.carries(p):
+                    reader.gaps["packets of tunnels that are not between nodes were not looked into"] += 1
+                    break
+                p = inner
+            if p is not None and p.proto != "IPIP" and (reader.packet(p) or True):
                 table.add(p)
         if table.over:
             reader.gaps[f"packets were left out, because there are more than {_FLOWS} connections"] += table.over
         flows += table.all()
     for one in flows:
+        limits.check_time("reading the connections", evidence=True)
         reader.flow(one)
         up = one.up.text()
         if up[:2] == b"\x16\x03" and (

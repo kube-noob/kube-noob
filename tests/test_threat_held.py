@@ -112,3 +112,9 @@ def test_the_command_and_a_file_that_is_something_else(tmp_path: Path) -> None:
     assert main(run) == 0
     assert main([*run, "--evidence", str(tmp_path / "p.json")]) == 1
     assert main([*run, "--evidence", str(tmp_path / "x.json")]) == 2
+
+
+def test_a_file_with_the_wrong_kinds_in_it_is_no_crash() -> None:
+    for bad in ([["T1"]], {"a": 1}, 7, None, [None, "T1190"]):
+        m = model({"recordedOn": "x", "attacks": [{"id": "a", "techniques": bad, "seenBy": bad}]})
+        assert m["evidence"]["counts"]["happened"] == 0

@@ -35,6 +35,7 @@ import json
 import os
 import queue
 import re
+import resource
 import select
 import signal
 import stat
@@ -71,10 +72,26 @@ _HUNG = 2.0
 _SWEEP = 10.0
 _LOOK = 1.0
 _BEAT = 30.0
+_WAITING = 4096
+_AT_ONCE = 128
+_HALF = re.compile("[\ud800-\udfff]")  # a byte of a name that is no letter, as Python holds it
 
 
 class SensorError(RuntimeError):
     """The kernel does not let it, and why."""
+
+
+class SensorDied(RuntimeError):
+    """A part of it has ended, so it cannot go on."""
+
+
+def _room() -> int:
+    most = resource.getrlimit(resource.RLIMIT_NOFILE)
+    with contextlib.suppress(OSError, ValueError):
+        resource.setrlimit(resource.RLIMIT_NOFILE, (most[1], most[1]))
+        most = resource.getrlimit(resource.RLIMIT_NOFILE)
+    # One read of the kernel's list opens as many files as it has events.
+    return _WAITING if most[0] == resource.RLIM_INFINITY else max(16, min(_WAITING, (most[0] - _AT_ONCE) // 2))
 
 
 def _z(at: float) -> str:
@@ -118,7 +135,7 @@ class Kernel:
 
     def events(self) -> Iterable[tuple[int, int, int]]:
         try:
-            data = os.read(self.fd, 65536)
+            data = os.read(self.fd, _AT_ONCE * _EVENT.size)
         except BlockingIOError:
             return
         at = 0
@@ -224,11 +241,14 @@ class Worker:
         self.strict = Kernel(True) if refuse else None
         self.boxes: dict[str, Box] = {}
         self.known: OrderedDict[int, Known] = OrderedDict()
-        self.work: queue.Queue[tuple[float, int, int, bool, str]] = queue.Queue(4096)
+        # Each one that waits holds a file open, and a node that starts much must not run this out of them: then it
+        # could not even answer. So the queue ends before the files do, and what does not fit is counted as lost.
+        self.work: queue.Queue[tuple[float, int, int, bool, str]] = queue.Queue(_room())
         self.lost = self.refused = self.told = 0
         self.stop = threading.Event()
         self.sums: OrderedDict[tuple[int, ...], str] = OrderedDict()
         self.skip: tuple[int, str] = (0, "")
+        self.why = ""
         self.own = {os.stat("/").st_dev}
         with contextlib.suppress(OSError):
             self.own.add(os.stat(f"{node.proc}/1/root/").st_dev)
@@ -299,6 +319,8 @@ class Worker:
         self.look()
         writer.start()
         while not self.stop.is_set() and (until is None or time.monotonic() < until):
+            if not writer.is_alive():
+                raise SensorDied("the part that writes has ended")
             if self.beat >= 0:
                 os.write(self.beat, b".")
             poll.poll(200)
@@ -350,35 +372,48 @@ class Worker:
             else:
                 try:
                     self._started(at, fd, pid, no, ident)
-                except OSError:
-                    self.lost += 1
+                except Exception as exc:  # noqa: BLE001 -- one that cannot be told must not end the telling
+                    self._failed(exc)
                 finally:
                     os.close(fd)
             now = time.monotonic()
-            if now - swept > _SWEEP and self.work.empty():
-                swept = now
-                self._sweep()
-            if self.lost > gone:
-                self._line(
-                    {"rate_limit_info": {"number_of_dropped_process_events": str(self.lost - gone)}}, time.time()
-                )
-                gone = self.lost
-            if now - beat > _BEAT:
-                # So that a quiet node and a dead sensor are not the same to who reads this.
-                beat = now
-                self._line({"test": {"arg0": str(self.told)}}, time.time())
+            try:
+                if now - swept > _SWEEP and self.work.empty():
+                    swept = now
+                    self._sweep()
+                if self.lost > gone:
+                    self._line(
+                        {"rate_limit_info": {"number_of_dropped_process_events": str(self.lost - gone)}}, time.time()
+                    )
+                    gone = self.lost
+                if now - beat > _BEAT:
+                    # So that a quiet node and a dead sensor are not the same to who reads this.
+                    beat = now
+                    self._line({"test": {"arg0": str(self.told)}}, time.time())
+            except Exception as exc:  # noqa: BLE001 -- the same
+                self._failed(exc, count=self.lost == gone)
+
+    def _failed(self, exc: Exception, *, count: bool = True) -> None:
+        self.lost += count
+        if (why := f"{type(exc).__name__}: {exc}") != self.why:
+            self.why = why
+            self.tell(f"NOT TOLD: {why}")
 
     def _line(self, body: Obj, at: float) -> None:
-        self.out.write(json.dumps({**body, "node_name": self.node.name, "time": _z(at)}, ensure_ascii=False) + "\n")
+        line = json.dumps({**body, "node_name": self.node.name, "time": _z(at)}, ensure_ascii=False)
+        # A name on Linux is bytes and need not be text. What is no letter is written as its number.
+        self.out.write(_HALF.sub(lambda m: f"\\\\x{ord(m[0]) & 0xFF:02x}", line) + "\n")
         self.out.flush()
 
     def _started(self, at: float, fd: int, pid: int, no: bool, ident: str) -> None:
         held = os.fstat(fd)
         binary = os.readlink(f"/proc/self/fd/{fd}")
         head = os.pread(fd, 4096, 0)
-        if self.skip == (pid, binary.rpartition("/")[2]):
-            self.skip = (0, "")  # the loader, or the shell of a script, of the start that was just told
-            return
+        box = self.boxes.get(ident) or (Box(ident, 0.0, *self.node.called(ident)) if ident else None)
+        # The loader, or the shell of a script, of the start that was just told. It is left out only when it is known
+        # to be of the image: what somebody brought along is told, whatever it was started by.
+        image = box is None or (box.began > 0 and held.st_ctime <= box.began)
+        follows = self.skip == (pid, binary.rpartition("/")[2]) and image and not no
         script = head[:2] == b"#!"
         if script:
             words = head[2:].split(b"\n")[0].split()
@@ -386,7 +421,8 @@ class Worker:
         else:
             loader = _LOADER.search(head)
             self.skip = pid, os.fsdecode(loader[1]) if loader else ""
-        box = self.boxes.get(ident) or (Box(ident, 0.0, *self.node.called(ident)) if ident else None)
+        if follows:
+            return
         args, sure = "", False
         inode = (held.st_dev, held.st_ino)
         if not no:
@@ -425,6 +461,8 @@ class Worker:
         if key not in self.sums:
             if held.st_size > _HASHED or not stat.S_ISREG(held.st_mode):
                 return ""
+            if self.work.qsize() > self.work.maxsize // 2:
+                return ""  # with this many waiting, that it was started matters more than its sum
             h, at = hashlib.sha256(), 0
             while part := os.pread(fd, 1 << 20, at):
                 h.update(part)

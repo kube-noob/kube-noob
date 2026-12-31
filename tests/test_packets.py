@@ -7,12 +7,14 @@ import base64
 import io
 import json
 import struct
+import time
 from typing import Any
 
 import pytest
 
 from kube_noob import packets as P
 from kube_noob.cli import main
+from tests import bounds
 
 WEB, DB, META = "10.0.0.2", "10.0.0.3", "169.254.169.254"
 T0 = 1_798_740_000.0  # 2026-12-31T18:00:00Z
@@ -295,3 +297,112 @@ def test_the_command_reads_stdin_and_an_accepted_one_is_not_counted(
     assert main(["posture", "packets", str(f), "--accept", "nothing"]) == 1
     (tmp_path / "bad").write_text("hello")
     assert main(["posture", "packets", str(tmp_path / "bad")]) == 2
+
+
+def raw(src: str, dst: str, sp: int, dp: int, seq: int, flags: int, data: bytes = b"") -> bytes:
+    return ether(src, dst, 6, struct.pack(">HHIIBBHHH", sp, dp, seq, 0, 0x50, flags, 1000, 0, 0) + data)
+
+
+@pytest.mark.parametrize(
+    "rest",
+    [
+        [(DB, WEB, 6379, 40001, 901, 0x18, b"world")],  # the answer to the first packet was lost
+        [(WEB, DB, 40001, 6379, 101, 0x18, b"hello")],  # only one way was captured
+        [(WEB, DB, 40001, 6379, 101, 0x10, b"")],
+    ],
+)
+def test_one_lost_packet_does_not_hide_a_denied_connection(rest: list[Any]) -> None:
+    w = Wire()
+    w.put(raw(WEB, DB, 40001, 6379, 100, 2))
+    for x in rest:
+        w.put(raw(*x))
+    assert "a connection that the NetworkPolicies deny was made" in whats(ask(w))
+
+
+def test_the_beginning_is_found_when_it_comes_second_and_missed_aloud_when_it_does_not_come() -> None:
+    head = b"GET /x HTTP/1.1\r\nHost: a\r\nAuthorization: Basic dXNlcjpwYXNz\r\n\r\n"
+    for opened in (True, False):
+        w = Wire()
+        if opened:
+            w.put(raw(WEB, DB, 40001, 5432, 100, 2))
+            w.put(raw(DB, WEB, 5432, 40001, 900, 0x12))
+        w.put(raw(WEB, DB, 40001, 5432, 111, 0x18, head[10:]))
+        w.put(raw(WEB, DB, 40001, 5432, 101, 0x18, head[:10]))
+        assert "a password was sent in clear" in whats(ask(w)), opened
+    w = Wire()
+    w.put(raw(WEB, DB, 40001, 5432, 100, 2))
+    w.put(raw(DB, WEB, 5432, 40001, 900, 0x12))
+    w.put(raw(WEB, DB, 40001, 5432, 111, 0x18, head[10:]))
+    r = ask(w)
+    assert any("beginning has a gap" in x for x in r["notDetermined"]) and P.exit_code(r) == 5
+
+
+def test_a_secret_in_a_path_or_an_address_is_not_printed() -> None:
+    w = Wire()
+    auth = b"\r\nAuthorization: Bearer abc\r\n\r\n"
+    w.tcp(WEB, "8.8.8.8", 80, b"POST /bot7712345678:AAH-SECRETTOKEN/sendMessage HTTP/1.1\r\nHost: api.example" + auth)
+    w.tcp(
+        WEB,
+        "8.8.4.4",
+        80,
+        b"GET http://admin:hunter2@internal.example/x HTTP/1.1\r\nHost: admin:hunter2@internal.example" + auth,
+    )
+    w.tcp(WEB, DB, 5432, b"GET /api/v1/namespaces/shop/secrets/db-0 HTTP/1.1\r\nHost: k" + auth)
+    r = ask(w)
+    told = json.dumps(r) + P.text(r)
+    assert not any(x in told for x in ("SECRETTOKEN", "7712345678", "hunter2", "admin"))
+    assert "POST /(not shown)/sendMessage" in told and "/api/v1/namespaces/shop/secrets/db-0" in told
+    assert "a password was sent in clear" in whats(r) and "internal.example" in told
+
+
+def vxlan(inner: bytes) -> bytes:
+    return b"\x08\0\0\0\0\0\x01\0" + inner
+
+
+def test_a_pod_cannot_put_words_into_the_mouth_of_another_with_a_tunnel_of_its_own() -> None:
+    inner = [raw(DB, WEB, 40001, 22, 100, 2), raw(WEB, DB, 22, 40001, 900, 0x12)]
+    shut = json.loads(
+        json.dumps(POLICY).replace('"app": "db"', '"app": "web"').replace('"name": "db"', '"name": "web"')
+    )
+    for src, dst in ((WEB, "1.2.3.4"), (WEB, "10.0.0.9"), ("192.168.1.1", "1.2.3.4")):
+        w = Wire()
+        for x in inner:
+            w.udp(src, dst, 50000, 4789, vxlan(x))
+        r = ask(w, [*CLUSTER, shut])
+        assert not r["findings"] and any("tunnels" in x for x in r["notDetermined"]) and P.exit_code(r) == 5
+    w = Wire()
+    for x in inner:
+        w.udp("192.168.1.1", "192.168.1.2", 50000, 4789, vxlan(x))
+    assert "a connection that the NetworkPolicies deny was made" in whats(ask(w, [*CLUSTER, shut]))
+
+
+def test_an_answer_that_comes_first_is_not_taken_for_a_question() -> None:
+    allow = json.loads(json.dumps(POLICY))
+    allow["spec"]["ingress"][0]["ports"] = [{"port": 8125, "protocol": "UDP"}]
+    shut = json.loads(
+        json.dumps(POLICY).replace('"app": "db"', '"app": "web"').replace('"name": "db"', '"name": "web"')
+    )
+    objects = [*CLUSTER[:3], allow, shut]
+    w = Wire()
+    w.udp(DB, WEB, 8125, 40555, b"answer")
+    w.udp(WEB, DB, 40555, 8125, b"again")
+    r = ask(w, objects)
+    assert not r["findings"] and any("began before the capture" in x for x in r["notes"])
+    # The same ports, and no direction in which it would be allowed.
+    w = Wire()
+    w.udp(DB, WEB, 9999, 40555, b"answer")
+    assert "allowed by the NetworkPolicies in neither direction" in whats(ask(w, objects))[0]
+
+
+def test_many_false_beginnings_do_not_take_minutes() -> None:
+    data = b"\r\nGET x" * 200_000
+    took = time.perf_counter()
+    assert not list(P._requests(data[:80_000]))
+    took = time.perf_counter() - took
+    with bounds.bounded(bounds.LINEAR, honest_seconds=max(took * 20, 0.05), guards="each looks only for the next head"):
+        assert not list(P._requests(data))
+
+
+def test_a_token_that_is_nested_without_end_is_no_token() -> None:
+    body = base64.urlsafe_b64encode(b'{"sub":' + b"[" * 100_000).decode()
+    assert P._account(f"a.{body}.b") == ""

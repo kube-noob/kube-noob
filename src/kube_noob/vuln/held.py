@@ -68,6 +68,10 @@ def _rows(v: Any) -> list[Obj]:
     return [x for x in v if isinstance(x, dict)] if isinstance(v, list) else []
 
 
+def _strings(v: Any) -> set[str]:
+    return {x for x in v if isinstance(x, str)} if isinstance(v, list) else set()
+
+
 def _is(ref: str, seen: str) -> bool:
     """Whether what was seen (``namespace/pod`` or ``namespace/workload``) is of ``Kind/namespace/name``."""
     parts = ref.partition("[")[0].split("/")
@@ -215,10 +219,10 @@ def hold(model: Obj, files: Iterable[tuple[str, str]]) -> None:
             ]
             t["seen"] = {"word": word, "facts": facts}
             ids = {str(a.get("id")) for a in t["attack"]}
-            tried = [a for a in attacks if ids & set(a.get("techniques") or [])]
+            tried = [a for a in attacks if ids & _strings(a.get("techniques"))]
             if tried:
-                fires = sorted({str(x) for a in tried for x in a.get("seenBy") or []})
-                blind = sorted(str(a.get("id")) for a in tried if not a.get("seenBy"))
+                fires = sorted({str(x) for a in tried for x in _strings(a.get("seenBy"))})
+                blind = sorted(str(a.get("id")) for a in tried if not _strings(a.get("seenBy")))
                 t["seen"]["detection"] = {"recordings": len(tried), "rules": fires, "notSeen": blind}
             if word == "not looked at":
                 t["seen"]["next"] = "kube-noob " + _NEXT[tid]
