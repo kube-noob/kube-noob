@@ -24,10 +24,16 @@ from kube_noob.vuln.reports import ScanReport
 
 Obj = dict[str, Any]
 _CVE = re.compile(r"CVE-\d{4}-\d{4,19}\Z")
-_JUST_FILES = re.compile(r"(?:METADATA|PKG-INFO|package\.json|installed\.json|\.gemspec|\.deps\.json|\.egg-info)\Z")
+#: Folders of programs. Elsewhere a name with an ending is a library, a list or a script that something else reads.
+_PROGRAMS = re.compile(
+    r"(?:\A|/)s?bin/[^/]+\Z|\A(?!.*(?:/METADATA|/RECORD|/PKG-INFO|/Gemfile|/Pipfile)\Z)(?:.*/)?[^/.]+\Z"
+)
+    r"(?:\A|/)s?bin/[^/]+\Z|\A(?!.*(?:/METADATA|/RECORD|/PKG-INFO|/Gemfile|/Pipfile)\Z)(?:.*/)?[^/.]+\Z"
+)
 LIMITS = [
     "A policy is asked when a pod is made. What runs already goes on until you restart it with the fix.",
-    "A rule for a request stops the request that it describes. The same hole can often be used with another one.",
+    "A rule for a request stops the request that it describes. The same hole can often be used with another one, and "
+    "Istio compares letter by letter: a value in capitals or written in another way gets past it.",
 ]
 
 
@@ -72,6 +78,8 @@ def shape(text: str) -> Shape:
         raise ActError(f"--request {text[:80]!r}: a method is one word in capitals")
     if set(said) == {"method"} and not headers:
         raise ActError(f"--request {text[:80]!r}: that is every request with this method: say what else it has")
+    if not re.search(r"[^*/ ]", "".join([*(v for k, v in said.items() if k != "method"), *(v for _, v in headers)])):
+        raise ActError(f"--request {text[:80]!r}: that is every request: say what is in the one that uses the hole")
     return Shape(
         said.get("path", ""), said.get("method", ""), said.get("query", ""), said.get("body", ""), tuple(headers)
     )
@@ -114,12 +122,16 @@ def istio(cve: str, shapes: Sequence[Shape], workloads: Mapping[str, Mapping[str
     return out
 
 
-def _rx(value: str) -> str:
-    """A value with * as a regular expression that ModSecurity and Coraza take between double quotes."""
-    parts = [
-        re.sub(r"[^\w/ -]", lambda m: f"\\x{ord(m[0]):02x}" if ord(m[0]) < 256 else m[0], p) for p in value.split("*")
-    ]
-    return "^" + ".*".join(parts) + "$"
+def _rx(value: str, path: bool = False) -> str:
+    """A value with * as a regular expression that ModSecurity and Coraza take between double quotes. Of a path, the
+    server drops what is behind a ``;`` in each part (/actuator;x=1/env), so it is looked past."""
+
+    def plain(text: str) -> str:
+        out = re.sub(r"[^\w/ -]", lambda m: f"\\x{ord(m[0]):02x}" if ord(m[0]) < 256 else m[0], text)
+        return out.replace("/", "(?:;[^/]*)?/+") if path else out
+
+    end = "(?:;[^/]*)?$" if path else "$"
+    return "^" + ".*".join(plain(p) for p in value.split("*")) + end
 
 
 def modsecurity(cve: str, shapes: Sequence[Shape]) -> str:
@@ -133,14 +145,20 @@ def modsecurity(cve: str, shapes: Sequence[Shape]) -> str:
     for n, s in enumerate(shapes, 1):
         tests: list[tuple[str, str, str]] = []
         if s.path:
-            tests.append(("REQUEST_FILENAME", _rx(s.path), "t:none,t:urlDecodeUni,t:normalizePath"))
+            tests.append(("REQUEST_FILENAME", f"(?i){_rx(s.path, True)}", "t:none,t:urlDecodeUni,t:normalizePath"))
         if s.method:
             tests.append(("REQUEST_METHOD", _rx(s.method), "t:none"))
-        tests += [(f"REQUEST_HEADERS:{k}", _rx(v), "t:none,t:urlDecodeUni") for k, v in s.headers]
+        tests += [(f"REQUEST_HEADERS:{k}", f"(?i){_rx(v)}", "t:none,t:urlDecodeUni") for k, v in s.headers]
         if s.query:
-            tests.append(("QUERY_STRING", _rx(s.query), "t:none,t:urlDecodeUni"))
+            tests.append(("QUERY_STRING", f"(?i){_rx(s.query)}", "t:none,t:urlDecodeUni"))
         if s.body:
-            tests.append(("REQUEST_BODY", f"(?s){_rx(s.body)}", "t:none,t:urlDecodeUni"))
+            tests.append(
+                (
+                    "REQUEST_BODY|ARGS_POST|ARGS_POST_NAMES|FILES_NAMES",
+                    f"(?si){_rx(s.body)}",
+                    "t:none,t:urlDecodeUni,t:jsDecode",
+                )
+            )
         for i, (what, rx, change) in enumerate(tests):
             chain = "chain" if i + 1 < len(tests) else ""
             does = f"id:{first + n},phase:2,deny,status:403,log,msg:'{cve}'" if i == 0 else ""
@@ -152,20 +170,20 @@ def modsecurity(cve: str, shapes: Sequence[Shape]) -> str:
 # -- whether it ever ran -----------------------------------------------------------------------------------------------
 
 
-def ran(paths: Iterable[str], pods: set[str], seen: rhacs_run.Processes) -> Obj:
-    """Whether a program at these paths was started in these pods, going by what Tetragon wrote down."""
+def ran(paths: Iterable[str], boxes: set[tuple[str, str]], seen: rhacs_run.Processes) -> Obj:
+    """Whether a program at these paths was started in these containers (pod and name), going by what Tetragon wrote."""
     files = {f"/{p.partition('!')[0].lstrip('/')}" for p in paths}
-    runs = {p for p in files if not _JUST_FILES.search(p)}
+    runs = {p for p in files if _PROGRAMS.search(p) or p.endswith((".jar", ".war", ".ear"))}
     if not runs:
         why = (
-            "it is a library in source, and a sensor sees the program that loads it"
+            "it is a library or a list, and a sensor only sees the program that loads it"
             if files
             else "its files are not known"
         )
         return {"answer": "not known", "why": why}
     times: list[tuple[str, str, str]] = []
     for p in seen.known.values():
-        if f"{p.namespace}/{p.pod}" not in pods:
+        if (f"{p.namespace}/{p.pod}", p.container) not in boxes:
             continue
         given = rhacs_run.arguments(p.args) if any(r.endswith(".jar") for r in runs) else []
         if p.binary in runs or runs & set(given):
@@ -181,9 +199,9 @@ def ran(paths: Iterable[str], pods: set[str], seen: rhacs_run.Processes) -> Obj:
             "in": sorted({t[1] for t in times})[:20],
             "startedBy": sorted({t[2] for t in times if t[2]})[:10],
         }
-    told = any(f"{p.namespace}/{p.pod}" in pods for p in seen.known.values())
+    told = any((f"{p.namespace}/{p.pod}", p.container) in boxes for p in seen.known.values())
     if not told:
-        return {"answer": "not known", "why": "the export has no process of these pods"}
+        return {"answer": "not known", "why": "the export has no process of these containers"}
     if seen.lost or seen.unread or seen.more:
         return {"answer": "not known", "why": "it was not seen, and the export has gaps"}
     return {"answer": "not seen", "why": "none was started while this was recorded"}
@@ -245,9 +263,17 @@ def _places(objects: Sequence[Obj]) -> tuple[list[running.Box], dict[str, str], 
     return boxes, affected._workloads(objects), labels, gaps
 
 
+#: Labels of one pod or one revision, by which the next one would not be found
 _OWN = re.compile(
-    r"pod-template-hash|controller-revision-hash|.*(?:statefulset\.kubernetes\.io|job-name|controller-uid).*"
+    r".*(?:pod-template-hash|revision-hash|pod-index|completion-index|job-name|controller-uid|template-generation).*"
+    r"|(?:.*\.)?statefulset\.kubernetes\.io/.*"
 )
+
+
+def _common(pods: Iterable[Mapping[str, str]]) -> dict[str, str]:
+    """The labels that all pods of a workload have, and that its next one will have too."""
+    held = [dict(p) for p in pods]
+    return {k: v for k, v in held[0].items() if all(p.get(k) == v for p in held) and not _OWN.fullmatch(k)}
 
 
 def act(q: Asked, now: datetime) -> tuple[Obj, dict[str, Any]]:
@@ -300,7 +326,7 @@ def act(q: Asked, now: datetime) -> tuple[Obj, dict[str, Any]]:
                 "layer": _brought(image, row),
             }
             if q.events is not None:
-                entry["ran"] = ran(row.paths, pods, q.events)
+                entry["ran"] = ran(row.paths, {(b.pod, b.name) for b in here}, q.events)
             entries.append(entry)
         what = ", ".join(sorted({f"{x.package} {x.installed}" for x in rows}))[:120]
         for d in ids | {b.pinned.rpartition(":")[2] for b in here if b.pinned}:
@@ -366,7 +392,10 @@ def _files(
         fits = [s for s in q.shapes if not _in_istio(s)]
         gaps += [f"no rule for Istio: {why}" for s in q.shapes if (why := _in_istio(s))]
         pods = {b.partition("[")[0] for i in images for b in i["containers"]}
-        by = {made.get(p, p): {k: v for k, v in labels.get(p, {}).items() if not _OWN.fullmatch(k)} for p in pods}
+        of: dict[str, list[Obj]] = {}
+        for p in pods:
+            of.setdefault(made.get(p, p), []).append(labels.get(p, {}))
+        by = {who: _common(them) for who, them in of.items()}
         for who in [w for w, kept in by.items() if not kept]:
             gaps.append(f"no rule for Istio: {who} has no label to find it by")
             del by[who]

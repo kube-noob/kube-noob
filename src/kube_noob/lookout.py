@@ -35,7 +35,7 @@ from kube_noob.containment import processes, runtime, sensors
 Obj = dict[str, Any]
 LEVELS = ("info", "low", "medium", "high", "critical")
 _TREE = 200_000  # processes that are remembered, for what is above a new one
-_KEPT = 5_000  # lines that are kept of one incident
+_ROOM = {"signal": 2_000, "audit": 2_000, "events": 4_000}  # steps that are kept of one incident
 _ENTER = timedelta(seconds=15)  # between a request for exec and the program that it starts
 _MAIN = timedelta(seconds=2)  # a container's own first program starts with it
 _WRITABLE = ("/tmp/", "/var/tmp/", "/dev/shm/", "/run/user/")  # noqa: S108 -- where to look, and nothing is written
@@ -46,6 +46,7 @@ _SERVERS = {
 }  # fmt: skip
 _HASHED = re.compile(r"(.+?)(?:-[a-f0-9]{8,10})?-[a-z0-9]{5}\Z")
 _POD = "authentication.kubernetes.io/pod-name"
+_STARTS = "start something"
 _INTO = {"exec", "attach", "portforward", "ephemeralcontainers", "proxy"}
 
 
@@ -100,6 +101,20 @@ class Usual:
         began = _day(one["from"]) or at
         return "learning" if at - began < self.learn else "new"
 
+    def accept(self, what: str) -> None:
+        """NAMESPACE/WORKLOAD/CONTAINER=PROGRAM: somebody looked at it, and it is as it should be."""
+        key, eq, program = what.partition("=")
+        if not eq or not program or key.count("/") != 2:
+            raise WatchError(f"--accept takes NAMESPACE/WORKLOAD/CONTAINER=PROGRAM, and not {what[:100]}")
+        self.held.setdefault(key, {"from": _z(datetime.now(UTC)), "programs": {}})["programs"][program] = 1
+
+    def late(self, space: str, container: str, at: datetime) -> bool:
+        """Whether a container is new in a workload that is known: a debugging container, or a release that has one
+        more. ``space`` is what the keys of the workload begin with."""
+        if f"{space}{container}" in self.held:
+            return False
+        return any(k.startswith(space) and at - (_day(v["from"]) or at) >= self.learn for k, v in self.held.items())
+
     def add(self, key: str, binary: str) -> None:
         programs = self.held[key]["programs"]
         if len(programs) < 5_000:
@@ -128,10 +143,13 @@ class Incident:
     #: Who came in: user, address, verb and time, and how sure that is
     entered: list[Obj] = field(default_factory=list)
     #: Programs that were started from outside, and no request is known yet: the API server writes its log in batches
-    wants: list[tuple[datetime, str]] = field(default_factory=list)
+    wants: list[tuple[datetime, str, str]] = field(default_factory=list)
     timeline: list[Obj] = field(default_factory=list)
     lines: int = 0
     more: int = 0
+    steps: int = 0
+    #: How many more steps of each kind are kept: noise takes no room from what is told or from the requests
+    room: dict[str, int] = field(default_factory=dict)
     chain: str = "0" * 64
     told: str = ""
     since: int = 0
@@ -179,7 +197,7 @@ class Engine:
         self.lost: list[Obj] = []
         self.quiet_ones = 0
         self.span: dict[str, list[datetime]] = {}
-        self.now = datetime.fromtimestamp(0, UTC)
+        self.now = self.pruned = datetime.fromtimestamp(0, UTC)
 
     # processes
 
@@ -224,32 +242,43 @@ class Engine:
         number = str(raw.get("exec_id") or "")
         p = self.tree.get(number) or rhacs_run._process(raw)
         at = _day(told.at) or self.now
-        if told.probe or rhacs_run._runs_init(p):
+        if told.probe or self._engine_itself(p):
             return
         where = (told.ns, told.pod)
         above = self.bad.get(p.parent)
         entered = self._entered(raw, p, at)
         signals = self._judge(told, p, entered)
-        key = f"{told.ns}/{self._workload(p)}/{told.container}"
-        usual = self.usual.ask(key, told.binary, at)
-        strange = above is not None or entered or any(LEVELS.index(s["level"]) >= 3 for s in signals)
+        space = f"{told.ns}/{self._workload(p)}/"
+        late = self.usual.late(space, told.container, at)
+        usual = self.usual.ask(f"{space}{told.container}", told.binary, at)
         if _name(told.parent) in _SERVERS and _name(told.binary) in _SHELLS:
             # A server that starts a shell is how a hole in it looks. Some do so by design, and that is learned.
             level = "high" if usual == "new" else "medium"
             signals.append(_signal("server-shell", level, f"{_name(told.parent)} started {_name(told.binary)}"))
-        if usual == "new" and not told.unrecorded:
-            signals.append(_signal("unusual", "medium", f"{told.binary} never ran in this container before"))
-        elif usual == "learning" and not strange:
-            self.usual.add(key, told.binary)
+        if late:
+            signals.append(
+                _signal("new-container", "medium", f"{told.container} is a container that this workload had not")
+            )
+        if usual == "new":
+            what = f"{told.binary} never ran in this container before"
+            signals.append(
+                _signal("unrecorded", "medium", f"a program ran of which this is not known: {told.unrecorded}")
+                if told.unrecorded
+                else _signal("unusual", "medium", what)
+            )
         if usual == "known" and above is None and not entered:
             # What it always did is told once by a policy, and not as an attack.
-            signals = [
-                s for s in signals if s["kind"] not in ("policy", "server-shell") or LEVELS.index(s["level"]) >= 3
-            ]
+            signals = [s for s in signals if s["kind"] not in ("policy", "server-shell") or s["level"] in LEVELS[3:]]
+        entered = entered or late
+        # What opens an incident is not learned, but for RHACS's policies, which name much that is ordinary.
+        odd = {s["kind"] for s in signals if LEVELS.index(s["level"]) >= self.opens} - {"policy"}
+        if usual == "learning" and not (above or entered or odd or where in self.open):
+            self.usual.add(f"{space}{told.container}", told.binary)
         if above is not None or entered or signals:
             step = {"at": _z(at), "of": "process", "what": f"{told.binary} {told.args}".strip()[:500],
                     "container": told.container, "by": told.parent, "uid": p.uid}  # fmt: skip
-            who = self._who_came(where, told.container, at) if entered else None
+            how = "ephemeralcontainers" if late else "exec"
+            who = self._who_came(where, told.container, at, how) if entered else None
             if who:
                 step["user"] = who["user"]
             self._add(where, at, signals, step, text, "events", p, told.node, told.container, who)
@@ -258,11 +287,19 @@ class Engine:
                 while len(self.bad) > _TREE:
                     self.bad.popitem(last=False)
 
+    def _engine_itself(self, p: rhacs_run._Process) -> bool:
+        """The container engine's own step before a program: `/proc/self/exe init`, started from the node. The same
+        path started by a program in the pod is that program's, and is how one runs without a file."""
+        if not rhacs_run._runs_init(p) or p.args.strip() != "init":
+            return False
+        above = self.tree.get(p.parent)
+        return above is None or not (above.number or above.pod)
+
     def _entered(self, raw: Obj, p: rhacs_run._Process, at: datetime) -> bool:
         """Whether somebody had this program started from outside: what is above it is the container's engine, and the
         container was there before it."""
         above = self.tree.get(p.parent)
-        if above is not None and above.number and not rhacs_run._runs_init(above):
+        if above is not None and (above.number or above.pod) and not self._engine_itself(above):
             return False
         if above is None and p.parent:
             return False  # its parent was started before this looked, so nothing is known of it
@@ -366,8 +403,15 @@ class Engine:
         parts = str(user.get("username") or "").split(":")
         if from_pod and parts[:2] == ["system", "serviceaccount"] and len(parts) == 4:
             where = (parts[2], from_pod)
-            if where in self.open and (deed := _deed(one["verb"], ref)):
-                signals.append(_signal("token", "high", f"the pod's own token was used to {deed}"))
+            if done and (deed := _deed(one["verb"], ref)):
+                usual = self.usual.ask(f"token of {parts[2]}/{parts[3]}", deed, at)
+                if where in self.open:
+                    signals.append(_signal("token", "high", f"the pod's own token was used to {deed}"))
+                elif usual == "new":  # with the audit log alone this is what is seen of an intruder in a pod
+                    level = "medium" if deed == _STARTS else "high"
+                    signals.append(_signal("token", level, f"the pod's token was used to {deed}, which it never did"))
+                elif usual == "learning":
+                    self.usual.add(f"token of {parts[2]}/{parts[3]}", deed)
             if signals or where in self.open:
                 self._add(where, at, signals, {**step, "with": "the pod's own token"}, text, "audit", None)
                 return
@@ -388,26 +432,27 @@ class Engine:
         m = _HASHED.match(p.pod)
         return m[1] if m else p.pod
 
-    def _who_came(self, where: tuple[str, str], container: str, at: datetime) -> Obj | None:
+    def _who_came(self, where: tuple[str, str], container: str, at: datetime, how: str) -> Obj | None:
         """The request that had this program started. Two that fit are both named, and it is said."""
         fits = [
             x
             for x in self.asked.get(where, ())
-            if -timedelta(seconds=2) <= at - x.at <= _ENTER and x.container in ("", container)
+            if -timedelta(seconds=2) <= at - x.at <= _ENTER and x.what == how and x.container in ("", container)
         ]
         if not fits:
             return None
         users = list(dict.fromkeys(x.user for x in fits))
         last = fits[-1]
+        more = f" or {len(users) - 5} more" if len(users) > 5 else ""
         return {
-            "user": " or ".join(users[:5]), "from": last.source, "how": last.what, "at": _z(last.at),
+            "user": " or ".join(users[:5]) + more, "from": last.source, "how": last.what, "at": _z(last.at),
             "sure": len(users) == 1,
         }  # fmt: skip
 
     def _late(self, where: tuple[str, str]) -> None:
         i = self.open.get(where)
         for want in list(i.wants) if i else ():
-            who = self._who_came(where, want[1], want[0])
+            who = self._who_came(where, want[1], want[0], want[2])
             if i and who:
                 i.wants.remove(want)
                 if who not in i.entered:
@@ -418,12 +463,20 @@ class Engine:
     def _seen(self, what: str, at: datetime | None) -> None:
         if at is None:
             return
+        if at > datetime.now(UTC) + timedelta(hours=1):
+            # A time that has not come yet would close what is open and keep all else open for ever.
+            self.unread += 1
+            return
         held = self.span.setdefault(what, [at, at])
         held[0], held[1] = min(held[0], at), max(held[1], at)
         if at > self.now:
             self.now = at
             for key in [k for k, i in self.open.items() if at - i.last > self.quiet]:
                 self._close(key)
+            if at - self.pruned > timedelta(minutes=1):
+                self.pruned = at
+                for where in [k for k, x in self.asked.items() if at - x[-1].at > self.quiet]:
+                    del self.asked[where]
 
     def _add(
         self, where: tuple[str, str], at: datetime, signals: list[Obj], step: Obj, line: str, source: str,
@@ -446,8 +499,8 @@ class Engine:
         i.containers |= {container} - {""}
         if who and who not in i.entered:
             i.entered.append(who)
-        elif not who and any(s["kind"] == "entered" for s in signals):
-            i.wants.append((at, container))
+        elif not who and len(i.wants) < 100 and (kinds := {s["kind"] for s in signals} & {"entered", "new-container"}):
+            i.wants.append((at, container, "exec" if "entered" in kinds else "ephemeralcontainers"))
         fresh = []
         for s in signals:
             key = (s["kind"], s["what"])
@@ -458,11 +511,14 @@ class Engine:
                 continue
             i.signals[key] = {**s, "at": _z(at), "last": _z(at), "count": 1}
             fresh.append(i.signals[key])
-        if len(i.timeline) < _KEPT:
+        i.steps += 1
+        kind = "signal" if fresh else source
+        if i.room.setdefault(kind, _ROOM[kind]) > 0:
+            i.room[kind] -= 1
             i.timeline.append({**step, **({"signals": [s["what"] for s in signals]} if signals else {})})
+            self._keep(i, line, source)
         else:
             i.more += 1
-        self._keep(i, line, source)
         level = max((LEVELS.index(s["level"]) for s in i.signals.values()), default=0)
         # Three things that are odd in different ways, in one pod, are more than each.
         if level == 2 and len({k for k, _ in i.signals}) >= 3:
@@ -492,17 +548,18 @@ class Engine:
     def _close(self, key: tuple[str, str]) -> None:
         i = self.open.pop(key)
         self.done.append(i)
+        if self.keep is not None:  # the last line says how many there are, so that an end that is cut off is seen
+            with (self.keep / f"{i.id}.jsonl").open("a", encoding="utf-8") as f:
+                f.write(json.dumps({"end": i.lines, "sum": i.chain, "leftOut": i.more}) + "\n")
         self.quiet_ones += not i.told
         if i.told:
-            self.say({"kind": "closed", **head(i), "steps": len(i.timeline) + i.more, "untold": i.since})
+            self.say({"kind": "closed", **head(i), "steps": i.steps, "untold": i.since})
         if len(self.done) > 1_000:
             del self.done[0]
 
     def _keep(self, i: Incident, line: str, source: str) -> None:
         """The line itself, on the disk before the pod is gone. Each line's sum holds the one before it, so a line that
         is taken out or changed later is seen."""
-        if i.lines >= _KEPT:
-            return
         i.lines += 1
         i.chain = hashlib.sha256(f"{i.chain}{line}".encode()).hexdigest()
         if self.keep is not None:
@@ -529,7 +586,7 @@ def _deed(verb: str, ref: Obj) -> str:
         return "change who may do what"
     makes = {"pods", "deployments", "daemonsets", "statefulsets", "jobs", "cronjobs", "replicasets"}
     if what in makes and not sub and verb in ("create", "patch", "update"):
-        return "start something"
+        return _STARTS
     return ""
 
 
@@ -586,17 +643,24 @@ def head(i: Incident) -> Obj:
 
 def verify(path: Path) -> tuple[int, str]:
     """Reads what was kept of an incident: how many lines, and what is wrong with them, or nothing."""
-    chain, n = "0" * 64, 0
+    chain, n, over = "0" * 64, 0, False
     for text in path.read_text(encoding="utf-8").splitlines():
         try:
             row = json.loads(text)
+            if over:
+                return n, "something was written after its end"
+            if "end" in row:
+                if row["end"] != n or row["sum"] != chain:
+                    return n, "its end does not fit what is before it"
+                over = True
+                continue
             chain = hashlib.sha256(f"{chain}{row['line']}".encode()).hexdigest()
             if row["n"] != n + 1 or row["sum"] != chain:
                 return n, f"line {n + 1} is not the one that was written there"
         except (ValueError, KeyError, TypeError):
             return n, f"line {n + 1} cannot be read"
         n += 1
-    return n, ""
+    return n, "" if over else "its end is not there: it was cut off, or the incident still goes on"
 
 
 # -- while the files grow ----------------------------------------------------------------------------------------------
@@ -822,7 +886,7 @@ def investigate(engine: Engine, events: Iterable[str] | None, log: Iterable[str]
         out.append(
             {
                 **head(i), "entered": i.entered, "signals": list(i.signals.values()), "timeline": i.timeline,
-                "more": i.more, "open": ask, "evidence": {"lines": i.lines, "sum": i.chain, "whole": i.lines < _KEPT},
+                "more": i.more, "open": ask, "evidence": {"lines": i.lines, "sum": i.chain, "leftOut": i.more},
             }
         )  # fmt: skip
     gaps = [x["what"] for x in engine.lost][:20]
@@ -852,13 +916,18 @@ def investigate(engine: Engine, events: Iterable[str] | None, log: Iterable[str]
 
 
 def _time_of(line: str, name: str) -> datetime:
-    keys = ("requestReceivedTimestamp", "stageTimestamp") if name == "audit" else ("time",)
-    for k in keys:
-        # From the end: what a client puts into an object comes before the server's own times in no field order.
-        for m in re.finditer(rf'"{k}"\s*:\s*"([^"]{{10,40}})"', line):
-            if at := _day(m[1]):
-                return at
-    return datetime.fromtimestamp(0, UTC)
+    """The server's or the sensor's own time, and not one that a client wrote into an object."""
+    never = datetime.fromtimestamp(0, UTC)
+    if name == "audit":
+        for item, _ in accounts.events(line.strip(), set()):
+            if item is not None:
+                return _day(str(item.get("requestReceivedTimestamp") or item.get("stageTimestamp") or "")) or never
+        return never
+    try:
+        body = sanitize.loads_bounded(line[line.index("{") :])
+    except (ValueError, RecursionError):
+        return never
+    return (_day(str(body.get("time") or "")) if isinstance(body, dict) else None) or never
 
 
 def exit_code(r: Obj) -> int:
@@ -888,7 +957,8 @@ def text(r: Obj, most: int = 40) -> str:
         out += [f"    and {left} more steps (--format json)"] if left > 0 else []
         out += [f"  not answered: {q}" for q in i["open"]]
         out += [f"  next: {i['next']}"] if i["next"] else []
-        out.append(f"  evidence: {i['evidence']['lines']} lines, sum {i['evidence']['sum'][:16]}")
+        less = f"; {i['evidence']['leftOut']} more were left out" if i["evidence"]["leftOut"] else ""
+        out.append(f"  evidence: {i['evidence']['lines']} lines, sum {i['evidence']['sum'][:16]}{less}")
     out += [f"not determined: {g}" for g in r["notDetermined"]]
     out += [f"note: {x}" for x in r["limits"]]
     return "\n".join(" " * (len(x) - len(x.lstrip(" "))) + one(x.lstrip(" ")) for x in out)

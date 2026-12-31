@@ -123,10 +123,11 @@ def test_two_logs_are_one_incident_with_who_and_what(tmp_path: Path, capsys: pyt
     assert i["open"] == [lookout.QUESTIONS["network"], lookout.QUESTIONS["files"]]
     kept = tmp_path / "kept" / f"{i['id']}.jsonl"
     rows = [json.loads(x) for x in kept.read_text().splitlines()]
-    assert [r["line"] for r in rows] == [LOG[0], *EVENTS[1:], LOG[1]] and rows[-1]["sum"] == i["evidence"]["sum"]
+    assert [r["line"] for r in rows[:-1]] == [LOG[0], *EVENTS[1:], LOG[1]] and rows[-1]["sum"] == i["evidence"]["sum"]
     assert cli.main(["posture", "investigate", "--verify", str(kept)]) == 0
     capsys.readouterr()
-    for change in (lambda x: x[1:], lambda x: [*x[:1], *x[2:]], lambda x: [x[0].replace("mallory", "alice"), *x[1:]]):
+    changes: list[Any] = [lambda x: x[1:], lambda x: x[:-1], lambda x: x[:2], lambda x: [*x[:1], *x[2:]]]
+    for change in [*changes, lambda x: [x[0].replace("mallory", "alice"), *x[1:]]]:
         kept.write_text("\n".join(change([json.dumps(r) for r in rows])))
         assert cli.main(["posture", "investigate", "--verify", str(kept)]) == 1
         capsys.readouterr()
@@ -288,3 +289,96 @@ def test_what_runs_it_can_reach_nothing(capsys: pytest.CaptureFixture[str]) -> N
             "drop": ["ALL"]
         }
         assert next(m for m in box["volumeMounts"] if m["name"] == "log")["readOnly"] is True
+
+
+# -- what a red team found ---------------------------------------------------------------------------------------------
+
+
+def known(**more: Any) -> lookout.Usual:
+    """A workload that has been learned."""
+    held = {"shop/web/web": {"from": z(-90_000), "programs": {"/usr/sbin/nginx": 1}}, **more}
+    return lookout.Usual(timedelta(hours=1), held)
+
+
+def test_a_program_without_a_file_is_not_taken_for_the_engine() -> None:
+    body = json.loads(started("m", "/proc/self/fd/3", "--mine", 5, MAIN))
+    body["process_exec"]["process"]["binary_properties"] = {"file": {"path": "memfd:x"}}
+    child = started("c", "/usr/bin/id", "", 6, body["process_exec"]["process"])
+    forward = request("create", "pods", POD, 4, sub="portforward", user={"username": "alice"})
+    out = told({}, [("e", EVENTS[0]), ("a", forward), ("e", json.dumps(body)), ("e", child)])
+    assert out[0]["level"] == "critical" and out[-1]["cameIn"] is None
+    assert not [x for x in out if "from outside" in " ".join(x.get("signals", []))]
+    init = started("i", "/proc/self/fd/6", "init", 60, HOST)
+    assert told({"least": "medium", "usual": known()}, [("e", EVENTS[0]), ("e", init)]) == []
+
+
+def test_only_an_exec_lets_somebody_in() -> None:
+    for sub in ("portforward", "attach", "proxy"):
+        near = request("create", "pods", POD, 59, sub=sub, user={"username": "alice"})
+        out = told({"least": "medium"}, [("e", EVENTS[0]), ("a", near), ("e", EVENTS[1])])
+        assert out[-1]["cameIn"] is None, sub
+
+
+def test_a_debugging_container_is_told_and_not_learned() -> None:
+    usual = known()
+    shell = json.loads(started("d", "/bin/sh", "", 5, HOST))
+    shell["process_exec"]["process"]["pod"]["container"] |= {"name": "debugger-x", "start_time": z(5)}
+    asked = request("patch", "pods", POD, 3, sub="ephemeralcontainers")
+    out = told({"usual": usual, "least": "medium"}, [("e", EVENTS[0]), ("a", asked), ("e", json.dumps(shell))])
+    alone = told({"usual": known(), "least": "medium"}, [("e", EVENTS[0]), ("e", json.dumps(shell))])
+    assert "debugger-x is a container that this workload had not" in alone[0]["signals"]
+    assert out[-1]["cameIn"]["user"] == "mallory" and usual.held["shop/web/debugger-x"]["programs"] == {}
+
+
+def test_a_path_that_the_sensor_did_not_keep_is_told() -> None:
+    body = json.loads(started("l", "/x" * 120, "", 5, MAIN))
+    body["process_exec"]["process"]["flags"] = "execve truncFilename"
+    out = told({"usual": known(), "least": "medium"}, [("e", EVENTS[0]), ("e", json.dumps(body))])
+    assert "is not known" in out[0]["signals"][0]
+
+
+def test_a_time_that_a_client_wrote_does_not_move_a_request(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    made = json.loads(request("create", "pods", "evil", 85, user=TOKEN, code=201))
+    lie = {"requestObject": {"metadata": {"annotations": {"requestReceivedTimestamp": "2026-12-31T00:00:00Z"}}}}
+    log = [*LOG[:2], json.dumps({**lie, **made})]
+    _, r = ask(capsys, *files(tmp_path, EVENTS, log), "--after", "2026-12-31T11:00:00Z")
+    assert r["incidents"][0]["timeline"][-1]["what"] == "create pods shop/evil"
+    assert "the pod's own token was used to start something" in [s["what"] for s in r["incidents"][0]["signals"]]
+
+
+def test_noise_does_not_push_out_what_counts(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    noise = [started(f"n{i}", "/bin/true", "", 61 + i / 10_000, SHELL) for i in range(4_500)]
+    events = [*EVENTS[:2], *noise, *EVENTS[2:]]
+    _, r = ask(capsys, *files(tmp_path, events, LOG), "--keep", str(tmp_path / "kept"), "--no-policies")
+    (i,) = r["incidents"]
+    steps = [s["what"] for s in i["timeline"]]
+    assert "/tmp/x --mine" in steps and steps[-1] == "list secrets shop" and i["more"] > 0
+    assert i["evidence"]["leftOut"] == i["more"] and lookout.verify(tmp_path / "kept" / f"{i['id']}.jsonl")[1] == ""
+
+
+def test_the_audit_log_alone_tells_of_a_token_that_does_what_it_never_did() -> None:
+    held = {"token of shop/web": {"from": z(-90_000), "programs": {"go into a pod": 1}}}
+    out = told({"usual": known(**held)}, [("a", LOG[1])])
+    assert out[0]["level"] == "high" and "read Secrets" in out[0]["signals"][0]
+    held["token of shop/web"]["programs"]["read Secrets"] = 1  # type: ignore[index]
+    assert told({"usual": known(**held)}, [("a", LOG[1])]) == []
+
+
+def test_a_shell_of_a_server_is_not_learned_but_can_be_accepted() -> None:
+    usual = lookout.Usual(timedelta(hours=24))
+    shell = [("e", EVENTS[0]), ("e", started("s", "/bin/sh", "-c id", 5, MAIN))]
+    told({"usual": usual}, shell)
+    assert "/bin/sh" not in usual.held["shop/web/web"]["programs"]
+    usual.accept("shop/web/web=/bin/sh")
+    assert told({"usual": usual, "least": "medium"}, shell) == []
+    with pytest.raises(lookout.WatchError):
+        usual.accept("web=/bin/sh")
+
+
+def test_what_is_remembered_has_an_end_and_a_time_to_come_changes_nothing() -> None:
+    e = lookout.Engine(lambda _: None)
+    for i in range(500):
+        e.audit_line(request("get", "pods", f"p{i}", i * 30, sub="proxy"))
+    assert len(e.asked) < 100
+    e.audit_line(request("get", "pods", "x", 3_000_000_000))
+    assert e.now < T0 + timedelta(days=1) and e.unread == 1

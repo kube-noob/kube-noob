@@ -1826,8 +1826,8 @@ and whether the program was ever started, going by Tetragon's export. Then it li
   `--request 'header:X-Route=*exec(*'`. `fix/istio.yaml` and `fix/modsecurity.conf` then refuse such a request. Istio has
   no rule for the query, the body or a `*` in the middle, and that is told. It is a patch and no fix: the hole can often
   be used with another request.
-- "Not seen" means that the program was not started while Tetragon was recording. For a library in source it is not known,
-  because a sensor sees the program that loads it.
+- "Not seen" means that the program was not started in that container while Tetragon was recording. For a library or a
+  lock file it is not known, because a sensor sees the program that loads it.
 - A new base image is out: `kube-noob vuln rebuild -r web.json -r api.json --old ubi-old.json --new ubi-new.json` says
   which images stand on the old one and which build takes away the most.
 
@@ -2543,11 +2543,12 @@ kube-noob posture lookout --events /var/run/cilium/tetragon/tetragon.log --audit
 - All that belongs to one pod is one incident. It is told once, and again when it gets worse. `--level medium` also tells
   of a plain `kubectl exec`; without it those are counted at the end.
 - For `--learn` hours (24) it learns what each container runs. After that a program that never ran there is told. What
-  ran in an incident is not learned.
+  ran in an incident is not learned. `--accept shop/web/web=/bin/sh` says that a program is as it should be.
 - "SILENT", "LOST" and "NOT WATCHED" say that nothing is known of that time. That is no quiet night.
 - `kube-noob posture lookout --events ... --audit-log ... --manifest > lookout.yaml` prints two DaemonSets, one for each
   node and one for the control plane. They read one log each, hold no token and can reach nothing. Your log collector
-  takes what they print. Since each sees one log, put both together afterwards with `posture investigate`.
+  takes what they print. Each sees one log: the one on the nodes does not know who came in, and the one on the control
+  plane tells of a pod's token that does what it never did. `posture investigate` puts both together.
 
 ### Something happened in this pod: who came in, what did he do, and what do we not know?
 

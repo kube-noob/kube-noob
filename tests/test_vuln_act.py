@@ -93,8 +93,8 @@ def test_a_report_that_does_not_list_it_is_no_all_clear(tmp_path: Path, capsys: 
     assert run(capsys, "act", CVE, "-r", scan(tmp_path / "s.json"), "--cve-list", str(tmp_path))[0] == 2
 
 
-def started(binary: str, pod: str = "web-7d-x", **more: Any) -> str:
-    where = {"namespace": "shop", "name": pod, "container": {"id": "x"}}
+def started(binary: str, pod: str = "web-7d-x", box: str = "c", **more: Any) -> str:
+    where = {"namespace": "shop", "name": pod, "container": {"id": "x", "name": box}}
     process = {"exec_id": f"id-{binary}", "binary": binary, "arguments": "", "start_time": "2026-12-31T01:00:00Z",
                "parent_exec_id": "id-/bin/sh", "pod": where}  # fmt: skip
     return json.dumps({"process_exec": {"process": {**process, **more}}})
@@ -107,6 +107,7 @@ def started(binary: str, pod: str = "web-7d-x", **more: Any) -> str:
         ([started("/bin/sh"), started("/usr/bin/other")], "not seen"),
         ([started("/bin/sh"), "{broken"], "not known"),
         ([started("/usr/bin/app", pod="another")], "not known"),
+        ([started("/usr/bin/app", box="istio-proxy")], "not known"),
     ],
 )
 def test_whether_it_ever_ran(lines: list[str], answer: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -121,7 +122,8 @@ def test_whether_it_ever_ran(lines: list[str], answer: str, tmp_path: Path, caps
 
 @pytest.mark.parametrize(
     "text",
-    ["", "path", "path=", "method=POST", "method=post;path=/a", "path=a", "path=/a;path=/b", "cookie=a", "header:=a",
+    ["", "path", "path=", "method=POST", "path=*", "path=/*", "header:host=*", "method=GET;query=*",
+     "method=post;path=/a", "path=a", "path=/a;path=/b", "cookie=a", "header:=a",
      "header:a b=c", "path=/a\nb"],
 )  # fmt: skip
 def test_a_request_that_is_not_described_is_refused(text: str) -> None:
@@ -132,7 +134,7 @@ def test_a_request_that_is_not_described_is_refused(text: str) -> None:
 def test_what_istio_cannot_carry_is_said_and_not_written() -> None:
     for text in ("query=*a*", "body=x", "header:X=*a*", "path=/a/*/b"):
         assert act._in_istio(act.shape(text)), text
-    for text in ("path=/a/*", "path=*.jsp", "header:X=*", "path=/a;method=GET"):
+    for text in ("path=/a/*", "path=*.jsp", "header:X=a*", "path=/a;method=GET"):
         assert not act._in_istio(act.shape(text)), text
 
 
@@ -162,3 +164,26 @@ def test_which_builds_to_start(tmp_path: Path, capsys: pytest.CaptureFixture[str
     Path(new).write_text(json.dumps(doc))
     code, r = run(capsys, "rebuild", "-r", ours, "--old", old, "--new", new)
     assert code == 5, "a new base of which nothing was read takes nothing away"
+
+
+@pytest.mark.parametrize(
+    ("path", "program"),
+    [
+        ("usr/bin/app", True), ("app/server", True), ("opt/x/bin/tool.sh", True), ("app/package-lock.json", False),
+        ("usr/lib/libssl.so.3", False), ("usr/lib/python3/yaml/__init__.py", False), ("x.dist-info/METADATA", False),
+        ("srv/Gemfile", False),
+    ],
+)  # fmt: skip
+def test_only_a_program_can_be_said_not_to_have_run(path: str, program: bool) -> None:
+    from kube_noob import rhacs_run
+
+    seen = rhacs_run.read_processes([started("/bin/other")])
+    got = act.ran([path], {("shop/web-7d-x", "c")}, seen)
+    assert got["answer"] == ("not seen" if program else "not known"), got
+
+
+def test_a_rule_finds_every_pod_of_a_workload_and_the_next_one() -> None:
+    pods = [{"app": "db", "apps.kubernetes.io/pod-index": str(i), "statefulset.kubernetes.io/pod-name": f"db-{i}",
+             "controller-revision-hash": "db-1", "rollouts-pod-template-hash": "6c",
+             "zone": str(i % 2)} for i in range(3)]  # fmt: skip
+    assert act._common(pods) == {"app": "db"}

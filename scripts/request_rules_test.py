@@ -18,7 +18,13 @@ from kube_noob.vuln.act import modsecurity, shape
 
 PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 18098
 MODULES = "/usr/lib/apache2/modules"
-SHAPES = ["path=/actuator/*;method=POST", "header:X-Route=*exec(*", "query=*${jndi:*", 'body=*"class.module"*']
+SHAPES = [
+    "path=/actuator/*;method=POST",
+    "header:X-Route=*exec(*",
+    "query=*${jndi:*",
+    'body=*"class.module"*',
+    "body=*.jndi.*",
+]
 #: method, path, headers, body, whether it is to be refused
 ASKED = [
     ("POST", "/actuator/env", {}, "a=1", True),
@@ -26,6 +32,13 @@ ASKED = [
     ("POST", "/%61ctuator/env", {}, "a=1", True),
     ("POST", "//actuator//env", {}, "a=1", True),
     ("GET", "/actuator/env", {}, "", False),
+    ("POST", "/actuator;x=1/env", {}, "a=1", True),
+    ("POST", "/actuator/env;x=1", {}, "a=1", True),
+    ("POST", "/ACTUATOR/env", {}, "a=1", True),
+    ("GET", "/", {"X-Route": "T(java).EXEC('id')"}, "", True),
+    ("POST", "/", {"Content-Type": "application/json"}, '{"class.modul\\u0065": 1}', True),
+    ("POST", "/", {"Content-Type": "multipart/form-data; boundary=B"},
+     '--B\r\nContent-Disposition: form-data; name="x.jndi.y"\r\n\r\n1\r\n--B--\r\n', True),
     ("POST", "/actuatorish", {}, "a=1", False),
     ("GET", "/", {"X-Route": "T(java).exec('id')"}, "", True),
     ("GET", "/", {"X-Route": "T(java).executor"}, "", False),

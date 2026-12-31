@@ -5705,7 +5705,8 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         "pod, what ran, and what the pod's token did afterwards. It learns what each container runs (--learn hours, "
         "kept in --state) and tells of what is new, asks RHACS's policies and kube-noob's own rules, keeps the lines "
         "of an incident before the pod is gone (--keep), and says when a log is silent, was cut or was not watched. "
-        "It kills nothing. --manifest prints what runs it on each node. Exit codes when it ends: 0 nothing, 1 an "
+        "It kills nothing. --manifest prints what runs it on each node, where each reads one log: put the two together "
+        "with posture investigate. Exit codes when it ends: 0 nothing, 1 an "
         "incident, 5 not determined. Example: kube-noob posture lookout --events /var/run/cilium/tetragon/tetragon.log "
         "--state state.json --keep evidence/",
     )
@@ -5714,8 +5715,10 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
     plo.add_argument("--state", default=None, metavar="FILE", help="where to keep what is usual, over a restart")
     plo.add_argument("--learn", type=int, default=24, metavar="HOURS", help="how long a new container is learned (24)")
     plo.add_argument(
-        "--silence", type=int, default=300, metavar="SECONDS", help="tell of a log that is silent for so long"
-    )
+        "--accept", action="append", default=[], metavar="WHERE=PROGRAM", help="a program that is as it should be, "
+        "such as shop/web/web=/bin/sh; repeat",
+    )  # fmt: skip
+    plo.add_argument("--silence", type=int, default=300, metavar="SECONDS", help="tell of a log that is silent so long")
     plo.add_argument("--manifest", action="store_true", help="print the DaemonSets that run this, and do nothing else")
     plo.add_argument("--image", default="ghcr.io/kube-noob/kube-noob:latest", help="the image in --manifest")
     piv = posub.add_parser(
@@ -11712,6 +11715,8 @@ def _posture_lookout(a: argparse.Namespace) -> int:
 
     try:
         engine = _lookout_engine(a, say, timedelta(hours=a.learn))
+        for what in a.accept:
+            engine.usual.accept(what)
         logs = {k: v for k, v in (("events", a.events), ("audit", a.audit_log)) if v}
         sources = {k: follow.Source(v) for k, v in logs.items()}
         ending = follow.Ending()
