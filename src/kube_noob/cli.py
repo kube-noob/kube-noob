@@ -1844,9 +1844,106 @@ def _build_cmd(a: argparse.Namespace, kit: Any, fmt: str) -> int:
     return 1 if cf.failed(rep, a.fail_on) else 0
 
 
+def _rhacs_asked(a: argparse.Namespace) -> tuple[Any, list[Any]]:
+    """The policies and the objects that `rhacs check` and `rhacs runtime` are given (G691)."""
+    from kube_noob import rhacs, rhacs_run
+
+    try:
+        raw = rhacs_run.raw_policies(_yaml_or_json_files(a.policies)) if a.policies else rhacs_run.bundled()
+        policies = rhacs_run.read_policies(raw, a.policy, a.skip, a.disabled)
+    except rhacs.RhacsError as exc:
+        raise ConfigError(f"rhacs: {exc}") from exc
+    return policies, _objects_of(_yaml_files(a.file)) if a.file else []
+
+
+def _yaml_or_json_files(paths: list[str]) -> list[tuple[str, str]]:
+    """The files of :func:`_yaml_files`, with the JSON ones of a directory, which is what an export is."""
+    out = []
+    for f in paths:
+        if f != "-" and Path(f).is_dir():
+            inside = sorted(Path(f).glob("*.json"))
+            try:
+                out += _yaml_files([f])
+            except (ConfigError, ManifestError):
+                if not inside:
+                    raise
+            out += [(str(p), p.read_text(encoding="utf-8")) for p in inside]
+        else:
+            out += _yaml_files([f])
+    return out
+
+
+def _rhacs_run(a: argparse.Namespace, fmt: str) -> int:
+    """`kube-noob rhacs check` and `kube-noob rhacs runtime` (G691)."""
+    from kube_noob import rhacs_run
+    from kube_noob.attack_paths import refuse_if_no_objects
+    from kube_noob.yamlio import load_documents
+
+    if a.rhacs_cmd == "check":
+        policies, objects = _rhacs_asked(a)
+        refuse_if_no_objects([d for _, text in _yaml_files(a.file) for d in load_documents(text)])
+        report = rhacs_run.check(policies, objects, complete=a.complete, cluster=a.cluster, image=not a.no_image)
+    else:
+        if not a.events and not a.audit_log:
+            raise ConfigError(
+                "give Tetragon's export with --events, the API server's audit log with --audit-log, or both"
+            )
+        if a.learned and not a.events:
+            raise ConfigError("--learned is an earlier export that --events is held to")
+        if a.complete and not a.file:
+            raise ConfigError("--complete is about manifests (-f)")
+        if [*a.events, *a.audit_log, *a.learned, *a.file, *a.policies].count("-") > 1:
+            raise ConfigError("only one input can come from stdin")
+        policies, objects = _rhacs_asked(a)
+
+        def lines(paths: list[str]) -> Iterable[str] | None:
+            return (line for f in paths for line in _lines(f)) if paths else None
+
+        report = rhacs_run.runtime(policies, objects, lines(a.events), lines(a.audit_log), learned=lines(a.learned),
+                                   complete=a.complete, cluster=a.cluster)  # fmt: skip
+    _tprint(rhacs_run.text(report)) if a.format == "text" else _emit(report, fmt)
+    return rhacs_run.exit_code(report)
+
+
+def _rhacs_enforce(a: argparse.Namespace, fmt: str) -> int:
+    """`kube-noob rhacs enforce` (G692)."""
+    from kube_noob import rhacs_enforce
+    from kube_noob.yamlio import dump_yaml
+
+    a.file = []
+    policies, _ = _rhacs_asked(a)
+    done, left = rhacs_enforce.compile_all(
+        policies.held, cluster=a.cluster, action=a.action or "", pods=a.exclude_by_pod_name
+    )
+    left += policies.refused
+    text = "".join("---\n" + dump_yaml(d) for c in done for d in c.documents)
+    if a.output and done:
+        Path(a.output).write_bytes(text.encode("utf-8"))
+    if a.format != "text":
+        rows = [{"policy": c.policy, "name": c.name, "action": c.action, "notes": c.notes,
+                 **({} if a.output else {"documents": c.documents})} for c in done]  # fmt: skip
+        _emit({"command": "rhacs enforce", "compiled": rows, "notCarried": left, "disabled": policies.disabled,
+               "output": a.output, "applied": False}, fmt)  # fmt: skip
+    else:
+        if not a.output:
+            _tprint(text.rstrip("\n"))
+        said = [f"{c.action}: {c.policy} as {c.name}" for c in done]
+        said += [f"not carried: {x['policy']}: {x['why']}" for x in left]
+        said += [f"note: {n}" for n in dict.fromkeys(n for c in done for n in c.notes)]
+        counts = f"{len(done)} policies written, {len(left)} not carried, {len(policies.disabled)} disabled"
+        said.append(f"{counts}; nothing is applied")
+        for line in said:
+            print(sanitize.one_line(line), file=sys.stdout if a.output else sys.stderr)
+    return 5 if left or not done else 0
+
+
 def _rhacs_cmd(a: argparse.Namespace, s: Settings, fmt: str) -> int:
     from kube_noob import rhacs
 
+    if a.rhacs_cmd == "enforce":
+        return _rhacs_enforce(a, fmt)
+    if a.rhacs_cmd in ("check", "runtime"):
+        return _rhacs_run(a, fmt)
     try:
         if a.live:
             if a.file:
@@ -3174,6 +3271,60 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         choices=["overlap", "related", "gap", "outside", "unexplained"],
         help="with --format text: only these outcomes; repeat",
     )
+    rhk = rh_sub.add_parser(
+        "check",
+        help="Ask RHACS's deploy-time policies about manifests, without Central (offline)",
+        description="Decides each policy on each workload as StackRox's own engine does, from files. What a file does "
+        "not show is not determined and no pass: an image's packages, a Service or a role that may exist elsewhere. "
+        "Names the policies that StackRox takes and that can never be violated. Without -p the policies StackRox "
+        "comes with are asked. Exit 0 nothing violated, 1 a policy is violated or guards nothing, 5 not determined. "
+        "Example: kube-noob rhacs check -f k8s/ -p policies.json --no-image --format text",
+    )
+    rhr = rh_sub.add_parser(
+        "runtime",
+        help="Ask RHACS's runtime policies about Tetragon's export and the audit log, without Central (offline)",
+        description="Decides the policies on processes for every process in Tetragon's export, and those on exec, "
+        "port-forward and the audit log for every request in the API server's audit log. Names what Central's "
+        "policies never see: a list of every Secret, and who acted as somebody else for an exec. Exit 0 nothing "
+        "violated, 1 a policy is violated or guards nothing, 5 not determined. Example: kube-noob rhacs runtime "
+        "--events tetragon.log --audit-log audit.log -f k8s/ --format text",
+    )
+    rhe = rh_sub.add_parser(
+        "enforce",
+        help="Write RHACS policies as ValidatingAdmissionPolicies, so the API server itself refuses (offline)",
+        description="A policy on kubectl exec, attach and port-forward, or on a setting of a workload, becomes a "
+        "ValidatingAdmissionPolicy and its binding, which Kubernetes 1.30 and later asks with nothing installed. A "
+        "policy that cannot be carried over whole is named with the reason and not written. It denies where Central "
+        "would block and warns where Central only alerts, unless --action says otherwise. Applies nothing. Exit 0 "
+        "all written, 5 some not carried. Example: kube-noob rhacs enforce -p policies.json -o guards.yaml",
+    )
+    rhe.add_argument("-o", "--output", default=None, help="the file to write (default: standard output)")
+    rhe.add_argument("--action", choices=["Deny", "Warn", "Audit"], default=None, help="what each binding does")
+    rhe.add_argument("--exclude-by-pod-name", action="store_true",
+                     help="for exec: hold an exclusion of a workload to the pod's name, which is wider")  # fmt: skip
+    for q, need in ((rhk, True), (rhr, False), (rhe, None)):
+        if need is not None:
+            q.add_argument("-f", "--file", action="append", default=[], required=need,
+                           help="manifests, a directory of them or - for stdin; repeat")  # fmt: skip
+        q.add_argument("-p", "--policies", action="append", default=[],
+                       help="an export (JSON) or SecurityPolicy resources; repeat (default: StackRox's own)",
+                       )  # fmt: skip
+        q.add_argument("--policy", action="append", default=[], help="only policies of this name, * allowed; repeat")
+        q.add_argument("--skip", action="append", default=[], help="not policies of this name, * allowed; repeat")
+        q.add_argument("--disabled", action="store_true", help="also ask policies that are disabled")
+        if need is not None:
+            q.add_argument("--complete", action="store_true",
+                       help="the manifests are all there is in the cluster: what they lack does not exist")  # fmt: skip
+        q.add_argument("--cluster", default="", help="the cluster's id in Central, for scopes that name one")
+    rhk.add_argument("--no-image", action="store_true",
+                     help="leave out the policies that only a scan of the image can answer")  # fmt: skip
+    rhr.add_argument(
+        "--events", action="append", default=[], help="Tetragon's export (JSON lines), - for stdin; repeat"
+    )
+    rhr.add_argument("--audit-log", action="append", default=[], help="the API server's audit log (JSON lines); repeat")
+    rhr.add_argument("--learned", action="append", default=[],
+                     help="an earlier export of Tetragon: what each container ran in it is its baseline; repeat",
+                     )  # fmt: skip
     vu = sub.add_parser(
         "vuln",
         help="Vulnerabilities from scanner output: normalise, apply Red Hat VEX, rank by reachability; threat model",

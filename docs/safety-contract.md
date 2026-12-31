@@ -337,6 +337,7 @@ Where it is applied (found in the code):
 - `kube_noob/cli.py` `_unexpected` calls `sanitize.one_line`
 - `kube_noob/cli.py` `_unexpected` calls `sanitize.yaml_problem`
 - `kube_noob/cli.py` `_vuln_cmd` calls `sanitize.one_line`
+- `kube_noob/cli.py` `_vuln_verdict` calls `sanitize.loads_bounded`
 - `kube_noob/cli.py` `for_model` calls `sanitize.result`
 - `kube_noob/cli.py` `not_audited_lines` calls `sanitize.visible`
 - `kube_noob/code/sarif.py` `_location` calls `sanitize.has_invisible`
@@ -488,6 +489,7 @@ Where it is applied (found in the code):
 - `kube_noob/vuln/sbom_diff.py` `report` calls `sanitize.visible`
 - `kube_noob/vuln/sbom_diff.py` `report.side` calls `sanitize.visible`
 - `kube_noob/vuln/threat.py` `render_markdown` calls `sanitize.visible_lines`
+- `kube_noob/vuln/verdict.py` `load_grants` calls `sanitize.visible`
 - `kube_noob/vuln/vex.py` `_corpus_records` calls `sanitize.loads_bounded`
 - `kube_noob/vuln/vex.py` `_documents` calls `sanitize.loads_bounded`
 - `kube_noob/vuln/vex.py` `load` calls `sanitize.loads_bounded`
