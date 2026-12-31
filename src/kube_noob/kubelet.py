@@ -374,6 +374,7 @@ def words(text: str) -> list[str]:
     return held
 
 
+_ARGUMENT = 131_072  # MAX_ARG_STRLEN
 _INTEGER = re.compile(r"([+-]?)(?:(0[xX][0-9a-fA-F]+|0[bB][01]+|0[oO][0-7]+|[1-9][0-9]*|0)|0([0-7]+))\Z", re.ASCII)
 
 
@@ -432,6 +433,9 @@ def parse_flags(args: Sequence[str]) -> tuple[dict[str, list[str]], list[str]]:
 
 def _flag_value(name: str, given: list[str], file: Any) -> Any:
     kind = _FLAGS[name][1]
+    if any(len(v) >= _ARGUMENT for v in given):
+        # Said here and not left to csv, whose own limit is one for the whole process and is moved by others.
+        raise NotRead(f"--{name} has a value that is longer than Linux lets an argument be")
     try:
         if kind == "bool":
             return _bool(given[-1])
