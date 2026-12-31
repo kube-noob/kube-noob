@@ -227,3 +227,4 @@ def test_what_has_no_pod_now_is_looked_at_too(tmp_path: Path, capsys: pytest.Cap
     code, r = run(capsys, "-r", report, "--running", live, "--running", str(tmp_path / "w.yaml"), "--deny")
     assert code == 1
     assert [s["container"] for s in r["couldNotStartAgain"]] == ["CronJob shop/j[c]", "Deployment shop/d[c]"]
+    assert [s["container"] for s in r["couldNotGoBackTo"]] == ["ReplicaSet shop/d-1[c]"]

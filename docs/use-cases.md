@@ -1739,7 +1739,7 @@ kube-noob vuln scan web.tar --db osv.db -o web.json --format text
 ### Can the cluster refuse images with known holes, without a webhook that can be down?
 
 ```bash
-kubectl get pods,deployments,statefulsets,daemonsets,cronjobs -A -o json > pods.json
+kubectl get pods,deployments,replicasets,statefulsets,daemonsets,cronjobs -A -o json > pods.json
 kube-noob policy images -r web.json -r api.json --running pods.json --grace 14 -o gate.yaml --format text
 ```
 
@@ -1755,6 +1755,7 @@ exemptions:
     reason: the fix comes with the next release
 ```
 
+- With the ReplicaSets in `pods.json` it also says which older revisions you could not roll back to.
 - The API server ends it on that day, also when nobody runs kube-noob again. `--max-days` (90) is the longest one.
 - An image without a digest is refused, because nobody can say which image a tag will be tomorrow. `--allow-tags` lets
   them through unjudged.

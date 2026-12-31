@@ -374,13 +374,14 @@ class _Asked:
     also: tuple[str, ...] = ()
 
 
-def _templates(objects: Iterable[Obj]) -> Iterable[_Asked]:
-    """The images of what makes pods and may have none now. What another object made is that one's to answer for."""
+def _templates(objects: Iterable[Obj], kept: bool = False) -> Iterable[_Asked]:
+    """The images of what makes pods and may have none now. What another object made is that one's to answer for.
+    ``kept``: the ReplicaSets instead that a Deployment keeps to go back to."""
     for o in objects:
         meta, spec = o.get("metadata"), o.get("spec")
         if o.get("kind") not in _MAKERS or not isinstance(meta, dict) or not isinstance(spec, dict):
             continue
-        if meta.get("ownerReferences"):
+        if bool(meta.get("ownerReferences")) is not kept or (kept and o["kind"] != "ReplicaSet"):
             continue
         for step in ("jobTemplate", "spec") if o["kind"] == "CronJob" else ():
             spec = spec.get(step) if isinstance(spec, dict) else None
@@ -405,6 +406,7 @@ class Plan:
     gaps: list[str]
     over: list[str]
     deny: bool
+    back: list[Obj] = field(default_factory=list)
 
 
 def plan(
@@ -471,11 +473,19 @@ def plan(
                 runs = v.runs if v else [b.where]
                 why = f"in use now; {why}"
                 verdicts[digest] = Verdict(digest, label, "exempt", why, until, "kube-noob", "grace", runs)
+    back: list[Obj] = []
+    for b in _templates(objects or (), kept=True):
+        m = _DIGEST.search(b.pinned)
+        v = verdicts.get(m[1]) if m else None
+        refused = v is not None and (v.state == "deny" or (v.state == "unknown" and only_scanned))
+        if refused or (not m and not tags) or (m and v is None and only_scanned):
+            why = v.why if v is not None else "no scan of it is known" if m else "its image is given by a tag"
+            back.append({"container": b.where, "image": b.asked, "why": why})
     listed = [v for v in verdicts.values() if only_scanned or v.state in ("deny", "exempt") or v.until]
     namespace = {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": NAMESPACE}}
     docs = [namespace, params(listed), *policy(only_scanned, tags, spare, openshift, deny)]
     order = sorted(verdicts.values(), key=lambda v: (-_WORSE[v.state], v.label, v.digest))
-    return Plan(docs, order, stops, gaps, list(over), deny)
+    return Plan(docs, order, stops, gaps, list(over), deny, back)
 
 
 def report(p: Plan, rules: Sequence[str], only_scanned: bool, tags: bool, grace: timedelta) -> Obj:
@@ -501,6 +511,7 @@ def report(p: Plan, rules: Sequence[str], only_scanned: bool, tags: bool, grace:
             for v in p.verdicts
         ],
         "couldNotStartAgain": p.stops,
+        "couldNotGoBackTo": p.back,
         "graceDays": grace.days,
         "ended": p.over,
         "notDetermined": p.gaps,
@@ -528,6 +539,9 @@ def text(r: Obj, most: int = 15) -> str:
         then = f"They get {r['graceDays']} days where they have a digest." if r["graceDays"] else "See --grace."
         out.append(f"{len(stops)} containers run and could not start again on another node. {then}")
         out += [f"  {s['container']}: {s['why']}" for s in stops[:most]]
+    if back := r["couldNotGoBackTo"]:
+        out.append(f"{len(back)} older revisions could not be rolled back to:")
+        out += [f"  {s['container']}: {s['why']}" for s in back[:most]]
     out += [f"ended: {x}" for x in r["ended"]]
     out += [f"not determined: {x}" for x in r["notDetermined"]]
     out += [f"note: {x}" for x in r["limits"]]
