@@ -191,7 +191,8 @@ def test_the_video_list_is_videos_json_plus_walkthrough_and_videos_yml_renders_e
     assert sorted(matrix) == sorted([*scripted, "walkthrough"]), (
         "videos.yml's matrix is no longer videos.json plus the walkthrough; the ledger's video list is wrong"
     )
-    assert sorted(plan.videos) == sorted(matrix)
+    films = json.loads((ROOT / "demos/video/stage/videos.json").read_text(encoding="utf-8"))["films"]
+    assert sorted(plan.videos) == sorted([*matrix, *films])  # a film is attached by hand, and asked for all the same
     assert len(plan.videos) >= 6
 
 

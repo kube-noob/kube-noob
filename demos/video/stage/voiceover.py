@@ -116,7 +116,7 @@ def build(
     # spec is an already loaded and checked script (compliance.py passes one from its own file); otherwise videos.json.
     v = spec if spec is not None else load(video, facts or vfacts.Facts())
     scenes = [dict(s) for s in v["scenes"]]
-    clips = iter([voice.say(s.get("say") or s["vo"], s.get("pace", 1.0)) for s in scenes if s.get("vo")])
+    clips = iter([voice.say(s.get("say") or s["vo"]) for s in scenes if s.get("vo")])
     t = 0.0
     vo_track: list[tuple[float, np.ndarray]] = []
     for s in scenes:
