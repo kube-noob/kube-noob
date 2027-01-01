@@ -440,7 +440,7 @@ def _place(m: _Model, a: quota.Ask) -> quota.Quotas | None:
         return None
     try:
         never = room.Room(_empty(nodes), [], "", [_bare(like)], lambda pod: [])
-        if all(never.refuses(n, _bare(like), yielding=False) for n in never.nodes):
+        if never.nodes and all(never.refuses(n, _bare(like), yielding=False) for n in never.nodes):
             return quota.Refusing(f"no node could take a new pod, even with nothing else on it: "
                                   f"{_reasons(never, _bare(like))}")  # fmt: skip
         if a.how == "more":  # one that waits for room hurts nobody who runs (kube_noob.crowd)

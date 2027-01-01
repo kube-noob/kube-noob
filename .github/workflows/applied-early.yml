@@ -3,13 +3,6 @@ name: applied-early
 # What `kube-noob posture applied` reads of a real node, on every push that changes it (G634, G644). `ci` runs the same
 # script on every supported version an hour later: this answers in a few minutes.
 on:
-  push:
-    branches-ignore: [main]
-    paths:
-      - "src/kube_noob/applied.py"
-      - "src/kube_noob/data/node-evidence.sh"
-      - "scripts/applied_kind_test.py"
-      - ".github/workflows/applied-early.yml"
   workflow_dispatch:
 
 permissions:

@@ -7,13 +7,11 @@ name: brew
 # Homebrew 6 requires for third-party taps, `brew install kube-noob`) and checks that the installed version is the
 # formula's version and the newest on PyPI.
 on:
-  push:
-    branches: [main]
-    paths: ["Formula/**", "scripts/brew_formula.py", ".github/workflows/brew.yml"]
+  # When a pull request is opened, reopened or marked ready, and not on each commit that is pushed: a failed run is a
+  # mail to everybody who watches. After a push, mark the pull request as draft and then as ready to run it again.
   pull_request:
+    types: [opened, reopened, ready_for_review]
     paths: ["Formula/**", "scripts/brew_formula.py", ".github/workflows/brew.yml"]
-  schedule:
-    - cron: "23 7 * * 3"
   workflow_dispatch:
   workflow_call:
     inputs:

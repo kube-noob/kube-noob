@@ -1851,7 +1851,7 @@ kube-noob vuln patch CVE-2026-1234 --to registry.example.com/web:1.4.0=registry.
 ```
 
 ```text
-kube-noob vuln patch CVE-2026-1234: something breaks, or the fix does not get through
+to fix CVE-2026-1234: something breaks, or the fix does not get through
   1. ok   Deployment shop/web (3 pods, container web)
   2. GAP  StatefulSet shop/db (1 pod, container db)
        - Service shop/db has no ready endpoint until a replacement pod is ready

@@ -662,7 +662,7 @@ class Portal:
 
         text = (await request.body()).decode("utf-8", "replace")
         try:
-            body = json.loads(text) if sanitize.json_nesting_ok(text) else None
+            body = sanitize.loads_bounded(text)
         except (ValueError, RecursionError):
             body = None
         if (

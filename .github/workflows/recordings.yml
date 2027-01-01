@@ -3,7 +3,10 @@ name: recordings
 # Record known attacks on a throwaway cluster, as its audit log shows them (G679). It writes nothing to the repository:
 # the recordings are an artifact, and are printed so that whoever updates them can take them from the log.
 on:
-  push:
+  # When a pull request is opened, reopened or marked ready, and not on each commit that is pushed: a failed run is a
+  # mail to everybody who watches. After a push, mark the pull request as draft and then as ready to run it again.
+  pull_request:
+    types: [opened, reopened, ready_for_review]
     paths:
       - "scripts/record_attacks.py"
       - "src/kube_noob/data/recordings/rules.yml"

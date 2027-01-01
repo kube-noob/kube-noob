@@ -2,7 +2,10 @@ name: unguarded
 
 # `kube-noob posture unguarded` (G678) against a real API server: every request it judges is sent there as well.
 on:
-  push:
+  # When a pull request is opened, reopened or marked ready, and not on each commit that is pushed: a failed run is a
+  # mail to everybody who watches. After a push, mark the pull request as draft and then as ready to run it again.
+  pull_request:
+    types: [opened, reopened, ready_for_review]
     paths:
       - "src/kube_noob/unguarded.py"
       - "src/kube_noob/podsecurity.py"
@@ -10,8 +13,6 @@ on:
       - "src/kube_noob/cel.py"
       - "scripts/unguarded_kind_test.py"
       - ".github/workflows/unguarded.yml"
-  schedule:
-    - cron: "37 6 * * 4"
   workflow_dispatch:
 
 permissions:

@@ -43,14 +43,12 @@ def _count(changelog: str) -> str:
     return out.stdout.strip()
 
 
-def test_the_cadence_is_checked_weekly_and_can_be_asked_by_hand() -> None:
+def test_it_is_asked_by_hand_and_reads_the_checks_of_the_pull_request() -> None:
+    """On a schedule it was a red mail on every Monday that was not a release day (G722)."""
     spec = _spec()
-    crons = [c["cron"] for c in spec["on"]["schedule"]]
-    assert len(crons) == 1, crons
-    minute, _hour, dom, month, dow = crons[0].split()
-    assert dom == "*" and month == "*" and dow != "*", f"not weekly: {crons[0]}"
-    assert minute not in {"0", "30"}, "a jittered minute, so the run is not queued behind every other :00 job"
-    assert "workflow_dispatch" in spec["on"], "it must be askable by hand after a fix"
+    assert list(spec["on"]) == ["workflow_dispatch"]
+    script = _script()
+    assert '"${ours}" = "${theirs}"' in script and "commits/${checked}/check-runs" in script
     assert isinstance(spec["jobs"]["ready"].get("timeout-minutes"), int)
 
 

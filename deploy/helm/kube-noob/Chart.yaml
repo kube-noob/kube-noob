@@ -29,7 +29,7 @@ annotations:
     - "`kube-noob vuln patch CVE-... --to IMAGE=FIXED` says what rolling out the fix breaks (G715)."
     - "`kube-noob plan` no longer asks for a namespace that it does not need."
     - "`kube-noob vuln scan` writes SARIF and CycloneDX, and what it did not see is in both (G709)."
-    - "A new film, Every light was green: an intruder who walks through what you took for granted (G710)."
+    - "A new film, \"Every light was green\" (G710)."
     - "`kube-noob posture packets` says whether your NetworkPolicies held, from a packet capture (G705)."
     - "`kube-noob posture threads` finds code in running containers that no image brought (G706)."
     - "`kube-noob vuln threat --evidence` holds the threat model to what was seen (G707)."

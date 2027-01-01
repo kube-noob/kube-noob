@@ -1,6 +1,6 @@
 """What the portal keeps, in one SQLite file (G721).
 
-Passwords are kept as scrypt with a salt for each user, sessions and tokens as SHA-256 only, so the file lets nobody in.
+Passwords are kept as PBKDF2 (SHA-256) with a salt each, sessions and tokens as SHA-256 only, so the file lets nobody in.
 Uploaded files are not kept. An answer belongs to who asked: every read takes the owner, and a stranger's is not there.
 """
 
@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from kube_noob import sanitize
 from kube_noob.errors import KubeNoobError
 
 SCHEMA = 1
@@ -33,7 +34,7 @@ KEEP_ANSWERS = 30 * 86400
 CACHE_AGE = 3600
 MAX_USERS, MAX_TOKENS, MAX_CLUSTERS = 500, 50, 50
 MIN_PASSWORD, MAX_PASSWORD = 12, 200
-_N, _R, _P = 2**15, 8, 1
+ROUNDS = 600_000
 
 _TABLES = """
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -79,10 +80,14 @@ def _sha(secret: str) -> str:
     return hashlib.sha256(secret.encode("utf-8", "surrogatepass")).hexdigest()
 
 
-def _scrypt(password: str, salt: bytes) -> bytes:
-    return hashlib.scrypt(
-        password.encode("utf-8", "surrogatepass"), salt=salt, n=_N, r=_R, p=_P, maxmem=2**26, dklen=32
-    )
+def _slow(password: str, salt: bytes) -> bytes:
+    """PBKDF2 with SHA-256, which is there on a machine in FIPS mode as well; the rounds are OWASP's (2023)."""
+    return hashlib.pbkdf2_hmac("sha256", password.encode("utf-8", "surrogatepass"), salt, ROUNDS, dklen=32)
+
+
+def _held(text: str) -> dict[str, Any]:
+    out: dict[str, Any] = sanitize.loads_bounded(text, sanitize.MAX_JSON_DEPTH_FILE)
+    return out
 
 
 class Store:
@@ -155,7 +160,7 @@ class Store:
         self._password(password)
         salt = secrets.token_bytes(16)
         made = User(secrets.token_hex(16), name, role)
-        hashed = _scrypt(password, salt)
+        hashed = _slow(password, salt)
         with self._write() as db:
             held = db.execute("SELECT count(*) AS n FROM users").fetchone()["n"]
             if first and held:
@@ -189,7 +194,7 @@ class Store:
         """A new password ends every session and every token of that user."""
         self._password(password)
         salt = secrets.token_bytes(16)
-        hashed = _scrypt(password, salt)
+        hashed = _slow(password, salt)
         with self._write() as db:
             if not db.execute("UPDATE users SET salt=?, password=? WHERE id=?", (salt, hashed, user)).rowcount:
                 raise StoreError("there is no such user")
@@ -200,18 +205,18 @@ class Store:
         """The user, or None. A name that is not there costs the same work as a wrong password."""
         r = self._rows("SELECT * FROM users WHERE name = ? COLLATE NOCASE", name.strip()[:64])
         salt, want = (r[0]["salt"], r[0]["password"]) if r else self._decoy
-        right = hmac.compare_digest(_scrypt(password[: MAX_PASSWORD + 1], salt), want)
+        right = hmac.compare_digest(_slow(password[: MAX_PASSWORD + 1], salt), want)
         return User(r[0]["id"], r[0]["name"], r[0]["role"]) if r and right else None
 
     # -- sessions ---------------------------------------------------------------------------------------------------
 
     def start(self, user: User) -> str:
-        secret, now = secrets.token_urlsafe(32), self.clock()
+        secret, now = secrets.token_hex(32), self.clock()
         with self._write() as db:
             db.execute("DELETE FROM sessions WHERE seen < ? OR started < ?", (now - IDLE, now - LONGEST))
             db.execute(
                 "INSERT INTO sessions VALUES (?, ?, ?, ?, ?)",
-                (_sha(secret), user.id, secrets.token_urlsafe(24), now, now),
+                (_sha(secret), user.id, secrets.token_hex(24), now, now),
             )
         return secret
 
@@ -245,7 +250,7 @@ class Store:
             raise StoreError(f"a token can {' or '.join(SCOPES)}")
         if not 1 <= days <= MAX_TOKEN_DAYS:
             raise StoreError(f"a token ends after 1 to {MAX_TOKEN_DAYS} days")
-        secret, now = TOKEN_PREFIX + secrets.token_urlsafe(32), self.clock()
+        secret, now = TOKEN_PREFIX + secrets.token_hex(32), self.clock()
         with self._write() as db:
             if db.execute("SELECT count(*) AS n FROM tokens WHERE user = ?", (user,)).fetchone()["n"] >= MAX_TOKENS:
                 raise StoreError(f"you have {MAX_TOKENS} tokens: revoke one first")
@@ -281,7 +286,7 @@ class Store:
     # -- answers ----------------------------------------------------------------------------------------------------
 
     def keep(self, owner: str, question: str, answer: dict[str, Any]) -> str:
-        name, now = secrets.token_urlsafe(16), self.clock()
+        name, now = secrets.token_hex(16), self.clock()
         with self._write() as db:
             db.execute("DELETE FROM answers WHERE asked < ?", (now - KEEP_ANSWERS,))
             db.execute(
@@ -292,11 +297,11 @@ class Store:
 
     def answer(self, owner: str, name: str) -> dict[str, Any] | None:
         r = self._rows("SELECT id, asked, answer FROM answers WHERE id = ? AND owner = ?", name, owner)
-        return {"id": r[0]["id"], "asked": r[0]["asked"], **json.loads(r[0]["answer"])} if r else None
+        return {"id": r[0]["id"], "asked": r[0]["asked"], **_held(r[0]["answer"])} if r else None
 
     def answers(self, owner: str, most: int = 50) -> list[dict[str, Any]]:
         sql = "SELECT id, asked, answer FROM answers WHERE owner = ? ORDER BY asked DESC, rowid DESC LIMIT ?"
-        return [{"id": r["id"], "asked": r["asked"], **json.loads(r["answer"])} for r in self._rows(sql, owner, most)]
+        return [{"id": r["id"], "asked": r["asked"], **_held(r["answer"])} for r in self._rows(sql, owner, most)]
 
     def forget(self, owner: str, name: str) -> bool:
         with self._write() as db:
@@ -306,7 +311,7 @@ class Store:
 
     def cached(self, key: str) -> tuple[dict[str, Any], float] | None:
         r = self._rows("SELECT made, answer FROM cache WHERE key = ? AND made > ?", key, self.clock() - CACHE_AGE)
-        return (json.loads(r[0]["answer"]), r[0]["made"]) if r else None
+        return (_held(r[0]["answer"]), r[0]["made"]) if r else None
 
     def cache(self, key: str, answer: dict[str, Any]) -> None:
         now = self.clock()

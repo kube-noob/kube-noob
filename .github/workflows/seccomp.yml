@@ -3,15 +3,16 @@ name: seccomp
 # What `posture seccomp` says of a profile, against the answers a pod with that profile gets from the kernel (G643). Its
 # own workflow, because it puts files on the node, which no job of ci does.
 on:
-  push:
+  # When a pull request is opened, reopened or marked ready, and not on each commit that is pushed: a failed run is a
+  # mail to everybody who watches. After a push, mark the pull request as draft and then as ready to run it again.
+  pull_request:
+    types: [opened, reopened, ready_for_review]
     paths:
       - "src/kube_noob/seccomp.py"
       - "src/kube_noob/gojson.py"
       - "src/kube_noob/containment/seccomp_*.json"
       - "scripts/seccomp_kind_test.py"
       - ".github/workflows/seccomp.yml"
-  schedule:
-    - cron: "41 5 * * 4"
   workflow_dispatch:
 
 permissions:

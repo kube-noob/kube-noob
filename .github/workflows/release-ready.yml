@@ -16,9 +16,6 @@ name: release-ready
 #   not known   a reading could not be taken. This is NOT ready: an unchecked release is not a safe one, and a
 #               report that said ready because it could not look would be the defect this project exists to refuse.
 on:
-  schedule:
-    # Mondays, after risk-review's 06:41 so the two do not contend, and well outside the 06:00-09:00 Pacific window.
-    - cron: "23 7 * * 1"
   workflow_dispatch:
 
 permissions:
@@ -160,6 +157,15 @@ jobs:
             echo "::error title=release-ready::main's head commit could not be read, so which checks to read is NOT KNOWN."
             exit 1
           fi
+          # ci runs on a pull request and not once more on main. A merge that holds the very same files as the pull
+          # request it merged has that one's checks; any other merge has none, and is "not known" below.
+          checked="${sha}"
+          merged=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${sha}" --jq 'if (.parents | length) == 2 then .parents[1].sha else "" end') || merged=""
+          if printf '%s' "${merged}" | grep -Eqx '[0-9a-f]{40}'; then
+            ours=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${sha}" --jq .commit.tree.sha) || ours=""
+            theirs=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${merged}" --jq .commit.tree.sha) || theirs=""
+            if [ -n "${ours}" ] && [ "${ours}" = "${theirs}" ]; then checked="${merged}"; fi
+          fi
 
           # Whether the latest release finished shipping. A tag publishes to PyPI, the image, the chart, the MCP
           # Registry, Homebrew and the videos, each its own job, and the release run concludes success only if every
@@ -219,7 +225,7 @@ jobs:
           # Every check on main, not only the eight required ones. gate-ci, db-image and e2e-kind are not required,
           # and gate-ci is the only job that runs the gate as the real Action, a Tekton Task in kind and the GitLab
           # template -- a release cut while it is red is exactly the kind nobody should cut.
-          if ! gh api "repos/${GITHUB_REPOSITORY}/commits/${sha}/check-runs" --paginate > /tmp/checks.json; then
+          if ! gh api "repos/${GITHUB_REPOSITORY}/commits/${checked}/check-runs" --paginate > /tmp/checks.json; then
             echo "::error title=release-ready::the checks on main could not be read, so whether a release would be safe is NOT KNOWN."
             exit 1
           fi

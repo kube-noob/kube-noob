@@ -3,13 +3,14 @@ name: kubelet
 # What `posture kubelet` makes of a kubelet's files, drop-in files and flags, against what the kubelet then uses (G653). Its
 # own workflow, because it starts the kubelet of a node again and again.
 on:
-  push:
+  # When a pull request is opened, reopened or marked ready, and not on each commit that is pushed: a failed run is a
+  # mail to everybody who watches. After a push, mark the pull request as draft and then as ready to run it again.
+  pull_request:
+    types: [opened, reopened, ready_for_review]
     paths:
       - "src/kube_noob/kubelet.py"
       - "scripts/kubelet_kind_test.py"
       - ".github/workflows/kubelet.yml"
-  schedule:
-    - cron: "41 5 * * 5"
   workflow_dispatch:
 
 permissions:

@@ -3,13 +3,14 @@ name: node-runtime
 # What `posture runtime` says of containerd, CRI-O and signature policies, against what they do (G654). Its own workflow,
 # because it starts the runtime of a node again and installs CRI-O.
 on:
-  push:
+  # When a pull request is opened, reopened or marked ready, and not on each commit that is pushed: a failed run is a
+  # mail to everybody who watches. After a push, mark the pull request as draft and then as ready to run it again.
+  pull_request:
+    types: [opened, reopened, ready_for_review]
     paths:
       - "src/kube_noob/node_runtime.py"
       - "scripts/runtime_node_test.py"
       - ".github/workflows/node-runtime.yml"
-  schedule:
-    - cron: "23 5 * * 6"
   workflow_dispatch:
 
 permissions:

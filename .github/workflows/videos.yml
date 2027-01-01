@@ -111,8 +111,9 @@ jobs:
   transcript:
     # The sidecar video shows a real session on a cluster that enforces Pod Security restricted: the transcript
     # scripts/demo_sidecar_kind.sh recorded in the ci run of the tagged commit. The transcript attached to the release
-    # wins (a re-render after the ci artifact expired); otherwise the newest completed ci run of the commit whose
-    # sidecar step passed, whatever its other jobs did. Waits while a run is still going; fails when there is none.
+    # wins (a re-render after the ci artifact expired); otherwise the newest completed ci run whose sidecar step passed,
+    # whatever its other jobs did, of the commit or of the pull request it merged, when both hold the very same files:
+    # ci runs on pull requests and not once more on main. Waits while a run is still going; fails when there is none.
     needs: verify
     runs-on: ubuntu-latest
     timeout-minutes: 120
@@ -134,8 +135,16 @@ jobs:
             echo "::notice title=videos::sidecar transcript attached to ${TAG}"
           else
             run=""
+            merged="$(gh api "repos/${REPO}/commits/${sha}" --jq 'if (.parents | length) == 2 then .parents[1].sha else "" end')"
+            if [ -n "$merged" ]; then
+              ours="$(gh api "repos/${REPO}/commits/${sha}" --jq .commit.tree.sha)"
+              theirs="$(gh api "repos/${REPO}/commits/${merged}" --jq .commit.tree.sha)"
+              [ "$ours" = "$theirs" ] || merged=""
+            fi
             for i in $(seq 1 100); do
-              runs="$(gh run list --repo "$REPO" --workflow ci.yml --commit "$sha" --limit 20 --json databaseId,status)"
+              runs="$(for c in "$sha" $merged; do
+                gh run list --repo "$REPO" --workflow ci.yml --commit "$c" --limit 20 --json databaseId,status
+              done | jq -s add)"
               for id in $(printf '%s' "$runs" | jq -r '.[] | select(.status == "completed") | .databaseId'); do
                 step="$(gh api "repos/${REPO}/actions/runs/${id}/jobs?per_page=100" --paginate --jq '.jobs[]
                   | select(.name | startswith("e2e-kind (OpenShift 4.22")) | .steps[]

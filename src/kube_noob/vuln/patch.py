@@ -418,7 +418,7 @@ _SAYS = {
 
 
 def text(r: Obj) -> str:
-    lines = [f"kube-noob vuln patch {r['cve']}: {_SAYS[r['verdict']]}"]
+    lines = [f"to fix {r['cve']}: {_SAYS[r['verdict']]}"]
     lines += [f"  {m['image']} -> {m['fixedImage']}" for m in r["moves"]]
     lines += [f"  {x}" for x in r["stillAffected"]]
     marks = {"allow": "ok  ", "deny": "STOP", "not-determined": "?   "}

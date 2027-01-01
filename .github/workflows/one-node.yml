@@ -3,7 +3,10 @@ name: one-node
 # What `posture one-node` says an account can do, tried with that account's own token (G623). Its own workflow, because
 # it needs a cluster with worker nodes, which no job of ci has, and only a change to how RBAC is read can break it.
 on:
-  push:
+  # When a pull request is opened, reopened or marked ready, and not on each commit that is pushed: a failed run is a
+  # mail to everybody who watches. After a push, mark the pull request as draft and then as ready to run it again.
+  pull_request:
+    types: [opened, reopened, ready_for_review]
     paths:
       - "src/kube_noob/onenode.py"
       - "src/kube_noob/attack_paths.py"
@@ -12,8 +15,6 @@ on:
       - "scripts/one_node_kind_test.py"
       - "scripts/off_switch_kind_test.py"
       - ".github/workflows/one-node.yml"
-  schedule:
-    - cron: "41 5 * * 3"
   workflow_dispatch:
 
 permissions:

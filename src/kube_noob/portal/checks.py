@@ -19,7 +19,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
-from kube_noob import __version__
+from kube_noob import __version__, sanitize
 from kube_noob.errors import KubeNoobError
 from kube_noob.portal import runner, scrub
 from kube_noob.portal.store import Store
@@ -771,7 +771,7 @@ def _run(store: Store, check: Check, call: Call) -> Obj:
     cache = store.folder / "cache"
     got = runner.run(call.args, call.files, cache, online=call.online)
     try:
-        raw = json.loads(got.out)
+        raw = sanitize.loads_bounded(got.out, sanitize.MAX_JSON_DEPTH_FILE)
     except ValueError:
         raw = None
     if not isinstance(raw, dict):

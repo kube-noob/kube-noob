@@ -7,6 +7,8 @@ import re
 from collections.abc import Sequence
 from typing import Any
 
+from kube_noob import sanitize
+
 Obj = dict[str, Any]
 REMOVED = "[removed]"
 _TELLING = r"pass(?:word|wd|phrase)?|secret|token|api[-_]?key|access[-_]?key|credential|private[-_]?key"
@@ -52,7 +54,7 @@ def _notes(notes: Obj, secret: bool) -> Obj:
             held = None
             if not secret:
                 try:
-                    held = json.loads(v)
+                    held = sanitize.loads_bounded(v, sanitize.MAX_JSON_DEPTH_FILE)
                 except (ValueError, TypeError, RecursionError):
                     held = None
             if isinstance(held, dict):

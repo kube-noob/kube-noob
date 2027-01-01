@@ -447,7 +447,10 @@ Where it is applied (found in the code):
 - `kube_noob/mustgather/report.py` `case_draft` calls `sanitize.visible_lines`
 - `kube_noob/mustgather/report.py` `markdown` calls `sanitize.visible_lines`
 - `kube_noob/operators.py` `_package_property` calls `sanitize.loads_bounded`
-- `kube_noob/portal/app.py` `Portal._inputs` calls `sanitize.json_nesting_ok`
+- `kube_noob/portal/app.py` `Portal._inputs` calls `sanitize.loads_bounded`
+- `kube_noob/portal/checks.py` `_run` calls `sanitize.loads_bounded`
+- `kube_noob/portal/scrub.py` `_notes` calls `sanitize.loads_bounded`
+- `kube_noob/portal/store.py` `_held` calls `sanitize.loads_bounded`
 - `kube_noob/proof.py` `Book._head` calls `sanitize.loads_bounded`
 - `kube_noob/proof.py` `Book._read` calls `sanitize.loads_bounded`
 - `kube_noob/proof.py` `Book.entries` calls `sanitize.loads_bounded`
@@ -479,6 +482,7 @@ Where it is applied (found in the code):
 - `kube_noob/sources/db_bundle.py` `build` calls `sanitize.loads_bounded`
 - `kube_noob/sources/jira.py` `insights_markdown` calls `sanitize.visible_lines`
 - `kube_noob/sources/jira.py` `load_state` calls `sanitize.loads_bounded`
+- `kube_noob/sources/live.py` `Live._kept` calls `sanitize.loads_bounded`
 - `kube_noob/ticket_changes.py` `sync_state` calls `sanitize.loads_bounded`
 - `kube_noob/tickets.py` `_clip` calls `sanitize.visible`
 - `kube_noob/tickets.py` `_ticket_shards` calls `sanitize.loads_bounded`

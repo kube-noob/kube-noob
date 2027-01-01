@@ -27,6 +27,7 @@ from typing import Any
 
 import httpx
 
+from kube_noob import sanitize
 from kube_noob.errors import KubeNoobError
 
 #: Where the files are, and where GitHub sends the reader of a release on to. No other host is asked.
@@ -108,7 +109,7 @@ class Live:
         """A kept file with its record, or None when there is none or it is not what was fetched."""
         note = self.root / f"{name}.json.meta"
         try:
-            meta = json.loads(note.read_text(encoding="utf-8"))
+            meta = sanitize.loads_bounded(note.read_text(encoding="utf-8"))
             path = self.root / str(meta["file"])
             at = dt.datetime.fromisoformat(str(meta["fetchedAt"]))
             if path.parent != self.root or at.tzinfo is None or at > self.now + dt.timedelta(minutes=5):
