@@ -1190,6 +1190,7 @@ NOT_DRIVEN: dict[str, str] = {
             "vuln rollback",
             "vuln scan",
             "vuln layers",
+            "vuln patch",
             "vuln verdict",
         ],
         "takes an input shape (a chart, a must-gather, SARIF, a scanner report, a snapshot, a policy export, an "

@@ -2438,6 +2438,19 @@ def _vuln_cmd(a: argparse.Namespace, s: Settings, fmt: str) -> int:
             return _vuln_layers(a, fmt)
         if a.vuln_cmd == "act":
             return _vuln_act(a, fmt)
+        if a.vuln_cmd == "patch":
+            from kube_noob.vuln import patch
+
+            if [*a.report, *a.file].count("-") > 1:
+                raise ConfigError("only one input can come from stdin")
+            try:
+                with _whole_cluster("vuln patch"):
+                    exported = "\n---\n".join(text for _, text in _yaml_files(a.file))
+                    fix = patch.report(a.id.upper(), a.to, exported, a.complete, parse_reports(a.report))
+            except patch.PatchError as exc:
+                raise ConfigError(str(exc)) from exc
+            _tprint(patch.text(fix)) if a.format == "text" else _emit(fix, fmt)
+            return patch.exit_code(fix)
         if a.vuln_cmd == "rebuild":
             from kube_noob.vuln import layers, rebuild
 
@@ -4158,6 +4171,36 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
     va.add_argument("--grace", type=int, default=0, help="days for the images that run now, before they are refused")
     va.add_argument("--deny", action="store_true", help="the policy refuses, instead of a warning")
     va.add_argument("-o", "--output", default=None, help="the folder to write the rules to")
+    vp = vu_sub.add_parser(
+        "patch",
+        help="What rolling out the image that closes a hole breaks now, workload by workload, and the commands",
+        description="Finds each workload that runs the image and asks it what `kube-noob plan 'kubectl set image'` "
+        "asks: whether its rollout gets through the quotas, nodes and budgets there are, and which Services go dark "
+        "meanwhile. Gives the commands in the order that risks the least. Whether the new image itself starts is not "
+        "seen. Runs nothing. Exit codes: 0 every rollout gets through (or, with --complete, nothing runs the image), 1 "
+        "one does not, something goes dark or the new image has the hole as well, 2 a usage error, 5 not determined. "
+        "Example: kube-noob vuln patch CVE-2026-1234 --to registry.example.com/web:1.4=registry.example.com/web:1.5 "
+        "-f export.yaml --complete --format text",
+    )
+    vp.add_argument("id", metavar="CVE", help="the hole, such as CVE-2026-1234")
+    vp.add_argument(
+        "--to", action="append", default=[], metavar="IMAGE=FIXED", help="the image and the one that closes it; repeat"
+    )
+    vp.add_argument(
+        "-f", "--file", action="append", required=True, help="exported objects: a file, a directory or '-'; repeat"
+    )
+    vp.add_argument(
+        "-r",
+        "--report",
+        action="append",
+        default=[],
+        help="a scanner's report of the image or of the fixed one. With both, --to can be left out; repeat",
+    )
+    vp.add_argument(
+        "--complete",
+        action="store_true",
+        help="the files hold every object of every namespace, so what they lack is not there",
+    )
     vt = vu_sub.add_parser(
         "threat",
         help="STRIDE threat model of the applications in manifests",
