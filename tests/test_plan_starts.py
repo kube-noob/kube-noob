@@ -63,6 +63,8 @@ def _web(cpu: str = "1", replicas: int = 3, down: Any = 0, surge: Any = 1, **spe
 def _changed(web: Obj, **spec: Any) -> Obj:
     out = copy.deepcopy(web)
     out["spec"]["template"]["spec"] |= spec
+    if spec.get("volumes"):
+        out["spec"]["template"]["spec"]["containers"][0]["volumeMounts"] = [{"name": "v", "mountPath": "/v"}]
     return out
 
 
@@ -531,6 +533,24 @@ def _with_token(account: str) -> list[Obj]:
         if p["kind"] == "Pod":
             p["spec"]["volumes"] = [{"name": "t", "projected": {"sources": [{"serviceAccountToken": {"path": "t"}}]}}]
     return there
+
+
+@pytest.mark.parametrize("live", [False, True])
+def test_a_volume_that_no_container_mounts_stops_nothing(live: bool) -> None:
+    """Every cluster of CI run 53093148987 started these pods, and plan had said deny. A claim is another matter: the
+    scheduler asks for it, mounted or not."""
+    for held in ({"configMap": {"name": "c"}}, {"projected": {"sources": [{"configMap": {"name": "c"}}]}}):
+        web = _changed(WEB, volumes=[{"name": "v", **held}])
+        assert _apply(SHOP, web, live=live)["verdict"] == "deny"
+        del web["spec"]["template"]["spec"]["containers"][0]["volumeMounts"]
+        assert _apply(SHOP, web, live=live)["verdict"] == "allow"
+        web["spec"]["template"]["spec"]["initContainers"] = [
+            {"name": "i", "image": "x", "volumeMounts": [{"name": "v", "mountPath": "/v"}]}
+        ]
+        assert _apply(SHOP, web, live=live)["verdict"] == "deny"
+    web = _changed(WEB, volumes=[{"name": "v", "persistentVolumeClaim": {"claimName": "d"}}])
+    del web["spec"]["template"]["spec"]["containers"][0]["volumeMounts"]
+    assert _apply(SHOP, web, live=live)["verdict"] == "deny"
 
 
 @pytest.mark.parametrize("live", [False, True])

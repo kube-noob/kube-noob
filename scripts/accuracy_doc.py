@@ -179,6 +179,7 @@ START = {
     "start-config-optional": "The same ConfigMap, marked optional: a rollout",
     "start-config-there": "A ConfigMap that is there: a rollout",
     "start-volume-missing": "A volume from a ConfigMap that is not there",
+    "start-volume-unused": "The same volume, and no container mounts it",
     "start-claim-missing": "A volume claim that is not there",
     "start-account-missing": "A ServiceAccount that is not there",
     "start-class-missing": "A PriorityClass that is not there",

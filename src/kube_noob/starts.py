@@ -86,13 +86,18 @@ def refs(spec: Any, own_claims: frozenset[str] = frozenset()) -> Iterator[Ref]:
                     yield from _ref(
                         held, kind, "name", str(_sub(held, "key") or ""), f"{who} takes {e.get('name')} from"
                     )
+    # The kubelet makes only the volumes that a container mounts (desired_state_of_world_populator.go, v1.35.0), so one
+    # that none mounts stops nothing. A claim is asked for by the scheduler, whether it is mounted or not.
+    mounted = {str(m.get("name")) for part in ("initContainers", "containers") for c in _dicts(_sub(spec, part))
+               for where in ("volumeMounts", "volumeDevices") for m in _dicts(c.get(where))}  # fmt: skip
     for v in _dicts(_sub(spec, "volumes")):
         who = f"volume {v.get('name')} is"
-        yield from _volume(v.get("configMap"), "ConfigMap", "name", who)
-        yield from _volume(v.get("secret"), "Secret", "secretName", who)
-        for s in _dicts(_sub(v, "projected", "sources")):
-            yield from _volume(s.get("configMap"), "ConfigMap", "name", who)
-            yield from _volume(s.get("secret"), "Secret", "name", who)
+        if str(v.get("name")) in mounted:
+            yield from _volume(v.get("configMap"), "ConfigMap", "name", who)
+            yield from _volume(v.get("secret"), "Secret", "secretName", who)
+            for s in _dicts(_sub(v, "projected", "sources")):
+                yield from _volume(s.get("configMap"), "ConfigMap", "name", who)
+                yield from _volume(s.get("secret"), "Secret", "name", who)
         if str(v.get("name")) not in own_claims:
             yield from _ref(v.get("persistentVolumeClaim"), "PersistentVolumeClaim", "claimName", "", who)
 

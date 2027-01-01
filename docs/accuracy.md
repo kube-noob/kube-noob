@@ -4,7 +4,7 @@
 
 kube-noob says what a command will break before it runs, so it has to be right. CI makes the prediction, does the thing on a disposable cluster, and compares what is left. A wrong prediction fails the build, and stays on this page after it is fixed.
 
-**138 different predictions**, each on Kubernetes 1.33, 1.34, 1.35, 1.37, 1.38: 690 of 690 hold today. The record covers 18 CI runs. Making the same prediction again guards against a regression; it is not evidence that other commands are predicted right.
+**157 different predictions**, each on Kubernetes 1.33, 1.34, 1.35, 1.37, 1.38: 764 of 769 hold today. The record covers 20 CI runs. Making the same prediction again guards against a regression; it is not evidence that other commands are predicted right.
 
 Every week the same predictions are made on the Kubernetes after these, from its first alpha on: [the latest runs](https://github.com/kube-noob/kube-noob/actions/workflows/next-kubernetes.yml).
 
@@ -173,6 +173,36 @@ Every week the same predictions are made on the Kubernetes after these, from its
 | Two pods that must be on two nodes and one node: the second waits, whoever is there | right | right | right | right | right |
 | Two pods a topology spread keeps apart, and one node: the same | right | right | right | right | right |
 
+## `kube-noob plan`: new pods that cannot start
+
+| Prediction | 1.33 | 1.34 | 1.35 | 1.37 | 1.38 |
+|---|---|---|---|---|---|
+| Apply a size that no node has: nothing is replaced | right | right | right | right | right |
+| The same when one pod may be down: it is lost | right | right | right | right | right |
+| A node selector that no node meets | right | right | right | right | right |
+| A ConfigMap that is not there | right | right | right | right | right |
+| A key that its ConfigMap does not have | right | right | right | right | right |
+| The same ConfigMap, marked optional: a rollout | right | right | right | right | right |
+| A ConfigMap that is there: a rollout | right | right | right | right | right |
+| A volume from a ConfigMap that is not there | **wrong** | **wrong** | **wrong** | **wrong** | **wrong** |
+| The same volume, and no container mounts it | not run | not run | not run | not run | not run |
+| A volume claim that is not there | right | right | right | right | right |
+| A ServiceAccount that is not there | right | right | right | right | right |
+| A PriorityClass that is not there | right | right | right | right | right |
+| A Secret that is not there: plan says that it does not know | right | right | right | right | right |
+| Take a key out of a ConfigMap, then lose a pod that needs it: it does not come back | right | right | right | right | right |
+| A budget that wants all of the pods: an eviction is refused | right | right | right | right | right |
+| A new claim with a StorageClass that is not there: it waits | right | right | right | right | right |
+
+## `kube-noob plan`: a webhook that is added, changed or deleted
+
+| Prediction | 1.33 | 1.34 | 1.35 | 1.37 | 1.38 |
+|---|---|---|---|---|---|
+| Add a webhook that fails closed and that nothing answers: pods are refused | not run | not run | not run | not run | right |
+| The same with `Ignore`: pods are let in | not run | not run | not run | not run | right |
+| Change it from `Ignore` to `Fail`: pods are refused | not run | not run | not run | not run | right |
+| Delete one that refuses everything because it is down: pods are let in again | not run | not run | not run | not run | right |
+
 ## `kube-noob rehearse`: what an upgrade of every node does
 
 | Prediction | 1.33 | 1.34 | 1.35 | 1.37 | 1.38 |
@@ -218,6 +248,11 @@ Every week the same predictions are made on the Kubernetes after these, from its
 | 2026-12-23 | 1.33 | A rule for `pods/*`, predicted to leave pods out | Pod outage-on: predicted admitted, and it was not: Error from server (InternalError): error when creating "STDIN": Internal error occurred: failed calling webhook "subresources-only.outage.example.com": failed to call webhook: Post "https://guard.outa | [51336803009](https://github.com/kube-noob/kube-noob/actions/runs/51336803009) |
 | 2026-12-23 | 1.35 | A rule for `pods/*`, predicted to leave pods out | Pod outage-on: predicted admitted, and it was not: Error from server (InternalError): error when creating "STDIN": Internal error occurred: failed calling webhook "subresources-only.outage.example.com": failed to call webhook: Post "https://guard.outa | [51336803009](https://github.com/kube-noob/kube-noob/actions/runs/51336803009) |
 | 2026-12-23 | 1.34 | A rule for `pods/*`, predicted to leave pods out | Pod outage-on: predicted admitted, and it was not: Error from server (InternalError): error when creating "STDIN": Internal error occurred: failed calling webhook "subresources-only.outage.example.com": failed to call webhook: Post "https://guard.outa | [51336803009](https://github.com/kube-noob/kube-noob/actions/runs/51336803009) |
+| 2027-01-01 | 1.35 | A volume from a ConfigMap that is not there | old and new pods that are ready: (0, 3), and the case expects (3, 0) | [53093148987](https://github.com/kube-noob/kube-noob/actions/runs/53093148987) |
+| 2027-01-01 | 1.37 | A volume from a ConfigMap that is not there | old and new pods that are ready: (0, 3), and the case expects (3, 0) | [53093148987](https://github.com/kube-noob/kube-noob/actions/runs/53093148987) |
+| 2027-01-01 | 1.34 | A volume from a ConfigMap that is not there | old and new pods that are ready: (0, 3), and the case expects (3, 0) | [53093148987](https://github.com/kube-noob/kube-noob/actions/runs/53093148987) |
+| 2027-01-01 | 1.33 | A volume from a ConfigMap that is not there | old and new pods that are ready: (0, 3), and the case expects (3, 0) | [53093148987](https://github.com/kube-noob/kube-noob/actions/runs/53093148987) |
+| 2027-01-01 | 1.38 | A volume from a ConfigMap that is not there | old and new pods that are ready: (0, 3), and the case expects (3, 0) | [53092590635](https://github.com/kube-noob/kube-noob/actions/runs/53092590635) |
 
 ## What this does not show
 
