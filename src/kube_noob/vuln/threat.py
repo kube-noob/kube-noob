@@ -521,7 +521,7 @@ def model(
         ],
         "statuses": {
             "open": "a mitigating rule fails on the element, or the right exists",
-            "mitigated": "every mitigating rule passes on the element",
+            "mitigated": "every mitigating rule passes on the element: it is declared so, and nobody tried it",
             "not assessed": "needs input that was not given",
         },
     }

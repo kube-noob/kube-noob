@@ -65,7 +65,7 @@ KIND_DESCRIPTIONS = {
 }
 UNRECOGNISED_EXAMPLE = "events-scc.txt"  # a bundled example the hint shows working (kube-noob examples copy)
 PENDING = {
-    "packet-capture": "packet capture analysis (queue N2) is not built yet; tcpdump text is read as logs",
+    "packet-capture": "insight opens no capture: kube-noob posture packets FILE does. tcpdump's text is read as logs",
     "must-gather": "a list of must-gather paths is not the must-gather itself: kube-noob must-gather analyze <dir or "
     ".tar.gz> opens it safely and ranks what is wrong (the MCP tool is queue G5); paste the pod's events and logs "
     "for a diagnosis",

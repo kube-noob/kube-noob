@@ -86,8 +86,8 @@ kube-noob --format json audit -f k8s/ --platform openshift --compact
 
 Each rule's constant fields -- title, severity, remediation, citations, controls and the rest -- are collected
 once into a `ruleInfo` map keyed by rule id instead of being repeated on every finding that rule produced. On
-this repository's `examples/` directory that is 683 findings over 26 rules, and the JSON goes from 861 268 to
-314 650 bytes with nothing dropped: `kube_noob.audit.compact.expand_report` turns it back into the flat report
+this repository's `examples/` directory that is 684 findings over 26 rules, and the JSON goes from 862 214 to
+315 223 bytes with nothing dropped: `kube_noob.audit.compact.expand_report` turns it back into the flat report
 exactly. The MCP and HTTP tool takes the same thing as `compact: true`, off by default so the flat shape stays
 what it was. The exit code is the audit's either way, so a gate reads the same verdict with the flag as without.
 
@@ -158,9 +158,8 @@ oc describe pod web-1 -n shop | kube-noob insight --platform openshift
 kube-noob insight 'why does my pod stay Pending?'
 ```
 
-`insight` recognises a packet capture by its header and reports it under `skipped`, with the reason, because the
-pcap analyser is not built: it does not pretend to have read it. That is why the line is not in the block above --
-a command in a block of working commands reads as a capability.
+`insight` recognises a packet capture by its header and reports it under `skipped`: it does not pretend to have read it.
+`kube-noob posture packets` opens one (below).
 
 1. Paste events, `describe` output or logs into `diagnose`: as quoted text (multi-line is fine; single quotes stop the
    shell expanding `$`), as a file with `-f`, or piped in. An Alertmanager webhook payload works as it is. You get
@@ -1224,6 +1223,82 @@ ROX_API_TOKEN=<token> kube-noob --config rhacs.yaml rhacs compare --live
 only, a token that can read policies (the Analyst role is enough), a short random pause between requests; under the
 offline lock only an in-cluster Central (`*.svc`).
 
+### Can the RHACS policies be asked without Central, and enforced without its admission controller?
+
+`rhacs check` asks the deploy-time policies about manifests, and `rhacs runtime` asks the runtime policies about what
+Tetragon and the API server wrote down. Both decide a policy as StackRox's own engine does. The policies come from an
+export, from `SecurityPolicy` resources in Git, or from StackRox itself: the 89 it comes with are asked where `-p` is
+not given.
+
+```bash
+kube-noob rhacs check -f k8s/ -p policies.json --no-image --format text
+kube-noob rhacs runtime --events tetragon.log --audit-log audit.log -f k8s/ --format text
+kube-noob rhacs runtime --events today.log --learned last-week.log --policy 'Unauthorized Process*' --format text
+kube-noob rhacs enforce --policy 'Kubernetes Actions*' --action Deny --exclude-by-pod-name -o guards.yaml
+```
+
+| | RHACS | kube-noob |
+|---|---|---|
+| What has to run | Central, a sensor, a collector on each node, an admission controller | nothing |
+| What it cannot see | taken for not there | not determined, and exit 5 |
+| A policy that can never be violated | taken without a word | named, and exit 1 |
+| A list of every Secret | its reader drops it before a policy is asked | named under what Central never sees |
+| An exec by somebody who acts as another | the policy is told the other | both are named |
+| An image's packages and holes | scanned by it | not asked here: `vuln report` reads a scanner's report |
+| Network flows, files that were touched | yes | no, and each such policy is named |
+| Stopping a process that runs | kills the pod | no: `enforce` stops the request, `respond` writes the containment |
+
+What an event does not hold is not decided. A process whose parent is not in the export, a command line that the
+sensor cut, a pod whose workload is in no file: each is reported with what is missing. A baseline is an earlier export
+(`--learned`), and a container that is not in it has none. Tetragon does not write down what the kernel's buffer lost.
+
+`rhacs enforce` writes a ValidatingAdmissionPolicy for a policy on `kubectl exec`, `attach` and `port-forward` or on a
+setting of a workload. The API server asks it with nothing installed. A policy that cannot be carried over whole is
+named and not written, since one that guards less under the same name would look like a guard. An exclusion of a
+workload is one of those for an exec, because the request names only the pod: `--exclude-by-pod-name` takes the pod's
+name for it, which is wider. Nothing is applied. Try it with `--action Warn` first.
+
+How it is held to the originals: `scripts/rhacs_parity.py` asks StackRox's engine and the API server's CEL code the
+same made-up questions, and a part of the answers is kept in `tests/data/rhacs/`. No cluster was asked.
+
+### Who used break-glass to get past RHACS, and what did it go past?
+
+The annotation `admission.stackrox.io/break-glass` lets a workload past every policy of RHACS's admission controller,
+and every later change of it as well. RHACS can alert that it is there. It does not keep who set it, for how long, what
+was changed under it or which policies it went past.
+
+```bash
+kube-noob rhacs bypasses -f export.yaml --audit-log audit.log --ticket '^INC-[0-9]+$' --format text
+```
+
+It reads the annotation where it is now and where it came from, asks the deploy-time policies that were not asked, and
+says who took it away. Exit 1 while one is open, or where the text is no ticket. The audit log has to keep the request
+of a change (`level: Request` or higher for workloads); a change whose body is not kept is named as not determined. It
+also names the namespaces that RHACS never blocks because of how they are called: its pattern takes every name that
+begins with `kube` and one more letter for a namespace of the system.
+
+### Which build step brought a vulnerability or a secret, and whose is it?
+
+```bash
+trivy image --scanners vuln,secret --list-all-pkgs -f json -o app.json registry/app:1.2
+trivy image -f json -o base.json debian:12
+kube-noob vuln layers -r app.json --base base.json --format text
+```
+
+Each vulnerability and secret stands at the build step that brought it, marked as the base image's or yours, with what
+to do about it. It reads RHACS's own report of an image too (`roxctl image scan -o json`). Without `--base` the end of
+the base image is guessed as Trivy guesses it, and the report says so. Build arguments in a step are never printed.
+
+### One report to send around, and tables to work through
+
+```bash
+kube-noob rhacs report -f export.yaml -r app.json --base base.json --audit-log audit.log -o report.html --csv tables/
+```
+
+One HTML page that loads nothing: what is wrong in one sentence, what to do first and who does it, then the evidence.
+It works on a phone, in the dark and on paper. `--csv` writes a table for each kind (policies, break-glass,
+vulnerabilities, secrets, what was not checked) with one row for each finding.
+
 ### Which exposure leads where? Attack paths
 
 `posture scan` follows what is exposed (a Route, an Ingress, a Gateway API HTTPRoute attached to a Gateway, an Istio
@@ -1637,6 +1712,127 @@ HIGH registry.example.com/web:1.4 has CVE-2026-1234
   for each line of versions the fix went into, as with Go's `--below 1.24.8 --below 1.25.2`. A distribution takes a fix
   into an older version, so an older version of one of its packages is not determined and no finding. Where a gem and a
   package of the distribution have one name, `--ecosystem gem` or `--ecosystem distribution` says which you mean.
+
+### Can we scan an image with nothing installed and nothing sent out?
+
+`vuln scan` reads the image as a folder or an archive (`docker save` from version 25, `skopeo copy`, `podman save --format oci-archive`) and needs one file
+of advisories. OSV publishes them for free and without an account, one archive for each system:
+
+```bash
+curl -fsSLo debian.zip https://osv-vulnerabilities.storage.googleapis.com/Debian/all.zip
+curl -fsSLo pypi.zip https://osv-vulnerabilities.storage.googleapis.com/PyPI/all.zip
+kube-noob vuln db debian.zip pypi.zip our-own-advisories/ -o osv.db
+skopeo copy docker://registry.example.com/web:1.4 oci-archive:web.tar
+kube-noob vuln scan web.tar --db osv.db -o web.json --format text
+```
+
+- The report that `-o` writes is in Trivy's format, so `vuln layers`, `vuln verdict`, `vuln coverage`, `policy images`
+  and other tools read it.
+- `--sarif scan.sarif` writes it for GitHub code scanning and `--cyclonedx sbom.json` as an SBOM with its holes. What was
+  not looked at is in both: a page without findings is no clean image.
+- Where the distribution gives a hole no severity, the highest that another advisory gives the same CVE is taken, and
+  that advisory is named.
+- A folder with advisories of your own in OSV's format is read like the others. Nothing of it leaves the machine.
+- Exit 5 where the answer is not whole: the file has no advisories for the image's system, a program could not be read,
+  or the data are older than `--max-age` (7 days). For Go take OSV's own archive: GitHub's has no advisories for Go's
+  standard library.
+- In a Go program the names of the functions say which packages are in it, also after `strip`. A hole in a package that
+  is not in it is left out, and the report counts those.
+
+### Can the cluster refuse images with known holes, without a webhook that can be down?
+
+```bash
+kubectl get pods,deployments,replicasets,statefulsets,daemonsets,cronjobs -A -o json > pods.json
+kube-noob policy images -r web.json -r api.json --running pods.json --grace 14 -o gate.yaml --format text
+```
+
+It writes a ValidatingAdmissionPolicy, its binding and a ConfigMap with one line for each image. Read what it says could
+not start again, look at the warnings for a week, and write it again with `--deny`. An exemption is a file in Git:
+
+```yaml
+exemptions:
+  - image: registry.example.com/web@sha256:0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0
+    owner: payments
+    ticket: SEC-123
+    until: 2027-01-31
+    reason: the fix comes with the next release
+```
+
+- With the ReplicaSets in `pods.json` it also says which older revisions you could not roll back to.
+- The API server ends it on that day, also when nobody runs kube-noob again. `--max-days` (90) is the longest one.
+- An image without a digest is refused, because nobody can say which image a tag will be tomorrow. `--allow-tags` lets
+  them through unjudged.
+- `--only-scanned` also refuses images without a report, and `--max-scan-age 7` lets a scan count for seven days. With
+  both, write the list again on each scan, or nothing new starts.
+- `kube-system` is left out. On OpenShift add `--openshift`.
+- The list has to be there: without the ConfigMap or its namespace nothing new starts. To take the gate away, delete
+  the binding first (`kubectl delete validatingadmissionpolicybinding kube-noob-images`).
+
+### Which CVE of today touches our images, before the scanner says so?
+
+A CVE is public once it is in the CVE List, which is on GitHub, needs no account and is updated every few minutes. A
+scanner says it when its own data have it. The archive of what changed since midnight (UTC) comes out every hour:
+
+```bash
+D=2026-12-31 H=05
+curl -fsSLO "https://github.com/CVEProject/cvelistV5/releases/download/cve_${D}_${H}00Z/${D}_delta_CVEs_at_${H}00Z.zip"
+syft registry.example.com/web:1.4 -o cyclonedx-json > web.cdx.json
+kube-noob vuln early -r web.cdx.json --cve-list "${D}_delta_CVEs_at_${H}00Z.zip" --format text
+```
+
+```text
+2 CVEs affect these images and are not in the scanner's report, 0 more are to check, of 7633 records and 484 packages
+Affected:
+CVE-2026-33818 high (CISA-ADP 7.5), public since 2026-08-13 21:58
+    Enforce maximum recursion depth in encoding/asn1
+    web: stdlib v1.24.4, fixed in 1.25.13
+```
+
+- It is affected where the record names the package itself (a package URL, a registry, a Go module's repository) and the
+  version is in its range, or where Red Hat says in the record which build of its package has the fix.
+- Most records name only a product. A package of that name is listed to check, exit 5, and never called affected. For
+  1,685 names earlier CVEs have shown which package is meant ("isaacs node-tar" is npm's `tar`), and those are found
+  too. One that goes by another name is missed, so this is a warning ahead of the scanner and does not replace it.
+- `--ledger early.json` keeps one file between runs. Each run then says what is new, gone, rated anew or withdrawn, and
+  how many hours after the record each scanner's report had it. It learns names from what your scanner finds.
+- `--running pods.json` (`kubectl get pods -A -o json`) holds the Red Hat images in the cluster to what Red Hat says of
+  each in the record, by the build in its tag. No report is needed for that.
+- `--image web.tar` reads the image itself. A hole in a Go package or function that no program in it holds is left out.
+- Where CISA, Red Hat and the author rate it differently, it says on which question. What nobody has rated is listed
+  apart, since a gate on severity lets it through. `--euvd` takes ENISA's list and names the European id as well.
+- To have it run each hour for free, copy
+  [examples/early-warning/early-warning.yml](../examples/early-warning/early-warning.yml). It is off until you turn it on.
+- A few records do not say what they are about at all. Their number is in the summary, and they do not change the exit
+  code unless there is nothing else.
+- Each CVE comes with everyone who rated it, whether it is used in attacks (CISA) and when Red Hat got to know of it,
+  where the record says so.
+- Give the scanner's own report instead of an SBOM, and what it has already is left out. What it lists without a
+  severity and somebody has rated, and what was withdrawn since, are listed apart.
+- The archive also holds old records that changed. `--published-since 2026-12-30` leaves them out.
+
+Then `vuln act` says what to do about it.
+
+### A CVE came out: what do we do, in which order?
+
+```bash
+kubectl get pods -A -o json > pods.json
+kube-noob vuln act CVE-2026-33818 -r web.json --cve-list records.zip --running pods.json --base ubi.json \
+  --events tetragon.jsonl --grace 7 --deny -o fix/ --format text
+```
+
+It says which images have it, where they run, which build step brought it, whether that is your step or the base image's,
+and whether the program was ever started, going by Tetragon's export. Then it lists what to do and who does it.
+`fix/gate.yaml` keeps these images from being started again. The image is known by its scanner's report, and with
+`--cve-list` also before the scanner knows the CVE.
+
+- Where the hole is used with a request you can describe, add it: `--request 'path=/actuator/*;method=POST'` or
+  `--request 'header:X-Route=*exec(*'`. `fix/istio.yaml` and `fix/modsecurity.conf` then refuse such a request. Istio has
+  no rule for the query, the body or a `*` in the middle, and that is told. It is a patch and no fix: the hole can often
+  be used with another request.
+- "Not seen" means that the program was not started in that container while Tetragon was recording. For a library or a
+  lock file it is not known, because a sensor sees the program that loads it.
+- A new base image is out: `kube-noob vuln rebuild -r web.json -r api.json --old ubi-old.json --new ubi-new.json` says
+  which images stand on the old one and which build takes away the most.
 
 ### What would a rollback bring back?
 
@@ -2329,6 +2525,127 @@ how often they fire on 484 requests of ordinary work:
 It exits 0 when every attack is seen by a rule and every rule can fire, 1 when not, and 5 when a rule could not be run. With
 `--log` it exits 0 when no rule fired and 1 when one did. The rules are read as the Sigma specification has it, and the tests
 hold that to the reference implementation, pySigma.
+
+### Tell us of an attack while it happens, without a page for every shell
+
+```bash
+kube-noob posture lookout --events /var/run/cilium/tetragon/tetragon.log --audit-log /var/log/kubernetes/audit/audit.log \
+  --state state.json --keep evidence/
+```
+
+```text
+2026-12-31T12:01:10Z HIGH cca8a6b23f shop/web-7d9f8b6c5d-x1abc, let in by mallory from 198.51.100.7
+    A command in a running container
+    somebody had a shell started in the container from outside
+    /tmp/x was started from a folder that anybody can write to
+    next: kube-noob respond web-7d9f8b6c5d-x1abc -n shop
+```
+
+- It needs Tetragon on the nodes (open source, one DaemonSet) for what runs in the pods, and the audit log for who did
+  it. One of the two is enough to begin with.
+- All that belongs to one pod is one incident. It is told once, and again when it gets worse. `--level medium` also tells
+  of a plain `kubectl exec`; without it those are counted at the end.
+- For `--learn` hours (24) it learns what each container runs. After that a program that never ran there is told. What
+  ran in an incident is not learned. `--accept shop/web/web=/bin/sh` says that a program is as it should be.
+- "SILENT", "LOST" and "NOT WATCHED" say that nothing is known of that time. That is no quiet night.
+- `kube-noob posture lookout --events ... --audit-log ... --manifest > lookout.yaml` prints two DaemonSets, one for each
+  node and one for the control plane. They read one log each, hold no token and can reach nothing. Your log collector
+  takes what they print. Each sees one log: the one on the nodes does not know who came in, and the one on the control
+  plane tells of a pod's token that does what it never did. `posture investigate` puts both together.
+
+### Something happened in this pod: who came in, what did he do, and what do we not know?
+
+```bash
+kube-noob posture investigate --events tetragon.log --audit-log audit.log --pod shop/web-7d9f8b6c5d-x1abc \
+  --keep evidence/ --format text
+```
+
+It says who came in and with what, every program that was started, and what the pod's own token did at the API server
+afterwards. Then it lists what these logs cannot answer, such as what was sent out. `--learned last-week.log` also tells
+of programs that never ran there before. `kube-noob respond` then works out how to cut the pod off, and
+`posture left-behind` what the intruder made elsewhere. Hand on `evidence/` with the sum in the report:
+`kube-noob posture investigate --verify evidence/cca8a6b23f.jsonl` finds a line that was changed or taken out.
+
+### Do my NetworkPolicies really hold? Ask the packets
+
+A policy is a promise of the network plugin. A capture shows whether it was kept:
+
+```bash
+kubectl debug -n shop db-0 --image=nicolaka/netshoot --profile=netadmin -- tcpdump -i any -s 0 -U -w - > db.pcap
+kubectl get pods,services,nodes,namespaces,networkpolicies -A -o yaml > export.yaml
+kube-noob posture packets db.pcap -f export.yaml
+```
+
+```text
+CRITICAL a connection that the NetworkPolicies deny was made  [f95a8d675c]
+         pod shop/web-1 -> pod shop/db-0:6379
+         Denied: shop/pod/web-1 -> shop/pod/db-0 on TCP 6379 is blocked by the ingress policies of shop/pod/db-0.
+         Do: find out whether the network plugin enforces NetworkPolicies on that node, and whether the policy was changed since
+```
+
+- It also names passwords and tokens in clear (never what they are), credentials that the cloud's metadata service gave
+  out, databases without TLS, old TLS, certificates outside their time, scans and miners.
+- It lists what left for the internet, with the names it went by, how much, and how regularly. A regular rhythm is a
+  number here and no accusation: health checks have one too.
+- "Not determined" names what was cut, lost or not whole. TLS 1.3 certificates, meshes and encrypted DNS are said where
+  they were met. Nothing is decrypted.
+
+### Is there code in my pods that no image brought?
+
+Whoever puts code into a program that already runs starts nothing, so no tool for programs hears of it:
+
+```bash
+kube-noob posture threads --script > node-threads.sh          # read it, then run it as root on a node
+kube-noob posture threads node-a.txt node-b.txt -f pods.yaml
+```
+
+```text
+HIGH     code in memory is not what the file says  [546468ebf0]
+         shop/web/c: shop/web-1/c
+         4 KiB of /usr/lib/x86_64-linux-gnu/libc.so.6 were changed in process 17528 after it was loaded
+         1 of its 3 copies has this and the others do not
+```
+
+- The copies of a workload are held against each other. What one has and the others have not comes first. What all have is
+  usually a tracer that is on every node, and is only listed.
+- Java, Node and .NET make code while they run. That is listed as explained and *not looked into*. When a thread calls the
+  kernel from such memory it is told, in them too: their own code goes through a library for that.
+- It also finds programs without a file, programs that call themselves a part of the kernel, processes that another one
+  traces, and threads that have rights the rest of the program gave up.
+
+### Which programs start in my containers, where eBPF is not allowed?
+
+```bash
+kube-noob posture sensor --manifest --image ghcr.io/kube-noob/kube-noob@sha256:... > sensor.yaml    # nothing is applied
+kube-noob posture sensor --out programs.log                   # or by hand, as root on one node
+kube-noob posture investigate --events programs.log
+```
+
+It is optional and small: it asks the kernel's fanotify which programs are opened to be run in containers, and writes
+them as Tetragon's export does, so `lookout`, `investigate`, `rhacs runtime` and `contain --sensor-events` read it. It has
+no token and can reach nothing.
+
+- Each start comes with the file's SHA-256 and `writtenAfterStart`: whether that file is from the image or was written
+  into the container later. The second kind is what an intruder brings.
+- `--refuse shop` makes the kernel refuse the second kind in the namespace `shop`. No list, no learning. Run it without
+  first and look for `"writtenAfterStart": true`: that is what would have been refused.
+- Read [what gets past it](limits.md#the-sensor-the-packets-and-the-memory-what-gets-past-them) before you rely on it.
+
+### Which of the threats in my model did anybody look at?
+
+```bash
+kube-noob posture packets db.pcap -f export.yaml --format json > packets.json
+kube-noob posture threads node-a.txt -f pods.yaml --format json > threads.json
+kube-noob vuln threat -f k8s/ --evidence packets.json --evidence threads.json
+```
+
+```text
+0 threats happened, 1 went past a control that is declared, and 2 were seen at work.
+Of 14 threats, 4 were not looked at by anything that was given, and 0 were watched and not seen.
+```
+
+A threat that was watched and not seen stays as open as before: a quiet source is no control. `posture detections --format
+json` can be given too, and then each threat says on how many recordings of such an attack your own rules fire.
 
 ### Falco and Tetragon wrote twenty alerts. How many incidents is that?
 

@@ -312,6 +312,10 @@ def test_the_mustgather_report_markdown(tmp_path: Path) -> None:
 #: (file, the exact source of the expression) -> why it may stay outside sanitize.py. One entry per pattern, not
 #: per file, so a second list added to an allowed file is still caught.
 ALLOWED_PRIVATE: dict[tuple[str, str], str] = {
+    (
+        "src/kube_noob/build/lang.py",
+        'rb"(?:[\\xf0\\xf1]\\xff\\xff\\xff|\\xff\\xff\\xff[\\xf0\\xf1])\\x00\\x00[\\x01\\x02\\x04][\\x04\\x08]"',
+    ): "the first bytes of the table of functions in a Go program, which is found by them; it shows nothing (G697)",
     ("src/kube_noob/cel.py", 'r"[\\x00-\\x20\\x7f\\"#%/<>?@\\\\^`{|}]"'): (
         "the bytes Go's url.ParseRequestURI refuses in a host, so that isURL() answers as the API server does; it "
         "decides and shows nothing (G648)"
@@ -885,6 +889,11 @@ DRIVEN: dict[str, list[list[str]]] = {
         ["--format", "json", "-p", "KP", "-f", "M", "--complete"],
         ["-p", "KP", "-f", "M", "--report", "OUTY"],
     ],
+    "rhacs check": [["-f", "M"], ["--format", "json", "-f", "M", "--complete"]],
+    "rhacs runtime": [["--audit-log", "AL", "-f", "M"], ["--format", "json", "--audit-log", "AL"]],
+    "rhacs bypasses": [["-f", "M", "--audit-log", "AL"], ["--format", "json", "-f", "M"]],
+    "rhacs report": [["-f", "M", "--audit-log", "AL", "-o", "OUTY"], ["--format", "json", "-f", "M"]],
+    "rhacs enforce": [["--policy", "Kube*"], ["--format", "json"], ["--policy", "Priv*", "-o", "OUTY"]],
     "policy materialize": [
         ["-p", "KG", "-f", "ON"],
         ["--format", "json", "-p", "KG", "-f", "ON"],
@@ -1151,6 +1160,7 @@ NOT_DRIVEN: dict[str, str] = {
             "must-gather analyze",
             "policy default-deny",
             "policy migrate-check",
+            "policy images",
             "policy ready",
             "posture tokens",
             "posture unguarded",
@@ -1160,15 +1170,27 @@ NOT_DRIVEN: dict[str, str] = {
             "posture rights",
             "posture queries",
             "posture incidents",
+            "posture investigate",
+            "posture lookout",
+            "posture packets",
+            "posture sensor",
+            "posture threads",
             "withdrawn",
             "posture diff",
             "posture report",
             "rhacs compare",
+            "vuln act",
             "vuln affected",
             "vuln compare",
             "vuln coverage",
+            "vuln db",
+            "vuln early",
+            "vuln rebuild",
             "vuln report",
             "vuln rollback",
+            "vuln scan",
+            "vuln layers",
+            "vuln verdict",
         ],
         "takes an input shape (a chart, a must-gather, SARIF, a scanner report, a snapshot, a policy export, an "
         "AdmissionReview) this table has no hostile fixture for; its writers are covered by the module tests above",
@@ -1229,7 +1251,7 @@ def test_a_command_driven_with_hostile_input_prints_none_of_it(
     rc = main(argv)
     out = capsys.readouterr()
     text = out.out + out.err
-    assert rc in (0, 1, 3), (rc, text[-500:])  # never 4: one hostile name must not fail the run
+    assert rc in (0, 1, 3, 5), (rc, text[-500:])  # never 4: one hostile name must not fail the run
     assert text.strip(), argv
     assert _clean(text) and "\ud800" not in text and "\x07" not in text, ascii(text)[:400]
 

@@ -48,6 +48,8 @@ def load(video: str, facts: vfacts.Facts) -> dict[str, Any]:
                 s["board"] = facts.contain(s["contain"])
                 if s["board"]["kind"] != s["kind"]:
                     raise SystemExit(f"{video}: a {s['kind']} scene cannot draw the {s['contain']} board")
+            if "runtime" in s:
+                s["board"] = facts.runtime(s["runtime"])
             if "answer" in s:
                 s["answer"] = [facts.fill(a) for a in s["answer"]]
             if "gauge" in s:

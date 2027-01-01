@@ -160,10 +160,10 @@ def test_the_free_list_names_nothing_that_is_not_built() -> None:
 
 def test_an_unbuilt_path_is_not_offered_as_a_runnable_example() -> None:
     """`insight -f trace.pcap` runs and reports the file as skipped. In a block of working commands it reads as
-    a capability."""
+    a capability. `posture packets` is the command that opens one (G705)."""
     text = (ROOT / "docs" / "use-cases.md").read_text(encoding="utf-8")
     for block in re.findall(r"```bash\n(.*?)```", text, re.S):
-        assert ".pcap" not in block, "a pcap command sits in a block of commands that work"
+        assert not re.search(r"insight[^\n]*\.pcap", block), "insight opens no capture"
 
 
 def test_the_scc_claim_says_what_ci_actually_proves() -> None:

@@ -59,7 +59,7 @@ exceptions:
     scope: {namespace: arc-runners}
     owner: platform-team@example.com
     reason: "docker-build runner pool needs DinD until the move to rootless builds"
-    expires: 2026-12-31
+    expires: 2027-12-31
 ```
 
 An entry hides the findings it covers while it is active. An **expired entry fails the gate**, so an exception

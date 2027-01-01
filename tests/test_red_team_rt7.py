@@ -145,6 +145,7 @@ def test_the_document_tells_the_truth_about_the_exit_codes() -> None:
 def test_the_exception_example_in_the_document_actually_loads() -> None:
     """The session copied an exception list out of a model's answer. Whatever kube-noob's own document shows has
     to be something the loader accepts, or it teaches a file that fails in CI."""
+    import datetime as dt
     import re
     from pathlib import Path
 
@@ -155,5 +156,9 @@ def test_the_exception_example_in_the_document_actually_loads() -> None:
     ).read_text(encoding="utf-8")
     block = re.search(r"```yaml\n(apiVersion: kube-noob\.io/v1.*?)```", doc, re.S)
     assert block, "the document no longer shows an exception list"
-    review = exc.review(block.group(1))
+    # Judged on a day before it expires. On the real date this failed on the first day after the example's own.
+    expires = re.search(r"expires: (\d{4}-\d{2}-\d{2})", block.group(1))
+    assert expires
+    day = dt.date.fromisoformat(expires.group(1)) - dt.timedelta(days=30)
+    review = exc.review(block.group(1), day)
     assert review.summary()["counts"]["active"] >= 1

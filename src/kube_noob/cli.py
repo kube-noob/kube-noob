@@ -15,9 +15,9 @@ import re
 import shlex
 import sys
 import time
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 import yaml
 
@@ -1844,9 +1844,432 @@ def _build_cmd(a: argparse.Namespace, kit: Any, fmt: str) -> int:
     return 1 if cf.failed(rep, a.fail_on) else 0
 
 
+def _rhacs_asked(a: argparse.Namespace) -> tuple[Any, list[Any], list[tuple[str, str]]]:
+    """The policies and the objects that `rhacs check` and `rhacs runtime` are given (G691), and what of the files
+    cannot be read as one object."""
+    from kube_noob import rhacs, rhacs_run
+
+    try:
+        raw = rhacs_run.raw_policies(_yaml_or_json_files(a.policies)) if a.policies else rhacs_run.bundled()
+        policies = rhacs_run.read_policies(raw, a.policy, a.skip, a.disabled)
+    except rhacs.RhacsError as exc:
+        raise ConfigError(f"rhacs: {exc}") from exc
+    if not a.file:
+        return policies, [], []
+    from kube_noob.attack_paths import refuse_if_no_objects
+    from kube_noob.yamlio import fmt_path, load_documents
+
+    objects, twice = [], []
+    found = [(name, d) for name, text in _yaml_files(a.file) for d in load_documents(text, as_kubectl=True)]
+    refuse_if_no_objects([d for _, d in found])
+    for name, d in found:
+        if d.duplicate_keys:
+            path, line = d.duplicate_keys[0]
+            twice.append((f"{name} line {line}", f"the key {fmt_path(path)} is there twice, and the two may differ"))
+        objects.append(d.data)
+    return policies, objects, twice
+
+
+def _yaml_or_json_files(paths: list[str]) -> list[tuple[str, str]]:
+    """The files of :func:`_yaml_files`, with the JSON ones of a directory, which is what an export is."""
+    out = []
+    for f in paths:
+        if f != "-" and Path(f).is_dir():
+            inside = sorted(Path(f).glob("*.json"))
+            try:
+                out += _yaml_files([f])
+            except (ConfigError, ManifestError):
+                if not inside:
+                    raise
+            out += [(str(p), p.read_text(encoding="utf-8")) for p in inside]
+        else:
+            out += _yaml_files([f])
+    return out
+
+
+def _rhacs_run(a: argparse.Namespace, fmt: str) -> int:
+    """`kube-noob rhacs check` and `kube-noob rhacs runtime` (G691)."""
+    from kube_noob import rhacs_run
+
+    if a.rhacs_cmd == "check":
+        if [*a.file, *a.policies].count("-") > 1:
+            raise ConfigError("only one input can come from stdin")
+        policies, objects, twice = _rhacs_asked(a)
+        report = rhacs_run.check(policies, objects, complete=a.complete, cluster=a.cluster, image=not a.no_image)
+    else:
+        if not a.events and not a.audit_log:
+            raise ConfigError(
+                "give Tetragon's export with --events, the API server's audit log with --audit-log, or both"
+            )
+        if a.learned and not a.events:
+            raise ConfigError("--learned is an earlier export that --events is held to")
+        if a.complete and not a.file:
+            raise ConfigError("--complete is about manifests (-f)")
+        if [*a.events, *a.audit_log, *a.learned, *a.file, *a.policies].count("-") > 1:
+            raise ConfigError("only one input can come from stdin")
+        policies, objects, twice = _rhacs_asked(a)
+
+        def lines(paths: list[str]) -> Iterable[str] | None:
+            return (line for f in paths for line in _lines(f)) if paths else None
+
+        report = rhacs_run.runtime(policies, objects, lines(a.events), lines(a.audit_log), learned=lines(a.learned),
+                                   complete=a.complete, cluster=a.cluster)  # fmt: skip
+    report["notRead"] += [{"object": where, "why": why} for where, why in twice]
+    _tprint(rhacs_run.text(report)) if a.format == "text" else _emit(report, fmt)
+    return rhacs_run.exit_code(report)
+
+
+def _rhacs_bypasses(a: argparse.Namespace, fmt: str) -> int:
+    """`kube-noob rhacs bypasses` (G693)."""
+    from kube_noob import re2, rhacs_bypass
+
+    if not a.file and not a.audit_log:
+        raise ConfigError("give manifests or an export with -f, the API server's audit log with --audit-log, or both")
+    if [*a.file, *a.policies, *a.audit_log].count("-") > 1:
+        raise ConfigError("only one input can come from stdin")
+    try:
+        re2.compiled(a.ticket)
+    except (re2.Re2Error, re2.Re2Unsupported) as exc:
+        raise ConfigError(f"--ticket is a regular expression: {exc}") from exc
+    policies, objects, twice = _rhacs_asked(a)
+    log = (line for f in a.audit_log for line in _lines(f)) if a.audit_log else None
+    report = rhacs_bypass.report(policies, objects, log, ticket=a.ticket, cluster=a.cluster)
+    report["notRead"] += [{"object": where, "why": why} for where, why in twice]
+    _tprint(rhacs_bypass.text(report)) if a.format == "text" else _emit(report, fmt)
+    return rhacs_bypass.exit_code(report)
+
+
+def _rhacs_report(a: argparse.Namespace, fmt: str) -> int:
+    """`kube-noob rhacs report` (G695)."""
+    from kube_noob import __version__, re2, rhacs_report
+    from kube_noob.vuln import layers
+
+    if [*a.file, *a.policies, *a.audit_log, *a.report, a.base].count("-") > 1:
+        raise ConfigError("only one input can come from stdin")
+    try:
+        re2.compiled(a.ticket)
+        base = layers.read(_read(a.base), a.base) if a.base else None
+        images = [layers.report(layers.read(_read(f), f), base) for f in a.report]
+    except (re2.Re2Error, re2.Re2Unsupported) as exc:
+        raise ConfigError(f"--ticket is a regular expression: {exc}") from exc
+    except layers.LayerError as exc:
+        raise ConfigError(str(exc)) from exc
+    policies, objects, twice = _rhacs_asked(a)
+    log = (line for f in a.audit_log for line in _lines(f)) if a.audit_log else None
+    report = rhacs_report.build(policies, objects, images, log, ticket=a.ticket, complete=a.complete, cluster=a.cluster)
+    report["policies"]["notRead"] += [{"object": where, "why": why} for where, why in twice]
+    written = []
+    try:
+        if a.csv:
+            written = [str(Path(a.csv) / n) for n in rhacs_report.write_tables(report, a.csv)]
+        if a.output:
+            Path(a.output).write_bytes(rhacs_report.html(report, __version__).encode("utf-8"))
+            written.insert(0, a.output)
+    except OSError as exc:
+        raise ConfigError(str(exc)) from exc
+    if a.format == "text":
+        _tprint(rhacs_report.text(report))
+        for name in written:
+            _tprint(f"wrote {name}")
+    else:
+        _emit({**report, "written": written}, fmt)
+    return rhacs_report.exit_code(report)
+
+
+def _vuln_layers(a: argparse.Namespace, fmt: str) -> int:
+    """`kube-noob vuln layers` (G694)."""
+    from kube_noob.vuln import layers
+
+    if [*a.report, a.base].count("-") > 1:
+        raise ConfigError("only one input can come from stdin")
+    try:
+        base = layers.read(_read(a.base), a.base) if a.base else None
+        found = [layers.report(layers.read(_read(f), f), base) for f in a.report]
+    except layers.LayerError as exc:
+        raise ConfigError(str(exc)) from exc
+    if a.format == "text":
+        _tprint("\n\n".join(layers.text(r) for r in found))
+    else:
+        _emit(found[0] if len(found) == 1 else {"command": "vuln layers", "images": found}, fmt)
+    codes = {layers.exit_code(r) for r in found}
+    return 1 if 1 in codes else 5 if 5 in codes else 0
+
+
+def _vuln_db(a: argparse.Namespace, fmt: str) -> int:
+    """`kube-noob vuln db` (G697)."""
+    from kube_noob.vuln import osv
+
+    try:
+        told = osv.build([Path(p) for p in a.source], Path(a.output))
+    except (osv.OsvError, OSError) as exc:
+        raise ConfigError(str(exc)) from exc
+    if a.format == "text":
+        for name, at in sorted(told["newest"].items()):
+            n = sum(v for k, v in told["ecosystems"].items() if k.partition(":")[0] == name)
+            _tprint(f"{name}: {n} packages with advisories, the newest from {at[:10]}")
+        if told["unread"]:
+            _tprint(f"not read: {told['unread']} files, such as {told['unreadFiles'][0]}")
+    else:
+        _emit(told, fmt)
+    return 5 if told["unread"] else 0
+
+
+def _vuln_scan(a: argparse.Namespace, fmt: str) -> int:
+    """`kube-noob vuln scan` (G697)."""
+    import json as _j
+    from datetime import UTC, datetime, timedelta
+
+    from kube_noob.build.oci import LayoutError
+    from kube_noob.vuln import exports, kev, osv, scan
+
+    now = datetime.now(UTC)
+    try:
+        data = osv.Data.open(Path(a.db))
+        try:
+            known = kev.load(Path(a.kev)) if a.kev else None
+            results = scan.scan(
+                Path(a.image), data, name=a.name, platform=a.platform, now=now,
+                max_age=timedelta(days=a.max_age), accept=a.accept, kev=known,
+            )  # fmt: skip
+        finally:
+            data.close()
+    except (osv.OsvError, scan.ScanError, LayoutError, kev.KevError, OSError) as exc:
+        raise ConfigError(str(exc)) from exc
+
+    def write(at: Path, what: dict[str, Any]) -> None:
+        at.write_text(_j.dumps(what, indent=1, sort_keys=False) + "\n", encoding="utf-8")
+        print(f"wrote {at}", file=sys.stderr)
+
+    for wanted, made in ((a.output, scan.trivy), (a.cyclonedx, lambda r, t: exports.cyclonedx(r, __version__, t))):
+        for n, r in enumerate(results if wanted else ()):
+            base = Path(wanted)
+            tail = r.image.fs.platform.replace("/", "-") or str(n + 1)
+            write(base if len(results) == 1 else base.with_name(f"{base.stem}-{tail}{base.suffix}"), made(r, now))
+    if a.sarif:
+        write(Path(a.sarif), exports.sarif(results, __version__, a.fail_on))
+    told = scan.report(results, data, a.fail_on)
+    _tprint(scan.text(told)) if a.format == "text" else _emit(told, fmt)
+    return scan.exit_code(told)
+
+
+def _policy_images(a: argparse.Namespace, fmt: str) -> int:
+    """`kube-noob policy images` (G698)."""
+    from datetime import UTC, datetime, timedelta
+
+    from kube_noob import image_gate as gate
+    from kube_noob.vuln import coverage, kev
+    from kube_noob.vuln import reports as rep
+    from kube_noob.yamlio import dump_documents, load_documents
+
+    now, rules = datetime.now(UTC), a.refuse or ["exploited", "critical-fixable"]
+    if min(a.grace, a.max_scan_age) < 0 or max(a.grace, a.max_scan_age, a.max_days) > 3650 or a.max_days < 1:
+        raise ConfigError("--grace, --max-scan-age and --max-days are numbers of days, up to 3650")
+    if [*a.report, *(a.running or [])].count("-") > 1:
+        raise ConfigError("only one input can come from stdin")
+    try:
+        found = []
+        for path in a.report:
+            if path != "-" and Path(path).is_file() and Path(path).stat().st_size > rep.MAX_BYTES:
+                raise ConfigError(f"{path}: larger than {rep.MAX_BYTES} bytes")
+            found.append(rep.parse(_read(path), path, sanitize.MAX_JSON_DEPTH_FILE))
+        known = frozenset(kev.load(Path(a.kev)).entries) if a.kev else frozenset()
+        exempt: list[gate.Exemption] = []
+        over: list[str] = []
+        if a.exemptions:
+            exempt, over = gate.exemptions([d.data for d in load_documents(_read(a.exemptions))], now, a.max_days)
+        objects = None
+        if a.running:
+            with _whole_cluster("policy images"):
+                read = [d.data for _, text in _yaml_files(a.running) for d in load_documents(text)]
+                objects = [o for o in read if isinstance(o, dict)]
+        plan = gate.plan(
+            found, rules=rules, now=now, exempt=exempt, over=over, exploited=known,
+            ages=[coverage.moment(r.says.get("made")) for r in found],
+            max_age=timedelta(days=a.max_scan_age) if a.max_scan_age else None, only_scanned=a.only_scanned,
+            tags=a.allow_tags, objects=objects, grace=timedelta(days=a.grace), spare=a.exclude_namespace,
+            openshift=a.openshift, deny=a.deny,
+        )  # fmt: skip
+    except (gate.GateError, rep.ReportError, kev.KevError) as exc:
+        raise ConfigError(str(exc)) from exc
+    if a.output:
+        Path(a.output).write_text(dump_documents(plan.documents), encoding="utf-8")
+        print(f"wrote {a.output}", file=sys.stderr)
+    told = gate.report(plan, rules, a.only_scanned, a.allow_tags, timedelta(days=a.grace))
+    _tprint(gate.text(told)) if a.format == "text" else _emit(told, fmt)
+    return gate.exit_code(told)
+
+
+def _programs_of(paths: list[str], named: list[tuple[str, Any]]) -> tuple[list[tuple[str, Any]], list[Any]]:
+    """The images given as such, each beside its report where there is one (`kube-noob vuln early --image`)."""
+    import json as _j
+    from datetime import UTC, datetime
+
+    from kube_noob.build import oci
+    from kube_noob.vuln import reports as rep
+    from kube_noob.vuln import scan
+
+    out = list(named)
+    programs: list[Any] = [None] * len(named)
+    for path in paths:
+        with scan.layout(Path(path)) as root:
+            for fs in oci.each(root, keep=scan._keep, platform=None, absent=[]):
+                image = scan.read(fs, fs.annotations.get("io.containerd.image.name") or Path(path).name)
+                mine = [
+                    i for i, (_, r) in enumerate(named) if {x.rpartition("@")[2] for x in r.image.digests} & fs.digests
+                ]
+                for i in mine:
+                    programs[i] = image.languages
+                if not mine:
+                    listed = scan.trivy(scan.Result(image, [], image.gaps, [], {}, {}), datetime.now(UTC))
+                    one = rep.parse(_j.dumps(listed), path)
+                    one.sbom = True  # its packages were read, and no scanner was asked
+                    out.append((path, one))
+                    programs.append(image.languages)
+    return out, programs
+
+
+def _vuln_act(a: argparse.Namespace, fmt: str) -> int:
+    """`kube-noob vuln act` (G701)."""
+    from datetime import UTC, datetime, timedelta
+
+    from kube_noob import image_gate, rhacs_run
+    from kube_noob.vuln import act, early, layers
+    from kube_noob.vuln import reports as rep
+    from kube_noob.yamlio import dump_documents, load_documents
+
+    if [*a.report, a.base, a.events, *(a.running or [])].count("-") > 1:
+        raise ConfigError("only one input can come from stdin")
+    if not 0 <= a.grace <= 3650:
+        raise ConfigError("--grace is a number of days, up to 3650")
+    try:
+        cve = a.id.upper()
+        record, source = None, early.Records()
+        for path in a.cve_list:
+            for _, raw in source.of(Path(path)):
+                doc = early.record(raw)
+                if doc and doc["cveMetadata"]["cveId"] == cve:
+                    if doc["cveMetadata"]["state"] == "REJECTED":
+                        raise act.ActError(f"{cve} was withdrawn")
+                    record = doc
+        if a.cve_list and record is None:
+            raise act.ActError(f"{cve} is not in the records that were given")
+        found = []
+        for path in a.report:
+            text = _read(path)
+            r = rep.parse(text, path, sanitize.MAX_JSON_DEPTH_FILE)
+            image = None
+            with contextlib.suppress(layers.LayerError):
+                image = layers.read(text, path)
+            found.append((path, r, image))
+        objects = None
+        if a.running:
+            with _whole_cluster("vuln act"):
+                read = [d.data for _, text in _yaml_files(a.running) for d in load_documents(text)]
+                objects = [o for o in read if isinstance(o, dict)]
+        asked = act.Asked(
+            cve, record, found, layers.read(_read(a.base), a.base) if a.base else None, objects,
+            rhacs_run.read_processes(_read(a.events).splitlines()) if a.events else None,
+            [act.shape(s) for s in a.request], timedelta(days=a.grace), a.deny,
+        )  # fmt: skip
+        told, files = act.act(asked, datetime.now(UTC))
+    except (act.ActError, early.EarlyError, rep.ReportError, layers.LayerError, image_gate.GateError) as exc:
+        raise ConfigError(str(exc)) from exc
+    if a.output:
+        folder = Path(a.output)
+        folder.mkdir(parents=True, exist_ok=True)
+        for name, body in files.items():
+            text = body if isinstance(body, str) else dump_documents(body)
+            (folder / name).write_text(text, encoding="utf-8")
+    else:
+        told["files"] = []
+    _tprint(act.text(told)) if a.format == "text" else _emit(told, fmt)
+    return act.exit_code(told)
+
+
+def _vuln_early(a: argparse.Namespace, found: list[Any], fmt: str) -> int:
+    """`kube-noob vuln early` (G696)."""
+    from kube_noob import running as running_
+    from kube_noob.build.oci import LayoutError
+    from kube_noob.vuln import coverage, early, scan
+    from kube_noob.vuln.ledger import Ledger, LedgerError
+    from kube_noob.yamlio import load_documents
+
+    if [*a.report, *(a.running or [])].count("-") > 1:
+        raise ConfigError("only one input can come from stdin")
+    if not (a.report or a.image or a.running):
+        raise ConfigError("give an image: its report or SBOM (-r), the image itself (--image), or the pods (--running)")
+    after = None
+    if a.published_since:
+        day = a.published_since if len(a.published_since) > 10 else f"{a.published_since}T00:00:00Z"
+        if (after := coverage.moment(day)) is None:
+            raise ConfigError("--published-since: give a day (2026-12-20) or a time (2026-12-20T14:00:00Z)")
+    try:
+        named = list(zip(a.report, found, strict=True))
+        ledger = Ledger.open(Path(a.ledger)) if a.ledger else None
+        read, programs = _programs_of(a.image, named)
+        running = []
+        if a.running:
+            with _whole_cluster("vuln early"):
+                docs = [d.data for _, text in _yaml_files(a.running) for d in load_documents(text)]
+                refs = running_.boxes([o for o in docs if isinstance(o, dict)], running_._Report())[0]
+                running = [(b.asked, b.ran, b.where) for b in refs]
+        euvd = early.euvd_ids(_read(a.euvd).splitlines()) if a.euvd else None
+        if euvd is not None and not euvd:
+            raise ConfigError(f"{a.euvd}: no line has a CVE id and an EUVD id")
+        told = early.report(
+            read, [Path(p) for p in a.cve_list], after, programs=programs, running=running, euvd=euvd, ledger=ledger
+        )
+        if ledger is not None:
+            ledger.save(Path(a.ledger))
+    except (early.EarlyError, LedgerError, LayoutError, scan.ScanError, OSError) as exc:
+        raise ConfigError(str(exc)) from exc
+    _tprint(early.text(told)) if a.format == "text" else _emit(told, fmt)
+    return early.exit_code(told)
+
+
+def _rhacs_enforce(a: argparse.Namespace, fmt: str) -> int:
+    """`kube-noob rhacs enforce` (G692)."""
+    from kube_noob import rhacs_enforce
+    from kube_noob.yamlio import dump_yaml
+
+    a.file = []
+    policies, _, _ = _rhacs_asked(a)
+    done, left = rhacs_enforce.compile_all(
+        policies.held, cluster=a.cluster, action=a.action or "", pods=a.exclude_by_pod_name
+    )
+    left += policies.refused
+    text = "".join("---\n" + dump_yaml(d) for c in done for d in c.documents)
+    if a.output and done:
+        Path(a.output).write_bytes(text.encode("utf-8"))
+    if a.format != "text":
+        rows = [{"policy": c.policy, "name": c.name, "action": c.action, "notes": c.notes,
+                 **({} if a.output else {"documents": c.documents})} for c in done]  # fmt: skip
+        _emit({"command": "rhacs enforce", "compiled": rows, "notCarried": left, "disabled": policies.disabled,
+               "output": a.output, "applied": False}, fmt)  # fmt: skip
+    else:
+        if not a.output:
+            _tprint(text.rstrip("\n"))
+        said = [f"{c.action}: {c.policy} as {c.name}" for c in done]
+        said += [f"not carried: {x['policy']}: {x['why']}" for x in left]
+        said += [f"note: {n}" for n in dict.fromkeys(n for c in done for n in c.notes)]
+        counts = f"{len(done)} policies written, {len(left)} not carried, {len(policies.disabled)} disabled"
+        said.append(f"{counts}; nothing is applied")
+        for line in said:
+            print(sanitize.one_line(line), file=sys.stdout if a.output else sys.stderr)
+    return 5 if left or not done else 0
+
+
 def _rhacs_cmd(a: argparse.Namespace, s: Settings, fmt: str) -> int:
     from kube_noob import rhacs
 
+    if a.rhacs_cmd == "report":
+        return _rhacs_report(a, fmt)
+    if a.rhacs_cmd == "bypasses":
+        return _rhacs_bypasses(a, fmt)
+    if a.rhacs_cmd == "enforce":
+        return _rhacs_enforce(a, fmt)
+    if a.rhacs_cmd in ("check", "runtime"):
+        return _rhacs_run(a, fmt)
     try:
         if a.live:
             if a.file:
@@ -1893,6 +2316,106 @@ def _rhacs_cmd(a: argparse.Namespace, s: Settings, fmt: str) -> int:
     return 1 if out["unexplained"] else 0
 
 
+def _vuln_verdict(a: argparse.Namespace, s: Settings, fmt: str) -> int:
+    """One report of the image a change would run, and whether that change is allowed."""
+    from datetime import UTC, datetime, timedelta
+
+    from kube_noob.attack_paths import Inventory as PathInventory
+    from kube_noob.attack_paths import workload_reach
+    from kube_noob.vuln import kev as kevmod
+    from kube_noob.vuln import reports as rep
+    from kube_noob.vuln import verdict as verdictmod
+    from kube_noob.vuln import vex as vexmod
+    from kube_noob.yamlio import load_documents
+
+    if len(a.report) != 1:
+        raise ConfigError("vuln verdict reads one report of the image you are about to run (-r)")
+    if not 1 <= a.max_db_age <= 3650:
+        raise ConfigError("--max-db-age is a number of days, from 1 to 3650")
+    if a.exposure and a.exposure not in {"internet", "node", "internal", "none"}:
+        raise ConfigError("--exposure is internet, node, internal or none")
+    if a.baseline_exposure and a.baseline_exposure not in {"internet", "node", "internal", "none"}:
+        raise ConfigError("--baseline-exposure is internet, node, internal or none")
+    if a.blast is not None and not 0 <= a.blast <= 10:
+        raise ConfigError("--blast is from 0 to 10")
+    try:
+        expect = verdictmod.parse_digest(a.expect_digest, "--expect-digest") if a.expect_digest else ""
+        running = verdictmod.parse_digest(a.running_digest, "--running-digest") if a.running_digest else ""
+        before = verdictmod.parse_digest(a.baseline_digest, "--baseline-digest") if a.baseline_digest else ""
+        db_built = verdictmod.parse_time(a.db_built, "--db-built") if a.db_built else None
+        clock = verdictmod.parse_time(a.at, "--at") if a.at else datetime.now(UTC)
+        grants: tuple[verdictmod.Grant, ...] = ()
+        for path in a.exception:
+            grants += verdictmod.load_grants(_read(path), path)
+        raw = _read(a.report[0])
+        try:
+            doc = sanitize.loads_bounded(raw, sanitize.MAX_JSON_DEPTH_FILE)
+        except (sanitize.JsonTooDeep, RecursionError, ValueError):
+            doc = None
+        secrets, needles = verdictmod.secret_hits(doc)
+        try:
+            report = rep.parse(raw, a.report[0], sanitize.MAX_JSON_DEPTH_FILE)
+        except rep.ReportError:
+            out = verdictmod.unreadable("the scanner output could not be read as a report")
+            out = verdictmod.scrub_obj(out, needles)
+            _tprint(verdictmod.scrub(verdictmod.text(out), needles)) if a.format == "text" else _emit(out, fmt)
+            return verdictmod.exit_code(out)
+        baseline = None
+        if a.baseline:
+            try:
+                baseline = rep.parse(_read(a.baseline), a.baseline, sanitize.MAX_JSON_DEPTH_FILE)
+            except rep.ReportError as exc:
+                raise ConfigError(f"--baseline: {exc}") from exc
+        kev = kevmod.load(Path(a.kev)) if a.kev else None
+        index = None
+        if a.vex:
+            index = vexmod.load(s.data_dir, [Path(v) for v in a.vex], products=list(a.product), use_corpus=False)
+        placed = None
+        if a.manifests:
+            text = "\n---\n".join(_read(m) for m in a.manifests)
+            placed = dict(
+                workload_reach(
+                    PathInventory.from_documents(
+                        (d.data for d in load_documents(text)), default_namespace=_dns_label(a.default_namespace)
+                    )
+                )
+            )
+        out = verdictmod.decide(
+            report,
+            baseline,
+            verdictmod.Asked(
+                expect,
+                running,
+                a.image_platform or "",
+                a.exposure or "",
+                a.blast,
+                a.baseline_exposure or "",
+                db_built,
+                timedelta(days=a.max_db_age),
+                clock,
+                a.offline,
+                a.db_fetch_attempted,
+                tuple(a.require_ecosystem),
+                grants,
+                secrets,
+                placed,
+                kev,
+                before,
+                verdictmod.oddities(raw, doc),
+            ),
+            vex=index,
+            products=tuple(a.product),
+        )
+    except (verdictmod.VerdictError, vexmod.VexError, kevmod.KevError) as exc:
+        raise ConfigError(str(exc)) from exc
+    out = verdictmod.scrub_obj(out, needles)
+    if a.format == "text":
+        _tprint(verdictmod.scrub(verdictmod.text(out), needles))
+    else:
+        _emit(out, fmt)
+    return verdictmod.exit_code(out)
+
+
 def _vuln_cmd(a: argparse.Namespace, s: Settings, fmt: str) -> int:
     from kube_noob.attack_paths import Inventory as PathInventory
     from kube_noob.attack_paths import workload_reach
@@ -1911,6 +2434,30 @@ def _vuln_cmd(a: argparse.Namespace, s: Settings, fmt: str) -> int:
         return out
 
     try:
+        if a.vuln_cmd == "layers":
+            return _vuln_layers(a, fmt)
+        if a.vuln_cmd == "act":
+            return _vuln_act(a, fmt)
+        if a.vuln_cmd == "rebuild":
+            from kube_noob.vuln import layers, rebuild
+
+            if [*a.report, a.old, a.new].count("-") > 1:
+                raise ConfigError("only one input can come from stdin")
+            try:
+                images = [layers.read(_read(f), f) for f in a.report]
+                built = rebuild.report(images, layers.read(_read(a.old), a.old), layers.read(_read(a.new), a.new))
+            except layers.LayerError as exc:
+                raise ConfigError(str(exc)) from exc
+            _tprint(rebuild.text(built)) if a.format == "text" else _emit(built, fmt)
+            return rebuild.exit_code(built)
+        if a.vuln_cmd == "db":
+            return _vuln_db(a, fmt)
+        if a.vuln_cmd == "scan":
+            return _vuln_scan(a, fmt)
+        if a.vuln_cmd == "verdict":
+            return _vuln_verdict(a, s, fmt)
+        if a.vuln_cmd == "early":
+            return _vuln_early(a, parse_reports(a.report), fmt)
         if a.vuln_cmd == "compare":
             from kube_noob.vuln import compare
 
@@ -2002,11 +2549,18 @@ def _vuln_cmd(a: argparse.Namespace, s: Settings, fmt: str) -> int:
                 vulnerable_images=vulnerable,
                 default_namespace=_dns_label(a.threat_namespace),
             )
+            if a.evidence:
+                from kube_noob.vuln import held
+
+                try:
+                    held.hold(out, [(name, _read(name)) for name in a.evidence])
+                except held.NotEvidence as exc:
+                    raise ConfigError(str(exc)) from None
             if a.format == "text":
-                _tprint(threat.render_markdown(out))
+                _tprint(held.text(out) if a.evidence else threat.render_markdown(out))
             else:
                 _emit(out, fmt)
-            return 0
+            return held.exit_code(out) if a.evidence else 0
         if not 1 <= a.top <= 200:
             raise ConfigError("--top must be 1-200")
         reports = parse_reports(a.report)
@@ -3075,16 +3629,100 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         choices=["overlap", "related", "gap", "outside", "unexplained"],
         help="with --format text: only these outcomes; repeat",
     )
+    rhk = rh_sub.add_parser(
+        "check",
+        help="Ask RHACS's deploy-time policies about manifests, without Central (offline)",
+        description="Decides each policy on each workload as StackRox's own engine does, from files. What a file does "
+        "not show is not determined and no pass: an image's packages, a Service or a role that may exist elsewhere. "
+        "Names the policies that StackRox takes and that can never be violated. Without -p the policies StackRox "
+        "comes with are asked. Exit 0 nothing violated, 1 a policy is violated or guards nothing, 5 not determined. "
+        "Example: kube-noob rhacs check -f k8s/ -p policies.json --no-image --format text",
+    )
+    rhr = rh_sub.add_parser(
+        "runtime",
+        help="Ask RHACS's runtime policies about Tetragon's export and the audit log, without Central (offline)",
+        description="Decides the policies on processes for every process in Tetragon's export, and those on exec, "
+        "port-forward and the audit log for every request in the API server's audit log. Names what Central's "
+        "policies never see: a list of every Secret, and who acted as somebody else for an exec. Exit 0 nothing "
+        "violated, 1 a policy is violated or guards nothing, 5 not determined. Example: kube-noob rhacs runtime "
+        "--events tetragon.log --audit-log audit.log -f k8s/ --format text",
+    )
+    rhe = rh_sub.add_parser(
+        "enforce",
+        help="Write RHACS policies as ValidatingAdmissionPolicies, so the API server itself refuses (offline)",
+        description="A policy on kubectl exec, attach and port-forward, or on a setting of a workload, becomes a "
+        "ValidatingAdmissionPolicy and its binding, which Kubernetes 1.30 and later asks with nothing installed. A "
+        "policy that cannot be carried over whole is named with the reason and not written. It denies where Central "
+        "would block and warns where Central only alerts, unless --action says otherwise. Applies nothing. Exit 0 "
+        "all written, 5 some not carried. Example: kube-noob rhacs enforce -p policies.json -o guards.yaml",
+    )
+    rhe.add_argument("-o", "--output", default=None, help="the file to write (default: standard output)")
+    rhe.add_argument("--action", choices=["Deny", "Warn", "Audit"], default=None, help="what each binding does")
+    rhe.add_argument("--exclude-by-pod-name", action="store_true",
+                     help="for exec: hold an exclusion of a workload to the pod's name, which is wider")  # fmt: skip
+    rhb = rh_sub.add_parser(
+        "bypasses",
+        help="Who used break-glass to get past RHACS, on what, for how long, and which policies it went past",
+        description="Reads the annotation admission.stackrox.io/break-glass from manifests or an export, and from the "
+        "API server's audit log who set it, when, with what, what else was changed while it was there and who took it "
+        "away. Asks the deploy-time policies about each workload, so that it says what would have been blocked. RHACS "
+        "alerts that the annotation is there and keeps none of the rest. Exit 0 none open, 1 one is open or has "
+        "no ticket (--ticket), 5 not determined. Example: kube-noob rhacs bypasses -f export.yaml --audit-log "
+        "audit.log --ticket '^INC-[0-9]+$' --format text",
+    )
+    rhb.add_argument("--audit-log", action="append", default=[], help="the API server's audit log (JSON lines); repeat")
+    rhb.add_argument("--ticket", default="", help="a pattern that the annotation's text has to match")
+    rhp = rh_sub.add_parser(
+        "report",
+        help="One page to send around and tables to work through: policies, break-glass, images by layer, secrets",
+        description="Puts rhacs check, rhacs bypasses and vuln layers into one HTML page that begins with what to do "
+        "first and who does it, and into CSV files with a row for each finding. The page loads nothing and prints "
+        "whole. What was not checked has its own section. Exit 0 nothing found, 1 there are findings, 5 not "
+        "determined. Example: kube-noob rhacs report -f export.yaml -r app.json --base base.json --audit-log "
+        "audit.log -o report.html --csv tables/",
+    )
+    rhp.add_argument("-o", "--output", default=None, help="the HTML page to write")
+    rhp.add_argument("--csv", default=None, metavar="FOLDER", help="write the tables here, one CSV file for each kind")
+    rhp.add_argument("-r", "--report", action="append", default=[],
+                     help="an image's report from Trivy or RHACS (JSON); repeat")  # fmt: skip
+    rhp.add_argument("--base", default=None, help="the report of the base image, from the same scanner")
+    rhp.add_argument("--audit-log", action="append", default=[], help="the API server's audit log (JSON lines); repeat")
+    rhp.add_argument("--ticket", default="", help="a pattern that the text of a break-glass annotation has to match")
+    for q, need in ((rhk, True), (rhr, False), (rhe, None), (rhb, False), (rhp, True)):
+        if need is not None:
+            q.add_argument("-f", "--file", action="append", default=[], required=need,
+                           help="manifests, a directory of them or - for stdin; repeat")  # fmt: skip
+        q.add_argument("-p", "--policies", action="append", default=[],
+                       help="an export (JSON) or SecurityPolicy resources; repeat (default: StackRox's own)",
+                       )  # fmt: skip
+        q.add_argument("--policy", action="append", default=[], help="only policies of this name, * allowed; repeat")
+        q.add_argument("--skip", action="append", default=[], help="not policies of this name, * allowed; repeat")
+        q.add_argument("--disabled", action="store_true", help="also ask policies that are disabled")
+        if need is not None and q is not rhb:
+            q.add_argument("--complete", action="store_true",
+                       help="the manifests are all there is in the cluster: what they lack does not exist")  # fmt: skip
+        q.add_argument("--cluster", default="", help="the cluster's id in Central, for scopes that name one")
+    rhk.add_argument("--no-image", action="store_true",
+                     help="leave out the policies that only a scan of the image can answer")  # fmt: skip
+    rhr.add_argument(
+        "--events", action="append", default=[], help="Tetragon's export (JSON lines), - for stdin; repeat"
+    )
+    rhr.add_argument("--audit-log", action="append", default=[], help="the API server's audit log (JSON lines); repeat")
+    rhr.add_argument("--learned", action="append", default=[],
+                     help="an earlier export of Tetragon: what each container ran in it is its baseline; repeat",
+                     )  # fmt: skip
     vu = sub.add_parser(
         "vuln",
         help="Vulnerabilities from scanner output: normalise, apply Red Hat VEX, rank by reachability; threat model",
         description="report reads Trivy or Grype JSON, CycloneDX or SPDX JSON SBOMs and RHACS image scans into one "
         "finding per package, version and CVE, drops what Red Hat VEX says is not affected or already fixed (citing "
         "the statement), marks CISA KEV entries, and with the manifests ranks findings by exposure, privileges and "
-        "RBAC reach with their attack path. threat writes a STRIDE threat model with the rules, policies and MITRE "
-        "ATT&CK techniques for each threat. Offline unless --rhacs-image. Examples: trivy image -f json "
+        "RBAC reach with their attack path. verdict says whether a change of image is allowed: an empty scan is not "
+        "an allow, and the matching stays the scanner's. threat writes a STRIDE threat model with the rules, policies "
+        "and MITRE ATT&CK techniques for each threat. Offline unless --rhacs-image. Examples: trivy image -f json "
         "--list-all-pkgs -o trivy.json <image> && kube-noob vuln report -r trivy.json -m deploy/ --kev "
-        "known_exploited_vulnerabilities.json; kube-noob vuln threat -f deploy/ --platform openshift",
+        "known_exploited_vulnerabilities.json; kube-noob vuln verdict -r trivy.json --expect-digest sha256:<64> "
+        "--db-built 2026-12-20T00:00:00Z --kev known_exploited_vulnerabilities.json --exposure internal",
     )
     vu_sub = vu.add_subparsers(dest="vuln_cmd", required=True)
     _patch(vu_sub, common)
@@ -3313,12 +3951,221 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         metavar="ID",
         help="one you looked into, exactly as the report prints it: shown and not counted; repeat",
     )
+    vv = vu_sub.add_parser(
+        "verdict",
+        help="Whether a change of image is allowed, from a scan somebody else already ran",
+        description="Reads one Trivy, Grype, CycloneDX, SPDX or RHACS report of the image a change would run. It does "
+        "not scan and it does not match packages to holes. Exit codes: 0 allow, 1 deny, 2 a usage error, 5 not "
+        "determined. An empty scan is not an allow. A tag is not a digest. Trivy does not write the age of its "
+        "vulnerability data: pass --db-built when you measured it, or a quiet report stays not determined. A high or "
+        "a known-exploited hole on a path that can be reached, a secret, or a node running a different digest, is a "
+        "denial even when something else could not be checked. Offline. Example: kube-noob vuln verdict -r trivy.json "
+        "--expect-digest sha256:<64> --db-built 2026-12-20T00:00:00Z --kev kev.json --exposure internal",
+    )
+    vv.add_argument("-r", "--report", action="append", default=[], help="the scan of the image this change would run")
+    vv.add_argument(
+        "--baseline", default=None, help="a scan of the image that already runs, to tell a new hole from one"
+    )
+    vv.add_argument(
+        "--baseline-digest", default="", help="the digest of the image that already runs, which --baseline has to be of"
+    )
+    vv.add_argument(
+        "--expect-digest",
+        default="",
+        help="the digest this change names (sha256:<64> or repo@sha256:<64>); without it nothing is allowed",
+    )
+    vv.add_argument(
+        "--running-digest",
+        default="",
+        help="the image id a node reports for the workload; a different digest is a denial",
+    )
+    vv.add_argument(
+        "--image-platform",
+        default="",
+        help="the platform this change will run, such as linux/amd64; a report of another one is not determined",
+    )
+    vv.add_argument(
+        "--exposure",
+        default=None,
+        choices=["internet", "node", "internal", "none"],
+        help="where the image will be reached, when -m is not given; none is not a shown path",
+    )
+    vv.add_argument(
+        "--baseline-exposure",
+        default=None,
+        choices=["internet", "node", "internal", "none"],
+        help="where it is reached now; a wider --exposure makes a hole that is already running into new damage",
+    )
+    vv.add_argument("--blast", type=int, default=None, help="blast radius 0-10 of the workload; with --exposure")
+    vv.add_argument(
+        "--db-built",
+        default="",
+        help="when the vulnerability database was built, if the report does not say (Trivy does not)",
+    )
+    vv.add_argument("--max-db-age", type=int, default=14, metavar="DAYS", help="how old that database may be (14)")
+    vv.add_argument(
+        "--at", default="", help="the clock this decision uses, such as 2026-12-28T17:00:00Z (default: now)"
+    )
+    vv.add_argument(
+        "--offline", action="store_true", help="the vulnerability database must not have been fetched for this scan"
+    )
+    vv.add_argument(
+        "--db-fetch-attempted",
+        action="store_true",
+        help="with --offline: the scanner tried to download a database, so its findings are not trusted",
+    )
+    vv.add_argument(
+        "--require-ecosystem",
+        action="append",
+        default=[],
+        help="a package kind the report must have looked at (npm, pypi, rpm, ...); repeat",
+    )
+    vv.add_argument(
+        "--exception",
+        action="append",
+        default=[],
+        help="a file of exceptions, each with cve, digest, owner and expires; not a Kyverno PolicyException; repeat",
+    )
+    vv.add_argument("--kev", default=None, help="the CISA KEV catalog; without it a quiet report is not determined")
+    vv.add_argument("--vex", action="append", default=[], help="Red Hat CSAF VEX to apply to rpm findings; repeat")
+    vv.add_argument("--product", action="append", default=[], help="Red Hat product CPE prefix; repeat")
+    vv.add_argument(
+        "-m",
+        "--manifests",
+        action="append",
+        default=[],
+        help="YAML that will run the image; the exposure is read from it and --exposure is not",
+    )
+    vv.add_argument(
+        "-n",
+        "--namespace",
+        dest="default_namespace",
+        help="the namespace objects in -m without one are placed in",
+    )
+    vl = vu_sub.add_parser(
+        "layers",
+        help="Which instruction of an image brought each hole and secret, and whether it is the base image's or yours",
+        description="Reads Trivy's report of an image, or RHACS's (roxctl image scan -o json), and lists its holes and "
+        "secrets by the instruction that brought them, with what to do about each: take a newer base image, or change "
+        "that line. Give the base image's own report with --base to know where it ends; else that is guessed as Trivy "
+        "guesses it, and said to be. A secret that the scanner found is named and never printed, and build arguments "
+        "are left out. Exit 0 no hole and no secret, 1 there are "
+        "some, 5 not determined. Example: trivy image --scanners vuln,secret --list-all-pkgs -f json -o app.json "
+        "app:1.2 && kube-noob vuln layers -r app.json --base base.json --format text",
+    )
+    vl.add_argument(
+        "-r", "--report", action="append", required=True, help="the image's report (JSON), - for stdin; repeat"
+    )
+    vl.add_argument("--base", default=None, help="the report of the base image, from the same scanner")
+    vd = vu_sub.add_parser(
+        "db",
+        help="Make the data that `vuln scan` asks, from advisories in the OSV format",
+        description="Reads advisories in the OSV format once and writes one file for `vuln scan`: the archives that "
+        "osv.dev gives out for each ecosystem (Debian, Alpine, Red Hat, Ubuntu, Go, npm, PyPI and more), a copy of "
+        "the GitHub Advisory Database, folders or single files, your own included. You fetch them. Exit 0, or 5 when "
+        "files could not be read. Example: kube-noob vuln db Debian.zip Go.zip PyPI.zip -o advisories.db",
+    )
+    vd.add_argument("source", nargs="+", help="a .zip, a folder or a .json file with advisories")
+    vd.add_argument("-o", "--output", required=True, help="the file to write")
+    vs = vu_sub.add_parser(
+        "scan",
+        help="Scan an image on disk for known holes, and say what could not be looked at",
+        description="Looks for known vulnerabilities in an image on disk (an OCI layout, or an archive with one, as "
+        "`docker save` and `skopeo copy` write it): packages of the system (dpkg, apk, rpm) and of Python, Node, "
+        "Java, Go, Rust, Ruby, PHP and .NET, against the data `vuln db` made. For Go it reads from the program which "
+        "packages it really holds. No records, old or missing data, or a program nobody can name end in exit 5 and "
+        "not in a clean result. Offline; nothing in the image is run. Exit 0 nothing at --fail-on, 1 something, 5 not "
+        "determined. Example: kube-noob vuln scan image.tar --db advisories.db -o report.json --format text",
+    )
+    vs.add_argument("image", help="a folder with an OCI layout, or a .tar that holds one")
+    vs.add_argument("--db", required=True, help="the file that `kube-noob vuln db` made")
+    vs.add_argument("-o", "--output", default=None, help="also write the scan as a Trivy report, for other commands")
+    vs.add_argument("--sarif", default=None, metavar="FILE", help="also write it for code scanning (SARIF 2.1.0)")
+    vs.add_argument(
+        "--cyclonedx", default=None, metavar="FILE", help="also write the packages and their holes as an SBOM (1.6)"
+    )
+    vs.add_argument("--name", default="", help="what to call the image (registry.example.com/shop:1.4)")
+    vs.add_argument("--platform", default=None, help="only this one of several (linux/amd64)")
+    vs.add_argument("--kev", default=None, help="CISA's catalogue of holes used in attacks (JSON)")
+    vs.add_argument("--max-age", type=int, default=7, help="how many days old the data may be (default: 7)")
+    vs.add_argument(
+        "--accept", action="append", default=[], help="a program without a package that you know (opt/tool*); repeat"
+    )
+    vs.add_argument("--fail-on", default="high", choices=["low", "medium", "high", "critical", "never"])
+    ve = vu_sub.add_parser(
+        "early",
+        help="Which newly published CVEs touch your images, before the scanner says so",
+        description="Holds records of the CVE List (the hourly archive of github.com/CVEProject/cvelistV5, a folder or "
+        "single files) to the packages of your images, from scanner reports or SBOMs. Says which CVE affects a package "
+        "and is not in the scanner's report yet, who rated it, whether it is used in attacks and which version has the "
+        "fix. A record that only names a product is matched by that name and listed to check. Also lists what the "
+        "scanner has without a severity and what was withdrawn. Offline: you fetch the archive. Exit 0 none, 1 an "
+        "image is affected, 5 there is something to check or that could not be read. Example: kube-noob vuln early -r "
+        "app.cdx.json --cve-list 2026-12-31_delta_CVEs_at_0500Z.zip --format text",
+    )
+    ve.add_argument(
+        "-r", "--report", action="append", default=[], help="an image's report or SBOM (JSON), - for stdin; repeat"
+    )
+    ve.add_argument(
+        "--image", action="append", default=[], help="the image itself (an OCI layout or archive): says also what its "
+        "Go programs hold, so a hole in what they do not hold is left out; repeat",
+    )  # fmt: skip
+    ve.add_argument(
+        "--running", action="append", help="the pods (kubectl get pods -A -o json): holds Red Hat's own images to what "
+        "Red Hat says of them, also without a report; repeat",
+    )  # fmt: skip
+    ve.add_argument(
+        "--ledger", default=None, help="a file that is kept between two runs: says what is new and what is gone, "
+        "how many hours ahead of each scanner this was, and learns which package a product name means",
+    )  # fmt: skip
+    ve.add_argument("--euvd", default=None, help="ENISA's list of EUVD and CVE ids, to name both")
+    ve.add_argument(
+        "--cve-list", action="append", required=True, help="records of the CVE List: a .zip, folder or file; repeat"
+    )
+    ve.add_argument(
+        "--published-since", default=None, help="leave out CVEs published before this day or time (2026-12-20)"
+    )
+    vb = vu_sub.add_parser(
+        "rebuild",
+        help="A new base image is out: which of your images to build again, and what each gains",
+        description="Tells by the layers which images were built on the old base image, and says for each which holes "
+        "a build on the new one takes away, which stay and which it brings, the most worthwhile first. Reads reports "
+        "of Trivy, `vuln scan` or RHACS. Exit 0 nothing is gained, 1 a build is worth starting, 5 not determined. "
+        "Example: kube-noob vuln rebuild -r web.json -r api.json --old ubi-9.4.json --new ubi-9.5.json --format text",
+    )
+    vb.add_argument("-r", "--report", action="append", required=True, help="the report of one of your images; repeat")
+    vb.add_argument("--old", required=True, help="the report of the base image that they were built on")
+    vb.add_argument("--new", required=True, help="the report of the new base image")
+    va = vu_sub.add_parser(
+        "act",
+        help="From a CVE to what is to be done: images, workloads, who brought it, whether it ran, what keeps it out",
+        description="Says which images have a hole, where they run, which build step brought it and whose that is, "
+        "whether the program was ever started, and what to do in which order. With -o it writes a policy by which the "
+        "API server keeps these images out and, for the shape of a request that you give, rules for Istio, ModSecurity "
+        "and Coraza. Applies nothing. Exit 0 no image has it, 1 one has it, 5 something is to check. Example: "
+        "kube-noob vuln act CVE-2026-1234 -r web.json --cve-list records.zip --running pods.json -o fix/ --format text",
+    )
+    va.add_argument("id", help="the hole, such as CVE-2026-1234")
+    va.add_argument("-r", "--report", action="append", required=True, help="an image's report or SBOM; repeat")
+    va.add_argument("--cve-list", action="append", default=[], help="records of the CVE List with this one; repeat")
+    va.add_argument("--running", action="append", help="the pods that run (kubectl get pods -A -o json); repeat")
+    va.add_argument("--base", default=None, help="the base image's own report, to know which steps are its")
+    va.add_argument("--events", default=None, help="Tetragon's export, to look whether the program was ever started")
+    va.add_argument(
+        "--request", action="append", default=[], help="the request that uses the hole: path=/a/*;method=POST;"
+        "header:NAME=*x*;query=*x*;body=*x*; repeat",
+    )  # fmt: skip
+    va.add_argument("--grace", type=int, default=0, help="days for the images that run now, before they are refused")
+    va.add_argument("--deny", action="store_true", help="the policy refuses, instead of a warning")
+    va.add_argument("-o", "--output", default=None, help="the folder to write the rules to")
     vt = vu_sub.add_parser(
         "threat",
         help="STRIDE threat model of the applications in manifests",
         description="Entry points, trust boundaries, data stores and identities from the manifests; each threat with "
         "its status, evidence, mitigating rules and policies, and ATT&CK technique ids. With -r, public-facing "
-        "exploits (TM-E01) are assessed from the images' reports.",
+        "exploits (TM-E01) are assessed from the images' reports. With --evidence each threat is held to what was seen "
+        "on the wire, in memory and in the logs, and a threat that nobody looked at is told as that. Exit codes with "
+        "--evidence: 1 a threat happened or a control was contradicted, 5 some were never looked at, 0 neither.",
     )
     vt.add_argument("-f", "--file", action="append", required=True, help="manifests: a file or a directory; repeat")
     vt.add_argument("--platform", choices=PLATFORMS)
@@ -3329,6 +4176,14 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         "--namespace",
         dest="threat_namespace",
         help="the namespace objects without one are placed in, as kubectl apply -n does",
+    )
+    vt.add_argument(
+        "--evidence",
+        action="append",
+        default=[],
+        metavar="FILE",
+        help="what was seen, as --format json of posture packets, threads, investigate or detections; repeat. Each "
+        "threat then says whether it happened, was contradicted, was watched or was never looked at",
     )
     cd = sub.add_parser(
         "code",
@@ -4027,6 +4882,33 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         help="a namespace to leave alone (repeat); kyverno-defaults for the four Kyverno's own configuration names",
     )
     psc.add_argument("--context", default=None, help="the kubeconfig context to read (default: the current one)")
+    pim = psub.add_parser(
+        "images",
+        help="Make the API server refuse images with holes, from scan reports, without a webhook",
+        description="Turns scan reports into a ValidatingAdmissionPolicy and a ConfigMap with one entry for each image "
+        "by digest, so the API server itself refuses them and nothing can be down. An exemption needs an owner, a "
+        "ticket and a day, and the server ends it on that day. Images that run and would be refused get --grace days "
+        "and are listed with the pods. Warns unless you give --deny. Writes files and applies nothing. Exit 0, 1 when "
+        "an exemption is over or something that runs could not start again, 5 when a report is of no use here. "
+        "Example: kube-noob policy images -r shop.json --running pods.json --grace 7 --deny -o gate.yaml --format text",
+    )
+    pim.add_argument("-r", "--report", action="append", required=True, help="a scan report of an image; repeat")
+    pim.add_argument(
+        "--refuse", action="append", choices=["exploited", "critical", "critical-fixable", "high", "high-fixable"],
+        help="what an image is refused for; repeat (default: exploited and critical-fixable)",
+    )  # fmt: skip
+    pim.add_argument("--kev", default=None, help="CISA's catalogue of holes used in attacks (JSON)")
+    pim.add_argument("--only-scanned", action="store_true", help="also refuse every image without a report here")
+    pim.add_argument("--max-scan-age", type=int, default=0, help="a scan counts for this many days, then no more")
+    pim.add_argument("--allow-tags", action="store_true", help="let images without a digest through, unjudged")
+    pim.add_argument("--exemptions", default=None, help="YAML: image or vulnerability, owner, ticket, until, reason")
+    pim.add_argument("--max-days", type=int, default=90, help="the longest an exemption may last (default: 90)")
+    pim.add_argument("--running", action="append", help="the pods that run (kubectl get pods -A -o json); repeat")
+    pim.add_argument("--grace", type=int, default=0, help="days for images that run now and would be refused")
+    pim.add_argument("--exclude-namespace", action="append", default=[], help="a namespace to leave out; repeat")
+    pim.add_argument("--openshift", action="store_true", help="leave out the namespaces openshift-*")
+    pim.add_argument("--deny", action="store_true", help="refuse, instead of a warning (needs --running)")
+    pim.add_argument("-o", "--output", default=None, help="the file to write the policy to")
     prd = psub.add_parser(
         "ready",
         help="Which policies may go from warning to refusing, and what would stop when they do",
@@ -4842,6 +5724,117 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
     pin.add_argument(
         "--accept", action="append", default=[], metavar="KEY", help="an incident that is fine, as the report prints it"
     )
+    plo = posub.add_parser(
+        "lookout",
+        help="Tell of an attack while it happens, from Tetragon's export and the audit log, as one incident",
+        description="Reads both logs as they grow and makes one incident of what belongs together: who came into the "
+        "pod, what ran, and what the pod's token did afterwards. It learns what each container runs (--learn hours, "
+        "kept in --state) and tells of what is new, asks RHACS's policies and kube-noob's own rules, keeps the lines "
+        "of an incident before the pod is gone (--keep), and says when a log is silent, was cut or was not watched. "
+        "It kills nothing. --manifest prints what runs it on each node, where each reads one log: put the two together "
+        "with posture investigate. Exit codes when it ends: 0 nothing, 1 an "
+        "incident, 5 not determined. Example: kube-noob posture lookout --events /var/run/cilium/tetragon/tetragon.log "
+        "--state state.json --keep evidence/",
+    )
+    plo.add_argument("--events", default=None, metavar="FILE", help="Tetragon's export on this node, or '-'")
+    plo.add_argument("--audit-log", default=None, metavar="FILE", help="the API server's audit log, or '-'")
+    plo.add_argument("--state", default=None, metavar="FILE", help="where to keep what is usual, over a restart")
+    plo.add_argument("--learn", type=int, default=24, metavar="HOURS", help="how long a new container is learned (24)")
+    plo.add_argument(
+        "--accept", action="append", default=[], metavar="WHERE=PROGRAM", help="a program that is as it should be, "
+        "such as shop/web/web=/bin/sh; repeat",
+    )  # fmt: skip
+    plo.add_argument("--silence", type=int, default=300, metavar="SECONDS", help="tell of a log that is silent so long")
+    plo.add_argument("--manifest", action="store_true", help="print the DaemonSets that run this, and do nothing else")
+    plo.add_argument("--image", default="ghcr.io/kube-noob/kube-noob:latest", help="the image in --manifest")
+    piv = posub.add_parser(
+        "investigate",
+        help="What happened in a pod, from logs that were kept: who came in, what ran, what the token did",
+        description="Puts Tetragon's export and the API server's audit log into one order of time and tells each "
+        "incident: how somebody came in and who, what was started, what the pod's own token did at the API server, "
+        "which lines show it, and which questions these logs cannot answer. --keep writes the lines with a chain of "
+        "sums, and --verify checks them later. Exit codes: 0 nothing found, 1 an incident, 5 not determined. Example: "
+        "kube-noob posture investigate --events tetragon.log --audit-log audit.log --pod shop/web-7d-x1",
+    )
+    piv.add_argument("--events", action="append", default=[], metavar="FILE", help="Tetragon's export; repeat, or '-'")
+    piv.add_argument("--audit-log", action="append", default=[], metavar="FILE", help="the audit log; repeat, or '-'")
+    piv.add_argument("--pod", default=None, metavar="NAMESPACE/POD", help="only this pod")
+    piv.add_argument("--after", default=None, metavar="TIME", help="leave out what was before")
+    piv.add_argument("--before", default=None, metavar="TIME", help="leave out what was after")
+    piv.add_argument("--learned", default=None, metavar="FILE", help="an earlier export: what is new since is told")
+    piv.add_argument(
+        "--verify", default=None, metavar="FILE", help="check the lines that --keep wrote, and nothing else"
+    )
+    for each in (plo, piv):
+        each.add_argument("--keep", default=None, metavar="FOLDER", help="keep the lines of each incident here")
+        each.add_argument("--rules", action="append", metavar="FILE", help="Sigma rules for the audit log; repeat")
+        each.add_argument(
+            "--policies", action="append", metavar="FILE", help="RHACS policies; repeat (default: its own)"
+        )
+        each.add_argument("--no-policies", action="store_true", help="ask no RHACS policy")
+        each.add_argument(
+            "--level", choices=["low", "medium", "high", "critical"], default="high" if each is plo else "medium",
+            help="the least that is told of (lookout: high, investigate: medium)",
+        )  # fmt: skip
+    pth = posub.add_parser(
+        "threads",
+        help="Code that runs in a container and came from no file: injected memory, changed libraries, odd threads",
+        description="Somebody who puts code into a program that already runs starts nothing, so no sensor for programs "
+        "hears of it. A short script reads what the kernel lists of each process of each container: the memory that "
+        "can run and the file it comes from, what was changed in it, each thread with its rights and where it called "
+        "the kernel from. This judges it offline, and holds the copies of a workload against each other: what one has "
+        "and the others have not is told first. Memory of Java, Node and others that make their own code is told as "
+        "explained and not looked into. --script prints the script, you read it and run it as root on a node. It only "
+        "reads, and never what is in memory. Exit codes: 0 nothing, 1 a finding, 2 a usage error, 5 not determined. "
+        "Example: kube-noob posture threads node-a.txt -f pods.yaml",
+    )
+    pth.add_argument("evidence", nargs="*", metavar="NODE.txt", help="what the script printed on a node; several nodes")
+    pth.add_argument("--script", action="store_true", help="print the script that collects it, and nothing else")
+    pth.add_argument(
+        "-f", "--file", action="append", default=[], help="the pods with their status (kubectl get pods -A -o yaml)"
+    )
+    pth.add_argument("--accept", action="append", default=[], metavar="ID", help="one you looked into; repeat")
+    psn = posub.add_parser(
+        "sensor",
+        help="A small sensor for a node, without eBPF: which programs start in containers, and what it refuses",
+        description="Optional, and the only part of kube-noob that runs beside your workloads. It asks the kernel "
+        "(fanotify) to tell of each program that starts in a container and writes it as Tetragon's export does, "
+        "with the file's sum and whether it was written after the container began. posture lookout, posture "
+        "investigate and rhacs runtime read it. It needs no eBPF and no way to the API server. --refuse NAMESPACE "
+        "refuses to start what was written into a container of that namespace after it began; it fails open, and a "
+        "second process ends it when it hangs. --manifest prints the DaemonSet, and applies nothing. It does not see "
+        "files that are read, connections or system calls. Exit codes: 0 ended, 1 something was refused, 2 it cannot "
+        "run, 5 something was not seen. Example: kube-noob posture sensor --manifest "
+        "--image ghcr.io/kube-noob/kube-noob@sha256:... > sensor.yaml",
+    )
+    psn.add_argument("--out", default=None, metavar="FILE", help="write here (new at 64 MiB) and not to stdout")
+    psn.add_argument(
+        "--refuse", action="append", default=[], metavar="NAMESPACE", help="refuse what was written into its "
+        "containers after they began; repeat. Try it without first: writtenAfterStart says what it would refuse",
+    )  # fmt: skip
+    psn.add_argument("--seconds", type=int, default=None, help="end after so long")
+    psn.add_argument("--manifest", action="store_true", help="print the DaemonSet that runs this, and do nothing else")
+    psn.add_argument("--image", default=None, metavar="IMAGE@sha256:...", help="the image in --manifest, by its digest")
+    ppk = posub.add_parser(
+        "packets",
+        help="What a packet capture shows: connections your policies deny, secrets in clear, what left the cluster",
+        description="Reads a capture that you took (pcap or pcapng) and, with -f, the cluster's objects. It names "
+        "connections that the NetworkPolicies deny and that were made all the same, passwords and tokens that were "
+        "sent in clear (never printed), cloud credentials that the metadata service gave out, databases without TLS, "
+        "old TLS and certificates outside their time, scans and miners, and lists what left for the internet with the "
+        "names it went by. It decrypts nothing and says what it could not see. Take the capture from beside the pod: "
+        "kubectl debug -n shop web-1 --image=nicolaka/netshoot --profile=netadmin -- tcpdump -i any -s 0 -U -w - > "
+        "web.pcap. Exit codes: 0 nothing seen, 1 a finding, 2 a usage error, 5 not determined. Example: kube-noob "
+        "posture packets web.pcap -f export.yaml",
+    )
+    ppk.add_argument("capture", nargs="+", metavar="FILE.pcap", help="a capture, or '-'; several are read as one")
+    ppk.add_argument(
+        "-f", "--file", action="append", default=[],
+        help="pods with their status, services, nodes, namespaces and networkpolicies (kubectl get ... -A -o yaml); "
+        "repeat",
+    )  # fmt: skip
+    ppk.add_argument("--cni", default=None, metavar="NAME", help="the network plugin, for admin-tier policies")
+    ppk.add_argument("--accept", action="append", default=[], metavar="ID", help="one you looked into; repeat")
     pdt = posub.add_parser(
         "detections",
         help="Whether your rules for the audit log fire on a real attack",
@@ -7508,6 +8501,8 @@ def _policy(a: argparse.Namespace, s: Settings, kit: Any, fmt: str) -> int:
         return _policy_admit(a, fmt)
     if a.policy_cmd == "scan":
         return _policy_scan(a, s, fmt)
+    if a.policy_cmd == "images":
+        return _policy_images(a, fmt)
     if a.policy_cmd == "ready":
         return _policy_ready(a, fmt)
     if a.policy_cmd == "default-deny":
@@ -10528,6 +11523,8 @@ def _lines(path: str) -> Iterable[str]:
     if path == "-":
         yield from sys.stdin
         return
+    if Path(path).is_dir():
+        raise ConfigError(f"{path} is a folder: give the files in it by name")
     with Path(path).open(encoding="utf-8", errors="replace") as f:
         yield from f
 
@@ -10759,6 +11756,183 @@ def _follow(a: argparse.Namespace, held: Any, given: dict[str, str], unused: set
     return follow.run(follower, source, ending)
 
 
+def _lookout_engine(a: argparse.Namespace, say: Any, learn: Any) -> Any:
+    from kube_noob import detections, lookout, rhacs_run
+    from kube_noob import rhacs_engine as eng
+    from kube_noob.yamlio import load_documents
+
+    files = [(n, load_documents(text)) for n, text in _yaml_files(a.rules)] if a.rules else [
+        ("rules.yml", load_documents(detections.own_rules()))]  # fmt: skip
+    raw = rhacs_run.raw_policies(_yaml_or_json_files(a.policies)) if a.policies else rhacs_run.bundled()
+    every = [] if a.no_policies else rhacs_run.read_policies(raw).held
+    held = [p for p in every if "RUNTIME" in p.stages and rhacs_run._source(p) == eng.PROCESS]
+    keep = Path(a.keep) if a.keep else None
+    if keep is not None:
+        keep.mkdir(parents=True, exist_ok=True)
+        keep.chmod(0o700)
+    state = Path(a.state) if getattr(a, "state", None) else None
+    return lookout.Engine(
+        say, rules=detections.rules(files, detections._Names({}))[0], policies=held,
+        usual=lookout.Usual.open(state, learn), keep=keep, least=a.level,
+    )  # fmt: skip
+
+
+def _posture_lookout(a: argparse.Namespace) -> int:
+    """`kube-noob posture lookout` (G703)."""
+    from datetime import UTC, datetime, timedelta
+
+    from kube_noob import follow, lookout
+    from kube_noob.yamlio import dump_documents
+
+    if not (a.events or a.audit_log):
+        raise ConfigError("give a log: Tetragon's export (--events), the API server's audit log (--audit-log), or both")
+    if a.manifest:
+        _write_document(dump_documents(lookout.manifests(a.image, a.events or "", a.audit_log or "")))
+        return 0
+    if not 0 <= a.learn <= 10_000 or not 0 <= a.silence <= 86_400:
+        raise ConfigError("--learn is a number of hours, and --silence one of seconds")
+    if a.events == a.audit_log == "-":
+        raise ConfigError("only one input can come from stdin")
+
+    def say(x: dict[str, Any]) -> None:
+        _write_document((json_document(x) if a.format == "json" else lookout.said(x)) + "\n")
+        sys.stdout.flush()
+
+    try:
+        engine = _lookout_engine(a, say, timedelta(hours=a.learn))
+        for what in a.accept:
+            engine.usual.accept(what)
+        logs = {k: v for k, v in (("events", a.events), ("audit", a.audit_log)) if v}
+        sources = {k: follow.Source(v) for k, v in logs.items()}
+        ending = follow.Ending()
+        learning = engine.usual.learning(datetime.now(UTC))
+        say({"kind": "begin", "logs": ", ".join(logs.values()), "rules": len(engine.rules),
+             "policies": len(engine.policies), "usual": len(engine.usual.held) - learning,
+             "learning": learning})  # fmt: skip
+        return lookout.run(engine, sources, ending, silence=a.silence, state=Path(a.state) if a.state else None)
+    except (lookout.WatchError, OSError) as exc:
+        raise ConfigError(str(exc)) from exc
+
+
+def _posture_investigate(a: argparse.Namespace, fmt: str) -> int:
+    """`kube-noob posture investigate` (G704)."""
+    from datetime import timedelta
+
+    from kube_noob import lookout, rhacs_run
+
+    if a.verify:
+        n, wrong = lookout.verify(Path(a.verify))
+        _tprint(f"{n} lines are as they were written" + (f", and then {wrong}" if wrong else ""))
+        return 1 if wrong else 0
+    if not (a.events or a.audit_log):
+        raise ConfigError("give a log: Tetragon's export (--events), the API server's audit log (--audit-log), or both")
+    if [*a.events, *a.audit_log, a.learned].count("-") > 1:
+        raise ConfigError("only one input can come from stdin")
+    times = []
+    for flag, given in (("--after", a.after), ("--before", a.before)):
+        times.append(lookout._day(given) if given else None)
+        if given and times[-1] is None:
+            raise ConfigError(f"{flag}: give a time with its zone, such as 2026-12-31T14:00:00Z")
+    space, _, pod = a.pod.rpartition("/") if a.pod else ("", "", "")
+    engine = _lookout_engine(a, lambda _: None, timedelta(days=36_500))
+    if a.learned:
+        for p in rhacs_run.read_processes(_read(a.learned).splitlines()).known.values():
+            if p.pod and p.binary:
+                box = f"{p.namespace}/{engine._workload(p)}/{p.container}"
+                engine.usual.held.setdefault(box, {"from": "1900-01-01T00:00:00Z", "programs": {}})["programs"][
+                    p.binary
+                ] = 1
+    lines = [[x for f in files for x in _read(f).splitlines()] if files else None for files in (a.events, a.audit_log)]
+    told = lookout.investigate(engine, *lines, namespace=space, pod=pod, after=times[0], before=times[1])
+    _tprint(lookout.text(told)) if a.format == "text" else _emit(told, fmt)
+    return lookout.exit_code(told)
+
+
+def _posture_threads(a: argparse.Namespace, fmt: str) -> int:
+    """`kube-noob posture threads` (G706)."""
+    from kube_noob import threads
+    from kube_noob.attack_paths import refuse_if_no_objects
+    from kube_noob.yamlio import load_documents
+
+    if a.script:
+        if a.evidence or a.file or a.accept:
+            raise ConfigError("--script only prints the script: give nothing else with it")
+        sys.stdout.write(threads.script())
+        return 0
+    if not a.evidence:
+        raise ConfigError(
+            "give what the script printed on a node. The script: kube-noob posture threads --script > node-threads.sh"
+        )
+    texts = []
+    for name in a.evidence:
+        with open(name, "rb") as f:
+            held = f.read(threads.MAX_BYTES + 1)
+        if len(held) > threads.MAX_BYTES:
+            raise ConfigError(f"{name} is larger than {threads.MAX_BYTES // 1024 // 1024} MiB")
+        texts.append((name, held.decode("utf-8-sig", "replace")))
+    docs = [d for _, text in _yaml_files(a.file) for d in load_documents(text)]
+    if a.file:
+        refuse_if_no_objects(docs)
+    try:
+        report = threads.report(texts, [d.data for d in docs], a.accept)
+    except threads.NotEvidence as exc:
+        raise ConfigError(str(exc)) from None
+    _tprint(threads.text(report)) if a.format == "text" else _emit(report, fmt)
+    return threads.exit_code(report)
+
+
+def _posture_sensor(a: argparse.Namespace) -> int:
+    """`kube-noob posture sensor` (G708)."""
+    from kube_noob import sensor
+
+    for ns in a.refuse:
+        if not _DNS_LABEL.fullmatch(ns):
+            raise ConfigError(f"--refuse takes the name of a namespace, and not {ns[:60]!r}")
+    if a.manifest:
+        if not a.image or "@sha256:" not in a.image:
+            raise ConfigError(
+                "--manifest needs --image with a digest (name@sha256:...): it gets rights over the node, so what runs "
+                "there must not change by itself"
+            )
+        docs = sensor.manifests(a.image, a.refuse)
+        sys.stdout.write(yaml.safe_dump_all(docs, sort_keys=False, allow_unicode=True))
+        return 0
+    if not sys.platform.startswith("linux"):
+        raise ConfigError("it runs on a Linux node. --manifest prints what puts it there")
+    try:
+        return sensor.run(Path(a.out) if a.out else None, refuse=a.refuse, seconds=a.seconds)
+    except OSError as exc:
+        raise ConfigError(f"it cannot start: {exc.strerror}") from None
+
+
+def _posture_packets(a: argparse.Namespace, fmt: str) -> int:
+    """`kube-noob posture packets` (G705)."""
+    from kube_noob import packets
+    from kube_noob.attack_paths import refuse_if_no_objects
+    from kube_noob.yamlio import load_documents
+
+    if [*a.capture, *a.file].count("-") > 1:
+        raise ConfigError("only one input can come from stdin")
+    docs = [d for _, text in _yaml_files(a.file) for d in load_documents(text)]
+    if a.file:
+        refuse_if_no_objects(docs)
+
+    def captures() -> Iterator[tuple[str, BinaryIO]]:
+        for name in a.capture:
+            if name == "-":
+                yield "stdin", sys.stdin.buffer
+            else:
+                with open(name, "rb") as f:
+                    yield name, f
+
+    try:
+        report = packets.report(captures(), [d.data for d in docs], cni=a.cni, accept=a.accept)
+    except packets.NotCapture as exc:
+        raise ConfigError(str(exc)) from None
+    _tprint(packets.text(report)) if a.format == "text" else _emit(report, fmt)
+    return packets.exit_code(report)
+
+
 def _posture_incidents(a: argparse.Namespace, fmt: str) -> int:
     """`kube-noob posture incidents` (G687)."""
     from kube_noob import detections, joined
@@ -10969,6 +12143,11 @@ def _posture(a: argparse.Namespace, s: Settings, fmt: str) -> int:
         "detections": _posture_detections,
         "queries": _posture_queries,
         "incidents": _posture_incidents,
+        "investigate": _posture_investigate,
+        "packets": _posture_packets,
+        "sensor": lambda a, _: _posture_sensor(a),
+        "threads": _posture_threads,
+        "lookout": lambda a, _: _posture_lookout(a),
         "first-seen": _posture_first_seen,
         "left-behind": _posture_left_behind,
         "seccomp": _posture_seccomp,

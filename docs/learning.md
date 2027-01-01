@@ -292,7 +292,7 @@ bundle that holds to show.
 A runtime control is not one of those hops. The [monitors video](../demos/video/stage/videos.json) (`monitors`) walks
 how one is checked: `posture tripwires` writes Falco rules that warn and never block, `--enforce` writes Tetragon
 text that only posts unless `--enforce-mode enforce` is also given, and `posture contain --sensor-events` reads the
-export you bring back. kube-noob runs no sensor and applies no policy. An unfired tripwire, a quiet log and a silent
+export you bring back. None of them runs a sensor or applies a policy. An unfired tripwire, a quiet log and a silent
 sensor are not a pass. The exit code on its evidence scene is the command's, the same way a hop's mark is. The
 picture is the stage renderer, not a video model.
 

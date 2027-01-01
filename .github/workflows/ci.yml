@@ -188,7 +188,7 @@ jobs:
           KN_SIDECAR_TRANSCRIPT: ${{ github.workspace }}/tests/fixtures/video-sidecar-transcript.txt
         run: |
           set -euo pipefail
-          for v in teaser sidecar mcp scan walk containment lessons monitors; do
+          for v in teaser sidecar mcp scan walk containment lessons monitors runtime; do
             python demos/video/stage/voiceover.py "$v" "out/$v" --engine silent
             node demos/video/stage/capture.js "out/$v" --check
             stills="$(python -c "import json; t = json.load(open('out/$v/timeline.json')); print(','.join(str(round(s['start'] + s['dur'] * 0.8, 2)) for s in t['scenes']))")"
@@ -199,13 +199,14 @@ jobs:
           cp demos/video/thumbnail.html out/walkthrough/ && node demos/video/thumbnail.js out/walkthrough
           ls out/*/still-*.png | wc -l
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always()
+        # Only to look at when a frame is wrong: 70 MB from every green run were half of all that was stored.
+        if: failure()
         with:
           name: video-stills
           path: |
             out/*/still-*.png
             out/walkthrough/youtube-thumbnail.jpg
-          retention-days: 7
+          retention-days: 3
           if-no-files-found: ignore
 
   plugin:
@@ -298,6 +299,7 @@ jobs:
           name: wheel
           path: dist/kube_noob-*.whl
           if-no-files-found: error
+          retention-days: 3  # the later jobs of this run install it, and nothing else does
 
   airgap:
     # G294: the air-gap claim as a transcript. The wheel the publishable job built is installed from a local

@@ -353,6 +353,17 @@ def test_a_command_line_that_could_mean_something_else(line: str) -> None:
     assert r["verdict"] == "not-determined" and keys(r) == [], r
 
 
+def test_what_another_command_did_to_csv_changes_no_verdict() -> None:
+    import csv
+
+    before = csv.field_size_limit(10_000_000)
+    try:
+        r = ask("kubelet\0--config=/c.yaml\0--tls-cipher-suites=" + "A" * 140_000 + "\0", {}, running=configz())
+    finally:
+        csv.field_size_limit(before)
+    assert r["verdict"] == "not-determined"
+
+
 def test_numbers_as_go_reads_them() -> None:
     for text, port in (("0x2710", "10000"), ("010", "8"), ("0b11", "3"), ("+5", "5"), ("0", "0")):
         assert value(ask(f"{FLAGS} --read-only-port={text}", {}), "readOnlyPort")[0] == port

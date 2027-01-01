@@ -10,8 +10,8 @@ the local Red Hat Jira copy; policy debugging and network reachability; the inci
 repository; must-gather analysis; OSCAL `assessment-results` from `audit --oscal` and `gate --oscal`; the CLI, MCP
 server, Claude plugin, chart and sidecar; learning tracks and `selftest`.
 
-This list names only what is built. It used to name the pcap analyser and `net verify`, and neither exists: packet
-capture is recognised and reported as not analysed, and there is no `net` command at all. A page whose whole job is
+This list names only what is built. It used to name `net verify`, and there is no `net` command at all. (The
+reader of packet captures, which it named too early, exists now: `posture packets`.) A page whose whole job is
 to draw the free/paid line is the last place to promise something unbuilt, and
 `tests/test_doc_claims.py` now holds that line.
 

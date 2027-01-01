@@ -381,7 +381,25 @@ class Applied:
     notes: list[str]
 
 
+_LINE = re.compile(r"\.el(\d+)(?:_(\d+))?")
+
+
+def same_line(installed: str, builds: Iterable[str]) -> list[str]:
+    """The builds with a fix that were made for the minor release that the installed one was made for. A fix goes into
+    each release that is supported with a build of its own, and 1.el9_2.7 has it although 5.el9_4 is a higher number."""
+    mine = _LINE.search(installed)
+    return [b for b in builds if mine and (m := _LINE.search(b)) and m.groups() == mine.groups()]
+
+
 def _installed_has_fix(installed: str, fixed: list[str]) -> bool:
+    same = [] if _MODULAR.search(installed) else same_line(installed, fixed)
+    mine = _LINE.search(installed)
+    if not same and mine and mine[2]:
+        # A higher number of an older minor release says nothing: its builds are counted apart.
+        later = [m for f in fixed if (m := _LINE.search(f)) and m[2] and m[1] == mine[1] and int(m[2]) > int(mine[2])]
+        if later:
+            return False
+    fixed = same or fixed
     try:
         return all(rpmver.compare_evr(installed, f) >= 0 for f in fixed)
     except ValueError:

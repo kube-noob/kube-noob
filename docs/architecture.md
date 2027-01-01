@@ -240,6 +240,36 @@ predicate, so a gap can neither hide in a format nor read as a pass (G272, seven
   Container Platform's: a cluster that does not serve ClusterVersion, or whose version carries OKD's `okd` suffix, is
   answered "not determined" with that reason rather than from notes that do not describe it.
 - Code findings (`kube_noob.code`) read SARIF, Containerfiles, manifests, scanner reports and dependency files as bounded text and run nothing: no analysis engine, no package resolution, no network. The CLI reads the Containerfiles, `.dockerignore` and dependency files under `--repo` (no symlinks followed, at most 500 dependency files of 5 MB); the MCP tool takes everything inline and reads no files. Trust boundary: the SAST tools and scanners; kube-noob trusts their findings, never their paths (a path outside the source root, or one that decodes to control characters, is reported as unresolved, not opened, and its shipping counts as unknown, which gates like shipped code). Containerfile and context paths resolve inside `--repo` (the gate: the working directory) and become repository-relative; stage traversal is memoised and SARIF merging is indexed, so input inside the bounds costs linear work; dependency patterns never run on lines over 4 KB.
+- `rhacs check`, `rhacs runtime` and `rhacs enforce` (CLI) read files only. `kube_noob.rhacs_objects` makes of an object
+  what StackRox's sensor makes of it, `kube_noob.rhacs_engine` decides a policy on that with a third answer for what the
+  input does not hold, `kube_noob.rhacs_run` asks it about manifests, processes and requests, and
+  `kube_noob.rhacs_enforce` writes the policies that Kubernetes can carry as ValidatingAdmissionPolicies.
+- `rhacs bypasses`, `rhacs report` and `vuln layers` (CLI) read files only. `kube_noob.rhacs_bypass` follows the
+  break-glass annotation, `kube_noob.vuln.layers` puts what a scanner found at the build step that brought it, and
+  `kube_noob.rhacs_report` writes both and the policies as one HTML page and as CSV files.
+- `vuln scan` and `vuln db` (CLI) read files only and run nothing of the image. `kube_noob.build.lang` finds the packages
+  of a language in the image's files, `kube_noob.vuln.osv` keeps advisories in one SQLite file, and `kube_noob.vuln.scan`
+  holds one to the other. Trust boundary: whoever built the image, whose files are bounded in size and depth, and whoever
+  wrote the advisories.
+- `policy images` (CLI) reads reports and writes manifests; it applies nothing. `kube_noob.image_gate` decides here and
+  writes the answers down, and the policy in the API server only looks them up, by digest. Trust boundary: whoever may
+  change the ConfigMap or the policy in the cluster.
+- `posture lookout` and `posture investigate` (CLI) share one engine, `kube_noob.lookout`, that reads Tetragon's export
+  and the audit log and calls nothing. Trust boundary: whoever can write into a pod chooses the names and arguments of
+  his programs, and what a client says of itself in a request is not believed. `kube_noob.follow` reads the files.
+- `posture packets` (CLI) reads captures as a stream, with a bound on each packet and on the connections it remembers. Trust
+  boundary: every byte is a stranger's, and what is secret in them is never put into the answer. `posture threads` (CLI)
+  reads what a script of its own printed on a node; whoever holds that node's kernel writes it. `vuln threat --evidence`
+  reads the answers of these and changes no status by a quiet one.
+- `posture sensor` (CLI) is the one part that runs on a node, and only where somebody puts it. `kube_noob.sensor` starts a
+  second process that asks fanotify and answers it, and the first ends that one when it gives no sign. It needs
+  CAP_SYS_ADMIN, CAP_SYS_PTRACE and CAP_DAC_READ_SEARCH, holds no token and opens no connection. Trust boundary: programs
+  in containers choose their names and arguments, and root on the node can end it or write what it likes.
+- `vuln act` and `vuln rebuild` (CLI) read files and write rules; they apply nothing. `kube_noob.vuln.act` asks `early`,
+  `layers` and `image_gate`, and `kube_noob.vuln.rebuild` compares two base images by their layers.
+- `vuln early` (CLI) reads files only: records of the CVE List from an archive, a folder or single files, one after
+  another and bounded in number and size. Trust boundary: whoever wrote the record; its text is shown on one line and
+  decides nothing but the match.
 - The RHACS comparison (`kube_noob.rhacs`) reads a policy export as data and changes nothing. Reading Central goes through `net.Purpose.RHACS`: on only with `rhacs.enabled`, GET only, https to the configured host and port only, no redirects, the token from `$ROX_API_TOKEN` (or the KUBE_NOOB_* variable `rhacs.tokenEnv` names) in the Authorization header and never in an error; `kube_noob.rhacs_central` is the only code that reads it, and the Claude plugin does not ship it, Central's CA from `rhacs.caFile`; under the offline lock only a loopback or `*.svc` Central with no proxy from the environment. Trust boundary: Central and the token's role.
 - Alert evidence reports (`kube_noob.alert_report`, `kube_noob.alert_store`; `POST /v1/alert-reports`, `GET
   /v1/alert-reports[/<id>]`, the `alert_report*` tools, `kube-noob alerts`). Trust boundary: whoever can post with the

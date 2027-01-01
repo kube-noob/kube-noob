@@ -44,6 +44,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -52,6 +53,7 @@ ROOT = Path(__file__).resolve().parents[2]
 # The source tree whose example and sidecar manifest the facts describe: the release tag's checkout when
 # .github/workflows/videos.yml renders an older tag with a newer pipeline (pipeline_ref); this tree otherwise.
 PRODUCT = Path(os.environ.get("KN_PRODUCT_ROOT") or ROOT).resolve()
+RUNTIME = Path(__file__).resolve().parent / "stage" / "runtime"  # the recording of the runtime video
 EXAMPLE = "examples/insecure-deployment.yaml"
 SIDECAR_MANIFEST = "deploy/sidecar/app-with-kube-noob-sidecar.yaml"
 #: The adversarial corpus case the scan video is about: a privileged container inside a kind no rule reads,
@@ -420,9 +422,11 @@ class Facts:
             "walk": self._walk,
             "lessons": self._lessons,
             "contain": self._contain,
+            "runtime": self._runtime,
         }
         self._walks: dict[str, dict[str, Any]] = {}
         self._boards: dict[str, dict[str, Any]] = {}
+        self._runs: dict[str, dict[str, Any]] = {}
         self._done: set[str] = set()
 
     # ---------------------------------------------------------------- groups
@@ -753,6 +757,106 @@ class Facts:
         self._recordings["lessons:examples"] = ["# examples: in curriculum.yaml, under tests/fixtures/"] + [
             line for lid in LESSON_WALKS.values() for line in (lid, *_paired(mech.examples(lessons[lid])))
         ]
+
+    def _runtime(self) -> None:
+        """The runtime video: the commands on the recording in stage/runtime/, run again now. The group refuses to
+        render when they stop telling what the voice says: one program that was brought along, one connection that
+        the policy denies and a password beside it, a program without a file, and what was not looked at."""
+
+        def run(want: int, *args: str) -> str:
+            r = subprocess.run(
+                [sys.executable, "-m", "kube_noob", *args], cwd=RUNTIME, capture_output=True, text=True, check=False,
+                timeout=600,
+            )  # fmt: skip
+            if r.returncode != want:
+                raise FactError(f"`kube-noob {' '.join(args)}` exits {r.returncode}, not {want}: {r.stderr[:300]}")
+            return r.stdout
+
+        def told(text: str, *want: str) -> str:
+            for w in want:
+                if w not in text:
+                    raise FactError(f"the runtime recording no longer gives {w!r}")
+            return text
+
+        files = ("-f", "shop.yaml", "-f", "pods.yaml")
+        ways = {
+            "investigate": ("posture", "investigate", "--events", "programs.log"),
+            "packets": ("posture", "packets", "db.pcap", *files),
+            "threads": ("posture", "threads", "node.txt", *files),
+        }
+        text = {k: run(1, *w, "--format", "text").splitlines() for k, w in ways.items()}
+        raw = {k: run(1, *w, "--format", "json") for k, w in ways.items()}
+        self._recordings["runtime:attack"] = (RUNTIME / "attack.txt").read_text(encoding="utf-8").splitlines()
+        # What was written down, up to the questions it leaves open; how many lines were left out is said.
+        held = text["investigate"]
+        told("\n".join(held), "was written after the container began", "/memfd:cache")
+        cut = next(i for i, x in enumerate(held) if x.lstrip().startswith("not answered"))
+        self._recordings["runtime:programs"] = [
+            f"$ kube-noob {' '.join(ways['investigate'])}", *(re.sub(r"(\d{4}-\d\d-\d\dT)", "", x) for x in held[:cut]),
+            f"… and {sum('not answered' in x for x in held)} questions that this log cannot answer",
+        ]  # fmt: skip
+        held = text["threads"]
+        first = next(i for i, x in enumerate(held) if x.startswith("HIGH"))
+        told("\n".join(held), "a program runs from memory and from no file")
+        self._recordings["runtime:memory"] = [
+            f"$ kube-noob {' '.join(ways['threads'])}", held[0], "", *held[first : first + 3],
+            "         " + "keep the pod for looking at and cut it off",
+        ]  # fmt: skip
+        if self._recordings["runtime:memory"][-1].strip() not in held[first + 4]:
+            raise FactError("the advice for a program without a file reads otherwise now")
+        said = (RUNTIME / "blocked" / "said.txt").read_text(encoding="utf-8").splitlines()
+        self._recordings["runtime:blocked"] = [
+            "$ kube-noob posture sensor --out programs.log --refuse shop",
+            "",
+            *(RUNTIME / "blocked" / "attack.txt").read_text(encoding="utf-8").splitlines(),
+            "",
+            told(said[0], "REFUSED", "/tmp/sysupdate"),  # noqa: S108
+        ]
+        found = json.loads(raw["packets"])["findings"]
+        denied = next(x for x in found if "NetworkPolicies deny" in x["what"])
+        secret = next(x for x in found if "password was sent in clear" in x["what"])
+        self._runs["wire"] = {
+            "kind": "wire", "command": f"kube-noob {' '.join(ways['packets'])}", "exit": 1,
+            "from": denied["from"].removeprefix("pod "), "to": denied["to"].removeprefix("pod "),
+            "policy": "redis-only-from-api", "denied": denied["what"], "secret": f"{secret['what']} ({secret['why']})",
+        }  # fmt: skip
+        told((RUNTIME / "shop.yaml").read_text(encoding="utf-8"), "redis-only-from-api")
+        with tempfile.TemporaryDirectory() as tmp:
+            args = ["vuln", "threat", "-f", "shop.yaml"]
+            for k, body in raw.items():
+                (Path(tmp) / f"{k}.json").write_text(body, encoding="utf-8")
+                args += ["--evidence", f"{tmp}/{k}.json"]
+            model = json.loads(run(1, *args, "--format", "json"))
+        count = model["evidence"]["counts"]
+        if not count["happened"] or not count["contradicted"] or not count["not looked at"]:
+            raise FactError(f"the threat model says {count}, and the video tells of all three")
+        order = ["happened", "contradicted", "not looked at", "shown", "watched", "a setting"]
+        rows = [
+            {"id": t["threat"], "of": t["element"]["ref"].replace("/shop/", "/"), "word": t["seen"]["word"],
+             "title": t["title"]}
+            for a in model["applications"] for t in a["threats"]
+        ]  # fmt: skip
+        self._runs["tally"] = {
+            "kind": "tally",
+            "command": "kube-noob vuln threat -f shop.yaml " + " ".join(f"--evidence {k}.json" for k in raw),
+            "exit": 1,
+            "rows": sorted(rows, key=lambda r: order.index(r["word"])),
+            "counts": [[w, count[w]] for w in order if count[w]],
+        }
+        self._values.update(
+            {
+                "runtime.threats": len(rows),
+                "runtime.happened": count["happened"],
+                "runtime.contradicted": count["contradicted"],
+                "runtime.unseen": count["not looked at"],
+            }
+        )
+
+    def runtime(self, name: str) -> dict[str, Any]:
+        """A board of the runtime video."""
+        self._ensure("runtime")
+        board: dict[str, Any] = json.loads(json.dumps(self._runs[name]))
+        return board
 
     def _contain(self) -> None:
         """`posture contain` on the bundles the containment video shows, through the command itself.

@@ -767,6 +767,11 @@ def defuse_workflow_commands(text: str) -> str:
     return g.feed(text) + g.flush()
 
 
+def many(n: int, one: str, more: str = "") -> str:
+    """1 image, 2 images."""
+    return f"{n} {one if n == 1 else more or one + 's'}"
+
+
 def has_invisible(text: str, *, keep: str = "") -> bool:
     """Whether ``visible`` would change ``text`` (other than for the characters in ``keep``). For refusing a value
     outright -- a file name, a remembered command -- rather than cleaning it."""

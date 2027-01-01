@@ -3,7 +3,7 @@ kind: Plugin
 metadata:
   name: noob
 spec:
-  version: v0.18.0
+  version: v0.19.0
   homepage: https://github.com/kube-noob/kube-noob
   shortDescription: Audit, debug and learn Kubernetes offline. No AI inside.
   description: |
@@ -16,13 +16,13 @@ spec:
     can do. It uses kube-noob from your PATH when it is there, and otherwise runs this pinned release through
     uvx, so the plugin is usable on a machine with no Python environment set up.
   caveats: |
-    Needs either kube-noob on PATH (pipx install kube-noob==0.18.0) or uv installed, in which case the pinned
+    Needs either kube-noob on PATH (pipx install kube-noob==0.19.0) or uv installed, in which case the pinned
     release is fetched from PyPI on first use. Nothing in kube-noob reaches the network or your cluster unless
     you enable it explicitly.
   platforms:
     - bin: kubectl-noob
-      uri: https://github.com/kube-noob/kube-noob/releases/download/v0.18.0/kubectl-noob-v0.18.0.tar.gz
-      sha256: 7e0408bf6b462b7ad6f1ccc57683fecad2b64fa0a213cf4b2761113b8aee050a
+      uri: https://github.com/kube-noob/kube-noob/releases/download/v0.19.0/kubectl-noob-v0.19.0.tar.gz
+      sha256: 7349c2fe9fc75ea79ddcf51575d58388ee2ec8c68986eba9e9ef1f30db5638f1
       selector:
         matchExpressions:
           - key: os

