@@ -1,12 +1,14 @@
 """Whether the new pods a command needs can start at all (G711, G712, G713).
 
-scripts/starts_kind_test.py holds the same predictions to real clusters.
+scripts/edits_kind_test.py holds the same predictions to real clusters.
 """
 
 from __future__ import annotations
 
 import copy
 import json
+import sys
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -15,6 +17,10 @@ from kube_noob import change, impact, proof
 from tests.applied import as_applied
 from tests.test_plan_crowd import _class, _node, _o, _pods, _work
 from tests.test_plan_impact import Cluster
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+
+import edits_kind_test as kind
 
 Obj = dict[str, Any]
 
@@ -549,3 +555,17 @@ def test_a_file_that_says_where_each_object_belongs_needs_no_namespace() -> None
     del bare["metadata"]["namespace"]
     r = impact.plan("kubectl apply -f x.yaml", lambda c: (world, c, None), lambda p: [json.dumps(bare)])
     assert r["verdict"] == "not-determined" and "add -n NAMESPACE" in r["notDetermined"][0]
+
+
+@pytest.mark.parametrize("case", kind.STARTS, ids=lambda c: c[0])
+def test_the_cases_ci_runs_on_a_cluster(case: Any) -> None:
+    """The prediction alone. That the cluster does as much is what CI adds."""
+    name, more, old, _, where, verdict = case
+    (config, web, service), files = kind.start(name, "shop", more)
+    root = _o("ServiceAccount", "default", "shop")
+    there = [_node("n1"), SPACE, *SYSTEM, ROOT, root, config, web, *_pods(web, "n1", "n1", "n1"), service]
+    there[5] = _applied(config)
+    r = _apply(there, *files, live=True)
+    assert r["verdict"] == verdict and (not where or r[where]), r["notDetermined"]
+    if where in {"strands", "refuses"} or (where == "fails" and name != "start-claim-class"):
+        assert f"stops with {old} old and 0 new pods" in r[where][0]

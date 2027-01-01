@@ -7,12 +7,18 @@ from __future__ import annotations
 
 import copy
 import json
+import sys
+from pathlib import Path
 from typing import Any
 
 import pytest
 
 from kube_noob import impact
 from tests.test_plan_impact import Cluster
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+
+import webhook_kind_test as kind
 
 Obj = dict[str, Any]
 API = "admissionregistration.k8s.io/v1"
@@ -164,3 +170,18 @@ def test_two_that_refuse_each_others_pods() -> None:
     assert _apply(_cluster(*other), _config(mine))["verdict"] == "allow"
     r = _apply(_cluster(*other, first), _config(mine))
     assert r["verdict"] == "deny" and "b/b, guard/guard refuse each other's pods" in r["traps"][0]
+
+
+@pytest.mark.parametrize("case", kind.EDITS, ids=lambda c: c[0])
+def test_the_cases_ci_runs_on_a_cluster(case: Any) -> None:
+    """The prediction alone. That the API server does as much is what CI adds."""
+    name, was, then, refuses, verdict = case
+    fields = {"rules": [kind.rule(["pods"])], **kind.BY_LABEL}
+    on = _o("Namespace", kind.ON, meta={"labels": {**kind.LABEL, "kubernetes.io/metadata.name": kind.ON}})
+    front = _o("Service", "guard", kind.HOME, spec={"selector": {"app": "guard"}, "ports": [{"port": 443}]})
+    there = [on, _space(kind.HOME), _space("kube-system"), front]
+    if was is not None:
+        there.append(kind.config(name, **fields, failurePolicy=was))
+    line = f"kubectl delete validatingwebhookconfiguration outage-{name}" if then is None else "kubectl apply -f x"
+    r = _plan(line, there, *([kind.config(name, **fields, failurePolicy=then)] if then else []), live=True)
+    assert r["verdict"] == verdict and bool(r["breaks"]) is refuses, r["notDetermined"]

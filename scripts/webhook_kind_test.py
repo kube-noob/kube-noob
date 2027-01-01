@@ -4,7 +4,8 @@
 Each webhook here points at a Service with nothing behind it, which is what an outage looks like to the API server.
 It is limited to namespaces and objects this script makes, so the cluster itself keeps working. For each one the script
 asks kube-noob whether a request goes to the webhook, sends that request, and compares. Then a workload loses a pod
-while such a webhook is down, and `kube-noob plan` must have said that no replacement comes.
+while such a webhook is down, and `kube-noob plan` must have said that no replacement comes. `EDITS` ask `plan` about
+the webhook object itself, before it is added, changed and deleted (G714).
 
 Usage: python scripts/webhook_kind_test.py --out webhook-outage.json   (needs kubectl on a disposable cluster)
 """
@@ -234,6 +235,47 @@ STARTS: list[tuple[str, dict[str, Any] | None]] = [
 ]
 
 
+#: name, the policy of a webhook that is there before, the one the command leaves (None: no such object), whether the
+#: API server then refuses a pod, and the verdict. Nothing answers any of them.
+EDITS: list[tuple[str, str | None, str | None, bool, str]] = [
+    ("hook-added", None, "Fail", True, "deny"),
+    ("hook-added-open", None, "Ignore", False, "allow"),
+    ("hook-closed", "Ignore", "Fail", True, "deny"),
+    ("hook-deleted", "Fail", None, False, "allow"),
+]
+
+
+def edited(name: str, was: str | None, then: str | None, refuses: bool, verdict: str) -> dict[str, Any]:
+    """`plan` is asked first, the command runs, and a pod is sent to the API server."""
+    problems: list[str] = []
+    fields = {"rules": [rule(["pods"])], **BY_LABEL}
+    target = f"validatingwebhookconfiguration outage-{name}"
+    try:
+        if was is not None:
+            ok, err = apply(config(name, **fields, failurePolicy=was))
+            if not ok:
+                raise RuntimeError(err)
+            if was == "Fail" and not until(lambda: refused(pod(ON))[0]):
+                raise RuntimeError("the webhook that was there never refused a pod")
+        path = Path(f"outage-{name}.json")
+        path.write_text(json.dumps(config(name, **fields, failurePolicy=then or "")), encoding="utf-8")
+        line = f"kubectl delete {target}" if then is None else f"kubectl apply -f {path}"
+        p = subprocess.run([KUBE_NOOB, "--cluster-enabled", "--format", "json", "plan", line], capture_output=True,
+                           text=True, timeout=120, check=False)  # fmt: skip
+        said = json.loads(p.stdout)
+        kubectl(*line.split()[1:])
+        path.unlink()
+        now = until(lambda: refused(pod(ON))[0] is refuses)
+        time.sleep(5)
+        if not now or refused(pod(ON))[0] is not refuses:
+            problems.append(f"a pod is refused: {not refuses}, and the case expects {refuses}")
+        if said["verdict"] != verdict or bool(said["breaks"]) is not refuses:
+            problems.append(f"plan said {said['verdict']}, breaks {said['breaks']}, {said['notDetermined']}")
+    finally:
+        remove(name, pod(ON))
+    return {"case": name, "correct": not problems, "problems": problems, "requests": [{"verdict": said["verdict"]}]}
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True)
@@ -253,6 +295,7 @@ def main() -> int:
             time.sleep(1)
     rows = []
     runs = [(c[0], lambda c=c: run_case(*c)) for c in CASES] + [(c[0], lambda c=c: not_replaced(*c)) for c in STARTS]
+    runs += [(c[0], lambda c=c: edited(*c)) for c in EDITS]
     for name, run in runs:
         try:
             rows.append(run())
