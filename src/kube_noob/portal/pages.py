@@ -10,7 +10,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from kube_noob import __version__
-from kube_noob.portal.checks import ALLOW, CHECKS, DENY, OPEN, STALE_DAYS, TOLD, Check, Field
+from kube_noob.portal.checks import ALLOW, CHECKS, DENY, LOOKS, OPEN, STALE_DAYS, TOLD, Check, Field
 from kube_noob.portal.store import LONGEST, MAX_TOKEN_DAYS, MIN_PASSWORD, Session
 
 Obj = dict[str, Any]
@@ -18,7 +18,8 @@ MARK = {ALLOW: "✓", DENY: "✕", OPEN: "?", TOLD: "i"}
 WORD = {ALLOW: "Safe", DENY: "Stop", OPEN: "Not known", TOLD: "Explained"}
 EXPORT = (
     "kubectl get deploy,rs,sts,ds,jobs,cronjobs,pods,svc,ing,pvc,pdb,hpa,netpol,quota,limits,cm,sa -A -o yaml > now.yaml"
-    " && kubectl get ns,nodes,pv,priorityclass,storageclass -o yaml | sed '1s/^/---\\n/' >> now.yaml"
+    " && kubectl get ns,nodes,pv,priorityclasses,storageclasses,validatingwebhookconfigurations,"
+    "mutatingwebhookconfigurations -o yaml | sed '1s/^/---\\n/' >> now.yaml"
 )
 
 
@@ -149,7 +150,7 @@ def _control(f: Field, held: Mapping[str, str], clusters: Sequence[Obj], now: fl
             )
         options = '<option value="">None, I upload one</option>' + "".join(
             f'<option value="{esc(c["id"])}"{" selected" if value == c["id"] or (not value and len(clusters) == 1) else ""}>'
-            f"{esc(c['name'])}, saved {when(c['taken'], now)}</option>"
+            f"{esc(c['name'])}, saved {when(c['taken'], now)} by {esc(c['by'])}</option>"
             for c in clusters
         )
         return (
@@ -202,7 +203,8 @@ def ask(
 
 def verdict_of(a: Obj) -> str:
     v = str(a["verdict"])
-    return f'<span class="mark {esc(v)}"><b aria-hidden="true">{MARK[v]}</b>{WORD[v]}</span>'
+    word = "Nothing found" if v == ALLOW and a.get("question") in LOOKS else WORD[v]
+    return f'<span class="mark {esc(v)}"><b aria-hidden="true">{MARK[v]}</b>{word}</span>'
 
 
 _RANK = {"critical": 0, "high": 1, "medium": 2, "low": 3}
@@ -315,8 +317,15 @@ def clusters(rows: Sequence[Obj], session: Session, now: float, message: str = "
         late = ' <span class="mark not-determined">old: save it again</span>' if old else ""
         return (
             f"<tr><td>{esc(c['name'])}{late}</td><td>{c['objects']}</td><td>{when(c['taken'], now)}, by {esc(c['by'])}</td><td>"
+            f"{remove(c)}</td></tr>"
+        )
+
+    def remove(c: Obj) -> str:
+        if c["owner"] != session.user.id and session.user.role != "admin":
+            return ""
+        return (
             f'<form method="post" action="/clusters/{esc(c["id"])}/remove">{hidden(session)}<button class="link">Remove'
-            f'<span class="sr"> {esc(c["name"])}</span></button></form></td></tr>'
+            f'<span class="sr"> {esc(c["name"])}</span></button></form>'
         )
 
     table = (
@@ -335,8 +344,10 @@ def clusters(rows: Sequence[Obj], session: Session, now: float, message: str = "
         'placeholder="such as production"><label for="body">Give me the file now.yaml</label><input id="body" name="body" '
         'type="file" required><label class="pick"><input type="checkbox" name="whole" value="yes">It holds everything in all '
         'namespaces, as the command above does</label><button class="go">Save it</button></form></li></ol><p class="quiet">'
-        "Values of Secrets and passwords in settings are thrown away before it is saved. Everybody who can sign in can use "
-        f"it. After {STALE_DAYS} days I stop calling anything safe because of it.</p></section>",
+        "Before it is saved I take out the values of Secrets and ConfigMaps, logins in addresses, and settings and arguments "
+        "whose name says password, token, key or the like. A password under a name that does not say so stays in it. "
+        "Everybody who can sign in can use it, and only you and an admin can replace it. "
+        f"After {STALE_DAYS} days I stop calling anything safe because of it.</p></section>",
         session,
         "clusters",
     )
@@ -446,7 +457,7 @@ def api(session: Session | None, origin: str) -> str:
         '<p><a href="/api/v1/openapi.json">The OpenAPI description</a> is for your tools.</p><div class="scroll"><table><thead><tr><th '
         f'scope="col">Method</th><th scope="col">Address</th><th scope="col">What it does</th></tr></thead><tbody>{rows}</tbody></table></div>'
         "<h2>What to go by</h2><ul><li><code>verdict</code> is <code>allow</code>, <code>deny</code>, <code>not-determined</code> or "
-        "<code>explained</code>.</li><li><code>safe</code> is <code>true</code> only for <code>allow</code>. It is <code>null</code> when nobody "
+        "<code>explained</code>.</li><li><code>safe</code> is <code>true</code> only when a change, a fix or an upgrade gets <code>allow</code>. It is <code>null</code> when nobody "
         "could tell, so a script that tests for <code>true</code> never lets an unknown through.</li><li>The header "
         "<code>X-Kube-Noob-Verdict</code> says the same in every format.</li><li>429 means busy or too many tries: wait and ask again.</li></ul>",
         session,

@@ -120,12 +120,33 @@ def test_guessing_passwords_has_to_wait_and_says_the_same_for_no_such_name(porta
     c = browser(portal)
     said = {c.post("/login", data={"name": n, "password": "wrong password"}).text for n in ("anna", "nobody")}
     assert len(said) == 1
-    for _ in range(3):
+    for _ in range(4):
         c.post("/login", data={"name": "anna", "password": "wrong password"})
     got = c.post("/login", data={"name": "anna", "password": PASSWORD})
     assert got.status_code == 429 and int(got.headers["retry-after"]) > 0
     clock.now += app.TRY_WINDOW + 1
     assert c.post("/login", data={"name": "anna", "password": PASSWORD}).status_code == 303
+
+
+def test_nobody_locks_somebody_else_out(tmp_path: Path, clock: Clock, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(app, "SLOW", 0.0)
+    p = app.Portal(Store(tmp_path / "data", clock), ["portal.example.com"], secure=True, proxy=True, clock=clock)
+    p.store.add_user("anna", PASSWORD)
+
+    def sign_in(name: str, password: str, came: str) -> int:
+        c = TestClient(p.asgi(), base_url="https://portal.example.com", follow_redirects=False,
+                       headers={"origin": "https://portal.example.com", "x-forwarded-for": came})  # fmt: skip
+        return c.post("/login", data={"name": name, "password": password}).status_code
+
+    assert [sign_in("anna", "wrong password", "203.0.113.9") for _ in range(6)] == [401] * 5 + [429]
+    assert sign_in("anna", PASSWORD, "203.0.113.9") == 429
+    assert sign_in("anna", PASSWORD, "198.51.100.7") == 303, "her own address is another one"
+    # What the client writes in front of what the proxy adds is not believed: it is the same address as before.
+    assert sign_in("anna", PASSWORD, "198.51.100.7, 203.0.113.9") == 429
+    assert [sign_in(f"made up {i}", "wrong password", "192.0.2.1") for i in range(app.TRIES_FROM + 1)][-2:] == [
+        401,
+        429,
+    ]
 
 
 def test_a_session_ends_and_the_file_lets_nobody_in(portal: app.Portal, clock: Clock, tmp_path: Path) -> None:
@@ -278,8 +299,8 @@ def test_the_last_admin_stays(portal: app.Portal) -> None:
 # -- what is asked and kept
 
 
-def ask(c: TestClient, held: dict[str, str], **more: str) -> Any:
-    files = {"change": ("../../etc/passwd", CHANGE.read_bytes()), "cluster": ("C:\\now.yaml", NOW.read_bytes())}
+def ask(c: TestClient, held: dict[str, str], now: bytes = NOW.read_bytes(), **more: str) -> Any:
+    files = {"change": ("../../etc/passwd", CHANGE.read_bytes()), "cluster": ("C:\\now.yaml", now)}
     return c.post(
         f"{app.API}/questions/change", headers=held, data={"do": "apply", "namespace": "shop", **more}, files=files
     )
@@ -290,9 +311,10 @@ def test_the_same_question_is_kept_for_an_hour_and_can_be_asked_anew(
 ) -> None:
     c = browser(portal)
     anna, bert = token(portal, "anna"), token(portal, "bert")
-    first, second = ask(c, anna).json(), ask(c, bert).json()
+    first, second = ask(c, anna).json(), ask(c, anna).json()
     assert (first["fromCache"], second["fromCache"], len(quick)) == (False, True, 1)
-    assert first["id"] != second["id"], "the kept answer is given again, and never whose it was"
+    assert ask(c, bert).json()["fromCache"] is False, "the age of an answer would tell what somebody else asked"
+    quick.pop()
     assert ask(c, anna, fresh="yes").json()["fromCache"] is False and len(quick) == 2
     assert ask(c, anna, namespace="other").json()["fromCache"] is False and len(quick) == 3
     assert ask(c, anna, whole="yes").json()["fromCache"] is False and len(quick) == 4
@@ -350,6 +372,104 @@ def test_an_old_picture_of_a_cluster_makes_nothing_safe(portal: app.Portal, quic
     assert (old["verdict"], old["safe"]) == ("not-determined", None) and "8 days old" in old["unknown"][0]
 
 
+def save(c: TestClient, held: dict[str, str], body: bytes, whole: str = "yes", name: str = "prod") -> Any:
+    data = {"name": name, "whole": whole}
+    return c.post(f"{app.API}/clusters", headers=held, data=data, files={"body": ("n", body)})
+
+
+def test_a_saved_cluster_is_its_owners(portal: app.Portal, quick: list[Any]) -> None:
+    """Everybody's answers rest on it: a picture with the change already in it would make of a Stop a Safe."""
+    c, anna, bert = browser(portal), token(portal, "anna"), token(portal, "bert")
+    portal.store.add_user("root", PASSWORD, "admin")
+    assert save(c, anna, NOW.read_bytes()).status_code == 201
+    which = c.get(f"{app.API}/clusters", headers=bert).json()["clusters"][0]
+    assert which["by"] == "anna" and "owner" not in which
+    for name in ("prod", "PROD"):
+        assert save(c, bert, NOW.read_bytes() + b"\n---\n" + CHANGE.read_bytes(), name=name).status_code == 409
+    assert c.delete(f"{app.API}/clusters/{which['id']}", headers=bert).status_code == 403
+    got = c.post(f"{app.API}/questions/change", headers=bert, data={"saved": which["id"], "do": "apply"},
+                 files={"change": ("c", CHANGE.read_bytes())}).json()  # fmt: skip
+    assert got["given"] == ["c", "the cluster prod as anna saved it"]
+    b, form = signed_in(portal, "bert")
+    assert f"/clusters/{which['id']}/remove" not in b.get("/clusters").text
+    assert b.post(f"/clusters/{which['id']}/remove", data={"form": form}).status_code == 403
+    assert save(c, anna, NOW.read_bytes()).status_code == 201
+    assert save(c, token(portal, "root"), NOW.read_bytes()).status_code == 201
+
+
+def without_kind(body: bytes, kind: str) -> bytes:
+    return b"\n---\n".join(d for d in body.split(b"\n---\n") if f"\nkind: {kind}\n".encode() not in b"\n" + d)
+
+
+@pytest.mark.parametrize("gone", ["Pod", "Namespace"])
+def test_an_export_that_cannot_be_everything_is_not_taken_for_it(portal: app.Portal, gone: str) -> None:
+    """The tick is a word, and the export says otherwise: a Stop must not become a Safe by what is missing."""
+    c, held = browser(portal), token(portal)
+    body = without_kind(NOW.read_bytes(), gone)
+    assert body != NOW.read_bytes()
+    got = ask(c, held, body, whole="yes", namespace="shop").json()
+    assert got["safe"] is not True and "--complete" not in got["command"]
+    assert any("did not take your export for everything" in u for u in got["unknown"])
+    saved = save(c, held, body)
+    assert saved.status_code == 201 and saved.json()["notWhole"]
+    assert portal.store.clusters()[0]["whole"] == 0
+
+
+def test_a_kind_that_no_rule_reads_is_no_clean_file(portal: app.Portal) -> None:
+    c, held = browser(portal), token(portal)
+    widget = b"apiVersion: x.example/v1\nkind: Widget\nmetadata: {name: a}\nspec: {privileged: true}\n"
+
+    def asked(body: bytes) -> Any:
+        return c.post(f"{app.API}/questions/file", headers=held, files={"file": ("f", body)}).json()
+
+    got = asked(widget)
+    assert (got["verdict"], got["safe"]) == ("not-determined", None) and "Widget/a" in got["unknown"][0]
+    plain = asked(b"apiVersion: v1\nkind: ConfigMap\nmetadata: {name: c}\ndata: {a: b}\n")
+    assert (plain["verdict"], plain["safe"]) == ("allow", None), "to find nothing is not to be safe"
+    user = portal.store.user("anna")
+    assert user
+    b, _ = signed_in(portal)
+    page = b.get(f"/answers/{plain['id']}").text
+    assert "Nothing found" in page and ">Safe<" not in page
+
+
+def test_a_fix_is_tried_on_what_runs(portal: app.Portal) -> None:
+    c, held = browser(portal), token(portal)
+    old = f"registry.example.com/checkout@sha256:{'a1' * 32}"
+    fields = {"cve": "cve-2026-1234", "old": old, "new": "registry.example.com/checkout:1.5", "whole": "yes"}
+
+    def asked(body: bytes = NOW.read_bytes(), **more: str) -> Any:
+        return c.post(f"{app.API}/questions/fix", headers=held, data={**fields, **more}, files={"cluster": ("n", body)})
+
+    got = asked().json()
+    assert (got["verdict"], got["safe"]) == ("allow", True) and got["sentence"].startswith(
+        "The fix rolls out. 1 workload"
+    )
+    assert any("set image deployment/checkout" in i["do"] for i in got["items"])
+    budget = (
+        b"\n---\napiVersion: v1\nkind: ResourceQuota\nmetadata: {name: q, namespace: shop}\n"
+        b"spec: {hard: {pods: '4'}}\nstatus: {hard: {pods: '4'}, used: {pods: '4'}}\n"
+    )
+    full = asked(NOW.read_bytes() + budget).json()
+    assert full["verdict"] == "deny" and full["sentence"].startswith("Do not roll this fix out yet"), full
+    for bad in ({"cve": "x"}, {"old": "--config=/etc/passwd"}, {"new": "a b"}):
+        assert asked(**bad).status_code == 400
+
+
+def test_delete_is_answered_for_what_the_file_names(portal: app.Portal) -> None:
+    c, held = browser(portal), token(portal)
+    service = b"apiVersion: v1\nkind: Service\nmetadata: {name: payments-db, namespace: shop}\n"
+
+    def asked(body: bytes) -> Any:
+        return c.post(f"{app.API}/questions/change", headers=held, data={"do": "delete", "whole": "yes"},
+                      files={"change": ("c", body), "cluster": ("n", NOW.read_bytes())})  # fmt: skip
+
+    got = asked(service).json()
+    assert got["verdict"] == "deny" and "'kubectl delete -n shop service/payments-db'" in got["command"]
+    assert asked(b"kind: Service\nmetadata: {name: '-n kube-system --all'}\n").status_code == 400
+    assert asked(service + b"---\n" + service.replace(b"shop", b"other")).status_code == 400
+
+
 def test_answers_are_deleted_after_their_time(portal: app.Portal, clock: Clock) -> None:
     user = portal.store.add_user("anna", PASSWORD)
     old = portal.store.keep(user.id, "change", an_answer())
@@ -387,6 +507,37 @@ def test_secrets_are_not_in_a_saved_cluster(portal: app.Portal, tmp_path: Path) 
     held = portal.store.cluster(portal.store.clusters()[0]["id"])
     assert held and MARKER.encode() not in held["body"] and b"password" in held["body"] and b"seen" in held["body"]
     assert MARKER.encode() not in b"".join(f.read_bytes() for f in (tmp_path / "data").iterdir() if f.is_file())
+
+
+def test_logins_in_arguments_addresses_and_notes_are_taken_out() -> None:
+    last = json.dumps({"kind": "Pod", "spec": {"containers": [{"name": "c", "args": [f"--password={MARKER}"]}]}})
+    pod = {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {
+            "name": "p",
+            "managedFields": [{"manager": "kubectl", "fieldsV1": {"f:spec": {}}}],
+            "annotations": {"kubectl.kubernetes.io/last-applied-configuration": last, "me.example/note": MARKER},
+        },
+        "spec": {
+            "containers": [
+                {
+                    "name": "c",
+                    "args": ["--password", MARKER, f"--api-token={MARKER}", "--port", "80"],
+                    "command": ["sh", "-c", f"run password={MARKER} -v"],
+                    "env": [
+                        {"name": "DATABASE_URL", "value": f"postgres://anna:{MARKER}@db.shop.svc:5432/x"},
+                        {"name": "API_TOKEN", "value": 12345678},
+                        {"name": "TOKEN_SERVICE", "value": "http://tokens.shop.svc:8080/v1"},
+                    ],
+                }
+            ]
+        },
+    }
+    body, n, _ = app.picture(json.dumps(pod).encode())
+    assert n == 1 and MARKER.encode() not in body and b"12345678" not in body
+    for kept in (b"db.shop.svc:5432", b"http://tokens.shop.svc:8080", b"managedFields", b"last-applied", b"- '80'"):
+        assert kept in body, kept
 
 
 def test_a_secret_that_the_command_line_printed_is_taken_out(
@@ -596,3 +747,51 @@ def test_a_run_that_takes_too_long_is_stopped(monkeypatch: pytest.MonkeyPatch, t
     with runner._SLOTS, pytest.raises(runner.RunError, match="busy") as busy:
         runner.run(["rules"], {}, tmp_path)
     assert busy.value.busy
+
+
+def test_a_connection_that_says_nothing_is_hung_up_on(
+    portal: app.Portal, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import socket
+    import threading
+    import time
+
+    import uvicorn
+
+    monkeypatch.setattr(app, "FIRST_REQUEST", 0.4)
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    portal.hosts = frozenset({f"127.0.0.1:{port}"})
+    config = uvicorn.Config(portal.asgi(), port=port, log_level="error", http=app._patient_no_more(3))
+    server = uvicorn.Server(config)
+    t = threading.Thread(target=server.run, daemon=True)
+    t.start()
+    while not server.started:
+        time.sleep(0.02)
+    try:
+        line = f"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n".encode()
+        held = [socket.create_connection(("127.0.0.1", port), 5) for _ in range(3)]
+        held[1].sendall(line)  # half of a request
+        held[2].sendall(line + b"\r\n")
+        assert held[2].recv(4096).startswith(b"HTTP/1.1 200")
+        held[2].sendall(line)  # a second one that never ends
+        with socket.create_connection(("127.0.0.1", port), 5) as fourth:
+            assert fourth.recv(10) == b"", "one address has no more than its share"
+        for c in held:
+            c.settimeout(5)
+            while c.recv(4096):
+                pass
+            c.close()
+        with socket.create_connection(("127.0.0.1", port), 5) as later:
+            later.sendall(line + b"\r\n")
+            assert later.recv(4096).startswith(b"HTTP/1.1 200")
+    finally:
+        server.should_exit = True
+        t.join(5)
+
+
+def test_the_error_text_has_a_small_limit(portal: app.Portal) -> None:
+    c, held = browser(portal), token(portal)
+    big = {**held, "content-length": str(app.TEXT_BODY + 1)}
+    assert c.post(f"{app.API}/questions/error", headers=big).status_code == 413

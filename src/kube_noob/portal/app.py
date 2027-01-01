@@ -7,6 +7,7 @@ while it arrives, and every answer carries headers that forbid scripts from else
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import binascii
 import functools
@@ -17,7 +18,7 @@ import logging
 import secrets
 import time
 import traceback
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -29,16 +30,16 @@ from starlette.applications import Starlette
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile
 from starlette.exceptions import HTTPException
-from starlette.requests import Request
+from starlette.requests import ClientDisconnect, Request
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from starlette.routing import Route
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from kube_noob import __version__
 from kube_noob.errors import KubeNoobError
-from kube_noob.portal import checks, pages
+from kube_noob.portal import checks, pages, scrub
 from kube_noob.portal.runner import RunError
-from kube_noob.portal.store import Session, Store, StoreError, User
+from kube_noob.portal.store import NotYours, Session, Store, StoreError, User
 
 _LOG = logging.getLogger("kube_noob.portal")
 API = "/api/v1"
@@ -46,6 +47,12 @@ MAX_BODY = 64 * 1024 * 1024
 SMALL_BODY = 64 * 1024
 READ_SECONDS = 120.0
 TRIES, TRY_WINDOW = 5, 300.0
+TRIES_FROM = 30  # from one address, whatever the names: an office may share one
+SLOW = 2.0  # seconds before a try for a name that was guessed at from somewhere else
+TEXT_BODY = 1024 * 1024
+JSON_BODY = 30 * 1024 * 1024
+FIRST_REQUEST = 20.0
+FROM_ONE = 60  # open connections from one address, when nothing stands in front of the portal
 MAX_WAITING = 16
 _HEADERS = {
     "Content-Security-Policy": "default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self'; "
@@ -63,7 +70,8 @@ _HEADERS = {
 
 @dataclass
 class Tries:
-    """Wrong passwords for a name and from an address: after ``TRIES`` within five minutes the next one waits."""
+    """Wrong passwords within five minutes: after ``TRIES`` for a name from one address, or ``TRIES_FROM`` from that
+    address for any names, the next one from there waits. Nobody can make somebody at another address wait."""
 
     clock: Callable[[], float]
     _seen: OrderedDict[str, list[float]] = field(default_factory=OrderedDict)
@@ -72,14 +80,15 @@ class Tries:
         now, longest = self.clock(), 0.0
         for k in keys:
             at = [t for t in self._seen.get(k, []) if now - t < TRY_WINDOW]
-            if len(at) >= TRIES:
-                longest = max(longest, TRY_WINDOW - (now - at[-TRIES]))
+            most = TRIES_FROM if k.startswith("from ") else TRIES
+            if len(at) >= most:
+                longest = max(longest, TRY_WINDOW - (now - at[-most]))
         return int(longest) + 1 if longest else 0
 
     def wrong(self, *keys: str) -> None:
         for k in keys:
             self._seen.setdefault(k, []).append(self.clock())
-            self._seen[k] = self._seen[k][-TRIES * 2 :]
+            self._seen[k] = self._seen[k][-TRIES_FROM:]
             self._seen.move_to_end(k)
         while len(self._seen) > 10_000:
             self._seen.popitem(last=False)
@@ -120,6 +129,10 @@ class Front:
             return
         big = scope["path"].startswith(("/ask/", "/clusters", f"{API}/questions/", f"{API}/clusters"))
         limit = MAX_BODY if big else SMALL_BODY
+        if scope["path"].rstrip("/") in ("/ask/error", f"{API}/questions/error"):
+            limit = TEXT_BODY
+        elif dict(scope["headers"]).get(b"content-type", b"").lower().startswith(b"application/json"):
+            limit = min(limit, JSON_BODY)
         sent, started, over = 0, time.monotonic(), False
 
         async def counted() -> Message:
@@ -128,6 +141,8 @@ class Front:
             message: Message = {"type": "http.disconnect"}
             with anyio.move_on_after(max(left, 0.0) if sent < limit and not over else 0.0):
                 message = await receive()
+            if message["type"] == "http.disconnect" and time.monotonic() - started >= READ_SECONDS:
+                raise HTTPException(408, "that took too long to arrive")
             sent += len(message.get("body", b""))
             if sent > limit:
                 over = True
@@ -192,8 +207,16 @@ _STATIC = {
 
 
 class Portal:
-    def __init__(self, store: Store, names: list[str], *, secure: bool, clock: Callable[[], float] = time.time) -> None:
-        self.store, self.secure, self.clock = store, secure, clock
+    def __init__(
+        self,
+        store: Store,
+        names: list[str],
+        *,
+        secure: bool,
+        proxy: bool = False,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
+        self.store, self.secure, self.proxy, self.clock = store, secure, proxy, clock
         self.cookie = "__Host-kube-noob" if secure else "kube-noob-session"
         self.hosts = frozenset(n.lower() for n in names)
         self.tries = Tries(clock)
@@ -207,6 +230,8 @@ class Portal:
         routes = [Route(r.path, self._guarded(r), methods=list(r.methods)) for r in ROUTES]
 
         async def failed(request: Request, exc: Exception) -> Response:
+            if isinstance(exc, ClientDisconnect):
+                exc = HTTPException(408, "the connection ended before all of it was here")
             code = exc.status_code if isinstance(exc, HTTPException) else 500
             if code == 500:  # what was asked is not in it, only where in the program it went wrong
                 _LOG.error("%s %s failed: %s", request.method, request.url.path, _place(exc))
@@ -224,7 +249,9 @@ class Portal:
             }
             return HTMLResponse(pages.wrong(titles.get(code, "That did not work"), said), code, headers=headers)
 
-        app = Starlette(routes=routes, exception_handlers={HTTPException: failed, Exception: failed})
+        app = Starlette(
+            routes=routes, exception_handlers={HTTPException: failed, ClientDisconnect: failed, Exception: failed}
+        )
         return Front(app, self.hosts)
 
     # -- who is it --------------------------------------------------------------------------------------------------
@@ -309,7 +336,7 @@ class Portal:
             return self._no_store(pages.setup())
         self._same_origin(request)
         fields, _ = await self._form(request)
-        where = f"setup {self._peer(request)}"
+        where = f"from {self._peer(request)}"
         if wait := self.tries.wait(where):
             raise HTTPException(429, f"too many tries: wait {wait} seconds", {"Retry-After": str(wait)})
         if not self.setup_code or not hmac.compare_digest(
@@ -337,8 +364,13 @@ class Portal:
         out.set_cookie(self.cookie, secret, httponly=True, secure=self.secure, samesite="strict", path="/")
         return out
 
-    @staticmethod
-    def _peer(request: Request) -> str:
+    def _peer(self, request: Request) -> str:
+        """Who is at the other end. Behind a proxy that is what the proxy wrote, the last one in the list: what stands
+        before it came from the client and is not believed."""
+        if self.proxy:
+            told = ",".join(request.headers.getlist("x-forwarded-for")).rpartition(",")[2].strip()
+            if told:
+                return told[:64]
         return request.client.host if request.client else "?"
 
     async def _login(self, request: Request) -> Response:
@@ -349,14 +381,18 @@ class Portal:
         self._same_origin(request)
         fields, _ = await self._form(request)
         name = fields.get("name", "").strip()
-        keys = (f"name {name.lower()[:64]}", f"from {self._peer(request)}")
+        peer = self._peer(request)
+        keys = (f"name {name.lower()[:64]} {peer}", f"from {peer}")
+        everywhere = f"all {name.lower()[:64]}"
         if wait := self.tries.wait(*keys):
             raise HTTPException(429, f"too many tries: wait {wait} seconds", {"Retry-After": str(wait)})
+        if self.tries.wait(everywhere):  # guessed at from many places: each try gets slow, and none is refused
+            await anyio.sleep(SLOW)
         user = await run_in_threadpool(self.store.check_password, name, fields.get("password", ""))
         if user is None:
-            self.tries.wrong(*keys)
+            self.tries.wrong(*keys, everywhere)
             return self._no_store(pages.login("That name and password do not go together."), 401)
-        self.tries.right(*keys)
+        self.tries.right(keys[0], everywhere)
         if old := request.cookies.get(self.cookie):
             await run_in_threadpool(self.store.end, old)
         return await self._in(user)
@@ -371,7 +407,7 @@ class Portal:
         if request.method == "GET":
             return self._no_store(pages.account(session))
         fields = request.state.form[0]
-        key = f"name {session.user.name.lower()}"
+        key = f"old {session.user.id}"
         if wait := self.tries.wait(key):
             raise HTTPException(429, f"too many tries: wait {wait} seconds", {"Retry-After": str(wait)})
         if await run_in_threadpool(self.store.check_password, session.user.name, fields.get("old", "")) is None:
@@ -416,7 +452,13 @@ class Portal:
         try:
             check = checks.CHECKS[name]
             call = functools.partial(
-                checks.ask, self.store, check, fields, files, fresh=fields.get("fresh") in ("yes", "true", "1")
+                checks.ask,
+                self.store,
+                check,
+                fields,
+                files,
+                who=user.id,
+                fresh=fields.get("fresh") in ("yes", "true", "1"),
             )
             answer = await run_in_threadpool(call)
             made = await run_in_threadpool(self.store.keep, user.id, name, answer)
@@ -490,30 +532,42 @@ class Portal:
         if request.method == "POST":
             fields, files = request.state.form
             try:
-                n = await self._save_cluster(session.user, fields, files)
+                n, short = await self._save_cluster(session.user, fields, files)
                 done = f"Saved {fields.get('name', '').strip()}, with {n} objects."
+                if short:
+                    done += f" I do not take it for everything that is there: {short}."
             except HTTPException as exc:
                 message, code = str(exc.detail), exc.status_code
         rows = await run_in_threadpool(self.store.clusters)
         return self._no_store(pages.clusters(rows, session, self.clock(), message, done), code)
 
-    async def _save_cluster(self, user: User, fields: Mapping[str, str], files: Mapping[str, tuple[str, bytes]]) -> int:
+    async def _save_cluster(
+        self, user: User, fields: Mapping[str, str], files: Mapping[str, tuple[str, bytes]]
+    ) -> tuple[int, str]:
+        """How many objects, and why it is not taken for the whole although that was said."""
         if "body" not in files:
             raise HTTPException(400, "Choose the file with what runs in the cluster.")
         if len(files["body"][1]) > checks.MAX_FILE:
             raise HTTPException(413, f"A file may have {checks.MAX_FILE // 1024 // 1024} MB.")
         try:
-            body, n = await run_in_threadpool(picture, files["body"][1])
-            await run_in_threadpool(
-                self.store.save_cluster, fields.get("name", ""), user.name, body, n, fields.get("whole") == "yes"
-            )
+            body, n, short = await run_in_threadpool(picture, files["body"][1])
+            said = fields.get("whole") == "yes"
+            await run_in_threadpool(self.store.save_cluster, fields.get("name", ""), user, body, n, said and not short)
+        except NotYours as exc:
+            raise HTTPException(409, _sentence(exc)) from exc
         except KubeNoobError as exc:
             raise HTTPException(400, _sentence(exc)) from exc
         await run_in_threadpool(self.store.note, user.name, f"saved the cluster {fields.get('name', '').strip()[:64]}")
-        return n
+        return n, short if said else ""
+
+    async def _removed(self, user: User, name: str) -> bool:
+        try:
+            return await run_in_threadpool(self.store.remove_cluster, name, user)
+        except NotYours as exc:
+            raise HTTPException(403, _sentence(exc)) from exc
 
     async def _cluster_remove(self, request: Request, session: Session) -> Response:
-        if await run_in_threadpool(self.store.remove_cluster, request.path_params["id"]):
+        if await self._removed(session.user, request.path_params["id"]):
             await run_in_threadpool(self.store.note, session.user.name, "removed a saved cluster")
         return RedirectResponse("/clusters", 303)
 
@@ -668,15 +722,18 @@ class Portal:
         return Response(status_code=204)
 
     async def _api_clusters(self, _request: Request, _user: User) -> Response:
-        return JSONResponse({"apiVersion": "v1", "clusters": await run_in_threadpool(self.store.clusters)})
+        rows = await run_in_threadpool(self.store.clusters)
+        shown = [{k: v for k, v in c.items() if k != "owner"} for c in rows]
+        return JSONResponse({"apiVersion": "v1", "clusters": shown})
 
     async def _api_cluster_save(self, request: Request, user: User) -> Response:
         fields, files = await self._inputs(request)
-        n = await self._save_cluster(user, fields, files)
-        return JSONResponse({"apiVersion": "v1", "name": fields.get("name", "").strip(), "objects": n}, 201)
+        n, short = await self._save_cluster(user, fields, files)
+        held = {"apiVersion": "v1", "name": fields.get("name", "").strip(), "objects": n}
+        return JSONResponse({**held, **({"notWhole": short} if short else {})}, 201)
 
     async def _api_cluster_remove(self, request: Request, user: User) -> Response:
-        if not await run_in_threadpool(self.store.remove_cluster, request.path_params["id"]):
+        if not await self._removed(user, request.path_params["id"]):
             raise HTTPException(404, "there is no such cluster")
         await run_in_threadpool(self.store.note, user.name, "removed a saved cluster")
         return Response(status_code=204)
@@ -698,9 +755,8 @@ def _sentence(exc: Exception) -> str:
     return f"{text[:1].upper()}{text[1:]}{'' if text.endswith(('.', '?', '!')) else '.'}"
 
 
-def picture(body: bytes) -> tuple[bytes, int]:
-    """A cluster's objects as they are kept: names, settings and keys, and no value of a Secret or ConfigMap, no setting
-    with a telling name, and not what kubectl noted down of earlier versions."""
+def picture(body: bytes) -> tuple[bytes, int, str]:
+    """A cluster's objects as they are kept (see ``scrub``), how many, and why they cannot be all there are, or ""."""
     import yaml
 
     from kube_noob.yamlio import load_documents
@@ -713,32 +769,10 @@ def picture(body: bytes) -> tuple[bytes, int]:
     if not docs:
         raise checks.Asked("the file holds no Kubernetes object: run the command above, and give me what it wrote")
     for o in docs:
-        meta = o.get("metadata")
-        if isinstance(meta, dict):
-            meta.pop("managedFields", None)
-            notes = meta.get("annotations")
-            if isinstance(notes, dict):
-                notes.pop("kubectl.kubernetes.io/last-applied-configuration", None)
-        if o["kind"] in ("Secret", "ConfigMap"):
-            for part in ("data", "stringData", "binaryData"):
-                if isinstance(o.get(part), dict):
-                    o[part] = dict.fromkeys(o[part], "")
-        stack: list[Any] = [o]
-        while stack:
-            at = stack.pop()
-            if isinstance(at, dict):
-                name = at.get("name")
-                if (
-                    isinstance(name, str)
-                    and isinstance(at.get("value"), str)
-                    and checks._SECRETISH.search(name.encode())
-                ):
-                    at["value"] = "[removed]"
-                stack += at.values()
-            elif isinstance(at, list):
-                stack += at
+        scrub.scrub(o)
     dumper = getattr(yaml, "CSafeDumper", yaml.SafeDumper)
-    return yaml.dump_all(docs, Dumper=dumper, sort_keys=False, allow_unicode=True).encode(), len(docs)
+    text = yaml.dump_all(docs, Dumper=dumper, sort_keys=False, allow_unicode=True).encode()
+    return text, len(docs), scrub.partial(docs)
 
 
 # -- the description -----------------------------------------------------------------------------------------------
@@ -771,6 +805,8 @@ def openapi() -> checks.Obj:
         "401": {"description": "No token, or one that ended", **err},
         "403": {"description": "The token may not do this", **err},
         "404": {"description": "Not there, or not yours", **err},
+        "408": {"description": "It took too long to arrive", **err},
+        "409": {"description": "Somebody else saved a cluster of that name", **err},
         "413": {"description": "Too large", **err},
         "422": {"description": "It was stopped: too much at once", **err},
         "429": {"description": "Busy: wait as long as Retry-After says", **err},
@@ -816,7 +852,9 @@ def openapi() -> checks.Obj:
         ok: checks.Obj = {"description": summary}
         if code != "204":
             ok["content"] = {"application/json": {"schema": {"type": "object"}}}
-        few = {k: v for k, v in wrong.items() if k in ("401", "403", "404")}
+        few = {
+            k: v for k, v in wrong.items() if k in ("401", "403", "404", *(("409",) if name == "save_cluster" else ()))
+        }
         return {
             "operationId": name,
             "summary": summary,
@@ -864,7 +902,8 @@ def openapi() -> checks.Obj:
             "title": "kube-noob portal",
             "version": "1.0.0",
             "description": "Ask what the portal's pages ask, from a script. "
-            "`safe` is true only when the verdict is `allow`, and null when nobody could tell.",
+            "`safe` is true only when a change or an upgrade gets an `allow`. It is null when nobody could tell, and "
+            "for the questions that look for something: there `allow` means that nothing was found.",
         },
         "security": [{"token": []}],
         "paths": paths,
@@ -915,6 +954,47 @@ def own_names(host: str, port: int, names: list[str], default_port: bool) -> lis
     return sorted(out)
 
 
+def _patient_no_more(most: int) -> type[asyncio.Protocol]:
+    """uvicorn's protocol, which waits for a request without end: this one hangs up after ``FIRST_REQUEST`` seconds
+    without a whole one, and takes ``most`` connections from one address (0: any number, a proxy has one address)."""
+    from uvicorn.protocols.http.h11_impl import H11Protocol
+
+    open_from: Counter[str] = Counter()
+
+    class Impatient(H11Protocol):
+        _from = ""
+        _tick: asyncio.TimerHandle | None = None
+        _last: object = None
+
+        def connection_made(self, transport: asyncio.Transport) -> None:  # type: ignore[override]
+            super().connection_made(transport)
+            self._from = self.client[0] if self.client else "?"
+            open_from[self._from] += 1
+            if most and open_from[self._from] > most:
+                transport.close()
+                return
+            self._tick = self.loop.call_later(FIRST_REQUEST, self._look)
+
+        def _look(self) -> None:
+            """Between two requests nothing may hang for longer than one look and the next."""
+            idle = self.cycle is None or self.cycle.response_complete
+            if idle and (self.cycle is None or self.cycle is self._last):
+                self.transport.close()
+                return
+            self._last = self.cycle if idle else None
+            self._tick = self.loop.call_later(FIRST_REQUEST, self._look)
+
+        def connection_lost(self, exc: Exception | None) -> None:
+            if self._tick is not None:
+                self._tick.cancel()
+            open_from[self._from] -= 1
+            if open_from[self._from] <= 0:
+                del open_from[self._from]
+            super().connection_lost(exc)
+
+    return Impatient
+
+
 def serve(
     store: Store, *, host: str, port: int, names: list[str], cert: str | None, key: str | None, proxy: bool
 ) -> None:
@@ -931,7 +1011,7 @@ def serve(
     for n in names:
         if urlsplit(f"//{n}").hostname is None or "/" in n:
             raise StoreError(f"{n[:80]!r} is no host name")
-    portal = Portal(store, own_names(host, port, names, proxy), secure=secure)
+    portal = Portal(store, own_names(host, port, names, proxy), secure=secure, proxy=proxy)
     shown = f"{'https' if secure else 'http'}://{names[0] if names else 'localhost'}{'' if proxy else f':{port}'}"
     print(f"kube-noob portal: {shown}", flush=True)
     if portal.setup_code:
@@ -946,6 +1026,7 @@ def serve(
         access_log=False,
         log_level="warning",
         proxy_headers=False,
+        http=_patient_no_more(0 if proxy else FROM_ONE),
         timeout_keep_alive=15,
         limit_concurrency=200,
         h11_max_incomplete_event_size=65536,

@@ -49,13 +49,17 @@ CREATE TABLE IF NOT EXISTS answers (id TEXT PRIMARY KEY, owner TEXT NOT NULL REF
 CREATE INDEX IF NOT EXISTS answers_owner ON answers (owner, asked);
 CREATE TABLE IF NOT EXISTS cache (key TEXT PRIMARY KEY, made REAL NOT NULL, answer TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS clusters (id TEXT PRIMARY KEY, name TEXT UNIQUE NOT NULL, taken REAL NOT NULL,
-  by TEXT NOT NULL, whole INTEGER NOT NULL, objects INTEGER NOT NULL, body BLOB NOT NULL);
+  owner TEXT NOT NULL, by TEXT NOT NULL, whole INTEGER NOT NULL, objects INTEGER NOT NULL, body BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS log (at REAL NOT NULL, who TEXT NOT NULL, what TEXT NOT NULL);
 """
 
 
 class StoreError(KubeNoobError):
     """Something that was asked of the store and is refused. The message is for the person who asked."""
+
+
+class NotYours(StoreError):
+    """Somebody else's."""
 
 
 @dataclass(frozen=True)
@@ -312,28 +316,37 @@ class Store:
 
     # -- saved clusters ---------------------------------------------------------------------------------------------
 
-    def save_cluster(self, name: str, by: str, body: bytes, objects: int, whole: bool) -> str:
+    def save_cluster(self, name: str, by: User, body: bytes, objects: int, whole: bool) -> str:
+        """Everybody's answers rest on it, so only who saved it, or an admin, puts another one in its place."""
         name = name.strip()
         if not 1 <= len(name) <= 64 or not name.isprintable():
             raise StoreError("give the cluster a name of 1 to 64 characters")
         with self._write() as db:
-            db.execute("DELETE FROM clusters WHERE name = ?", (name,))  # the newer picture takes the older one's place
+            held = db.execute("SELECT owner, by FROM clusters WHERE name = ? COLLATE NOCASE", (name,)).fetchone()
+            if held and held["owner"] != by.id and by.role != "admin":
+                raise NotYours(f"{held['by']} saved a cluster of that name: take another name, or ask them or an admin")
+            db.execute("DELETE FROM clusters WHERE name = ? COLLATE NOCASE", (name,))  # the newer one takes its place
             if db.execute("SELECT count(*) AS n FROM clusters").fetchone()["n"] >= MAX_CLUSTERS:
                 raise StoreError(f"{MAX_CLUSTERS} clusters are saved: remove one first")
             made = secrets.token_hex(8)
             db.execute(
-                "INSERT INTO clusters VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (made, name, self.clock(), by, int(whole), objects, body),
+                "INSERT INTO clusters VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (made, name, self.clock(), by.id, by.name, int(whole), objects, body),
             )
         return made
 
     def clusters(self) -> list[dict[str, Any]]:
-        return [dict(r) for r in self._rows("SELECT id, name, taken, by, whole, objects FROM clusters ORDER BY name")]
+        return [
+            dict(r) for r in self._rows("SELECT id, name, taken, owner, by, whole, objects FROM clusters ORDER BY name")
+        ]
 
     def cluster(self, name: str) -> dict[str, Any] | None:
         r = self._rows("SELECT * FROM clusters WHERE id = ?", name)
         return dict(r[0]) if r else None
 
-    def remove_cluster(self, name: str) -> bool:
+    def remove_cluster(self, name: str, by: User) -> bool:
         with self._write() as db:
+            held = db.execute("SELECT owner, by FROM clusters WHERE id = ?", (name,)).fetchone()
+            if held and held["owner"] != by.id and by.role != "admin":
+                raise NotYours(f"{held['by']} saved it: only they and an admin remove it")
             return bool(db.execute("DELETE FROM clusters WHERE id = ?", (name,)).rowcount)

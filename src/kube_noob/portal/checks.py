@@ -21,13 +21,14 @@ from typing import Any
 
 from kube_noob import __version__
 from kube_noob.errors import KubeNoobError
-from kube_noob.portal import runner
+from kube_noob.portal import runner, scrub
 from kube_noob.portal.store import Store
 
 Obj = dict[str, Any]
 ALLOW, DENY, OPEN = "allow", "deny", "not-determined"
 TOLD = "explained"  # an error was explained: that says nothing about whether something is safe
 SAFE: dict[str, bool | None] = {ALLOW: True, DENY: False, OPEN: None, TOLD: None}
+LOOKS = ("file", "cve", "packets", "breakin")  # these look for something: to find nothing is not to be safe
 MAX_FILE = 20 * 1024 * 1024
 MAX_TEXT = 200_000
 STALE_DAYS = 7
@@ -104,7 +105,9 @@ def _change(fields: Mapping[str, str], files: Mapping[str, tuple[str, bytes]]) -
     ns = fields.get("namespace", "").strip()
     if ns and not _NAMESPACE.match(ns):
         raise Asked("that is no name of a namespace: small letters, digits and dashes")
-    command = f"kubectl {f'-n {ns} ' if ns else ''}{verb} -f change.yaml"
+    command = f"kubectl {f'-n {ns} ' if ns else ''}apply -f change.yaml"
+    if verb == "delete":
+        command = _deletes(body, ns)
     args, held = ["plan", "-f", "cluster.yaml"], {"change.yaml": body}
     now = _file(files, fields, "cluster")
     if now is None and not fields.get("saved"):
@@ -114,6 +117,35 @@ def _change(fields: Mapping[str, str], files: Mapping[str, tuple[str, bytes]]) -
         if fields.get("whole") == "yes":
             args.append("--complete")
     return Call([*args, command], held, {"change.yaml": label, "cluster.yaml": now[0] if now else ""})
+
+
+_NAME = re.compile(r"[a-z0-9]([-a-z0-9.:]{0,251}[a-z0-9])?\Z")
+_KIND = re.compile(r"[A-Za-z][A-Za-z0-9]{0,62}\Z")
+
+
+def _deletes(body: bytes, ns: str) -> str:
+    """`kubectl delete -f` as the objects it names, which is what it does."""
+    from kube_noob.yamlio import load_documents
+
+    names, spaces = [], set()
+    for d in load_documents(body.decode("utf-8", "replace")):
+        o = d.data
+        meta = o.get("metadata") if isinstance(o, dict) else None
+        kind, name = (o.get("kind"), meta.get("name")) if isinstance(o, dict) and isinstance(meta, dict) else ("", "")
+        if not _KIND.match(str(kind)) or not _NAME.match(str(name)):
+            raise Asked(
+                "I cannot read the kind and the name of everything in the file, so I cannot say what it deletes"
+            )
+        names.append(f"{str(kind).lower()}/{name}")
+        if isinstance(meta, dict) and meta.get("namespace"):
+            spaces.add(str(meta["namespace"]))
+    if not names:
+        raise Asked("the file names nothing to delete")
+    if ns:
+        spaces.add(ns)
+    if len(spaces) > 1 or not all(_NAMESPACE.match(x) for x in spaces):
+        raise Asked("the file names objects of more than one namespace: ask for one namespace at a time")
+    return f"kubectl delete {''.join(f'-n {x} ' for x in spaces)}{' '.join(names)}"
 
 
 def _manifest(fields: Mapping[str, str], files: Mapping[str, tuple[str, bytes]]) -> Call:
@@ -138,6 +170,26 @@ def _upgrade(fields: Mapping[str, str], files: Mapping[str, tuple[str, bytes]]) 
     if now is None and not fields.get("saved"):
         raise Asked("give what runs now: a cluster you saved, or an export with the nodes in it")
     args = ["rehearse", "-f", "cluster.yaml"] + (["--complete"] if now and fields.get("whole") == "yes" else [])
+    return Call(args, {"cluster.yaml": now[1]} if now else {}, {"cluster.yaml": now[0] if now else ""})
+
+
+_CVE = re.compile(r"CVE-\d{4}-\d{4,19}\Z")
+_IMAGE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/:@-]{0,499}\Z")
+
+
+def _fix(fields: Mapping[str, str], files: Mapping[str, tuple[str, bytes]]) -> Call:
+    cve = fields.get("cve", "").strip().upper()
+    if not _CVE.match(cve):
+        raise Asked("give the number of the security hole, such as CVE-2026-1234")
+    old, new = (fields.get(k, "").strip() for k in ("old", "new"))
+    if not _IMAGE.match(old) or not _IMAGE.match(new):
+        raise Asked("give both images by their whole name, such as registry.example.com/web:1.4")
+    now = _file(files, fields, "cluster")
+    if now is None and not fields.get("saved"):
+        raise Asked("give what runs now: a cluster you saved, or an export")
+    args = ["vuln", "patch", cve, "--to", f"{old}={new}", "-f", "cluster.yaml"]
+    if now and fields.get("whole") == "yes":
+        args.append("--complete")
     return Call(args, {"cluster.yaml": now[1]} if now else {}, {"cluster.yaml": now[0] if now else ""})
 
 
@@ -195,10 +247,10 @@ _BAD = {
     "loses": "This would lose access that it uses",
     "grants": "This would give a right that leads to more",
     "opens": "This would take away protection",
+    "undoes": "This takes back what somebody changed by hand",
 }
 _ALSO = {
     "fights": "Something else would undo this",
-    "undoes": "This takes back what somebody changed by hand",
     "reduces": "This gets smaller",
     "stops": "These pods stop",
     "ends": "This ends",
@@ -218,6 +270,44 @@ def _read_plan(d: Obj, code: int) -> Obj:
     return {
         "sentence": said,
         "items": items + also,
+        "unknown": gaps,
+        "notes": [*(d.get("notes") or []), *(d.get("limits") or [])],
+    }
+
+
+def _read_patch(d: Obj, code: int) -> Obj:
+    items = [
+        _item(
+            "high", f"{x.get('fixedImage') or x.get('image')} has the hole as well", "The new image does not close it"
+        )
+        if isinstance(x, dict)
+        else _item("high", str(x), "The new image does not close it")
+        for x in d.get("stillAffected") or []
+    ]
+    gaps = [str(x) for x in d.get("notDetermined") or []]
+    fine = 0
+    for w in d.get("workloads") or []:
+        who = str(w.get("workload"))
+        items += [
+            _item("high", str(b), "This goes wrong while the new image rolls out", who) for b in w.get("breaks") or []
+        ]
+        gaps += [f"{who}: {x}" for x in w.get("notDetermined") or []]
+        if w.get("managedBy"):
+            items.append(_item("info", f"{w['managedBy']} sets {who} back", "Change the image in its repository", who))
+        fine += w.get("verdict") == ALLOW
+    n = len(d.get("workloads") or [])
+    steps = [str(c) for k in ("commands", "commandsWithAGap") for c in d.get(k) or []]
+    if steps:
+        items.append(_item("info", "The commands, in the order that risks the least", "", "", " ; ".join(steps)))
+    said = {
+        0: f"The fix rolls out. {_count(n, 'workload gets', 'workloads get')} it, and nothing stops meanwhile."
+        if n
+        else "Nothing here runs that image.",
+        1: f"Do not roll this fix out yet. {fine} of {_count(n, 'workload gets', 'workloads get')} through.",
+    }
+    return {
+        "sentence": said.get(code, "I cannot tell you that the fix gets through."),
+        "items": items,
         "unknown": gaps,
         "notes": [*(d.get("notes") or []), *(d.get("limits") or [])],
     }
@@ -257,6 +347,9 @@ def _flat(x: Obj) -> str:
     return ", ".join(f"{k} {', '.join(map(str, v)) if isinstance(v, list) else v}" for k, v in x.items() if v)
 
 
+_NO_SCHEMA = re.compile(r"No bundled schema for (\S+ \S+) \(([^)]+)\)")
+
+
 def _read_audit(d: Obj, code: int) -> Obj:
     items = []
     for f in d.get("findings") or []:
@@ -278,13 +371,19 @@ def _read_audit(d: Obj, code: int) -> Obj:
         else str(x)
         for x in d.get("notAudited") or []
     ]
+    gaps += [
+        f"{m[2]}: no rule reads this kind ({m[1]})"
+        for x in d.get("assumptions") or []
+        if (m := _NO_SCHEMA.match(str(x)))
+    ]
     if bad:
         verdict, said = DENY, f"Fix {_count(bad, 'serious problem', 'serious problems')} before you deploy this."
     elif gaps or code not in (0, 1) or not d.get("resources"):
         verdict, said = OPEN, "I cannot tell you that this file is fine: not all of it could be checked."
         gaps = gaps or ["the file holds nothing that the rules read"]
     else:
-        verdict, said = ALLOW, "No serious problem in this file."
+        few = f" {_count(len(items), 'smaller one is', 'smaller ones are')} below." if items else ""
+        verdict, said = ALLOW, f"I found no serious problem in this file.{few}"
     return {
         "verdict": verdict,
         "sentence": said,
@@ -317,7 +416,7 @@ def _read_early(d: Obj, code: int) -> Obj:
         )
     s = d.get("summary") or {}
     said = {
-        0: f"None of the {s.get('records', 0)} newest records touches this image.",
+        0: f"None of the {s.get('records', 0)} records published since yesterday touches this image.",
         1: f"{_count(int(s.get('affected') or 0), 'new hole touches', 'new holes touch')} this image.",
     }
     ages = [f"{f['name']}: fetched {f['ageMinutes']} minutes ago" for f in d.get("lists") or []]
@@ -445,14 +544,14 @@ CHECKS: dict[str, Check] = {
                 _SAVED,
                 _NOW,
                 _WHOLE,
-                Field("namespace", "Namespace", "text", "Only when the file does not say"),
+                Field("namespace", "Namespace", "text", "Only when your file does not name one"),
             ),
             _change,
             _read_plan,
         ),
         Check(
             "file",
-            "Is this file safe to deploy?",
+            "What is wrong with this file?",
             "I look for passwords in plain text, containers that may do too much and what makes an outage likely.",
             "Check the file",
             (
@@ -495,6 +594,22 @@ CHECKS: dict[str, Check] = {
             ),
             _cve,
             _read_early,
+        ),
+        Check(
+            "fix",
+            "Will a security fix break anything?",
+            "You have a new image that closes a hole. I tell you what stops meanwhile, and the order to do it in.",
+            "Try the fix",
+            (
+                Field("cve", "The security hole", "text", "Its number, such as CVE-2026-1234", True),
+                Field("old", "The image that runs now", "text", "As it stands in the workload", True),
+                Field("new", "The image that closes it", "text", "", True),
+                _SAVED,
+                _NOW,
+                _WHOLE,
+            ),
+            _fix,
+            _read_patch,
         ),
         Check(
             "error",
@@ -585,9 +700,10 @@ def without(value: Any, hidden: set[str]) -> Any:
     return value
 
 
-def key_of(check: Check, call: Call) -> str:
-    """The same question on the same bytes, with the same version: worked out here and never taken from a client."""
-    h = hashlib.sha256(f"{__version__}\0{check.id}\0{json.dumps(call.args)}".encode())
+def key_of(check: Check, call: Call, who: str) -> str:
+    """The same question of the same person on the same bytes, with the same version: worked out here and never taken
+    from a client. Without the person in it, the age of an answer would tell what somebody else asked."""
+    h = hashlib.sha256(f"{__version__}\0{who}\0{check.id}\0{json.dumps(call.args)}".encode())
     for name in sorted(call.files):
         h.update(f"\0{name}\0{hashlib.sha256(call.files[name]).hexdigest()}".encode())
     return h.hexdigest()
@@ -599,6 +715,7 @@ def ask(
     fields: Mapping[str, str],
     files: Mapping[str, tuple[str, bytes]],
     *,
+    who: str = "",
     fresh: bool = False,
 ) -> Obj:
     """The answer, from the kept ones when the very same was asked within the hour and ``fresh`` is not set."""
@@ -611,23 +728,43 @@ def ask(
             raise Asked("that saved cluster is not there any more")
         call.cluster = held
         call.files["cluster.yaml"] = bytes(held["body"])
-        if held["whole"] and check.id in ("change", "upgrade"):
-            call.args.insert(3, "--complete")
-    key = key_of(check, call)
+        if held["whole"] and check.id in ("change", "upgrade", "fix"):
+            call.args.insert(call.args.index("cluster.yaml") + 1, "--complete")
+    short = _not_whole(call)
+    key = key_of(check, call, who)
     kept = None if fresh else store.cached(key)
     if kept is not None:
         answer, made = kept
     else:
         answer, made = _run(store, check, call), store.clock()
         store.cache(key, answer)
+    if short:
+        answer = {**answer, "unknown": [*answer["unknown"], f"I did not take your export for everything: {short}"]}
     answer = _aged(store, answer, call)
     return {
         **answer,
         "fromCache": kept is not None,
         "workedOutAt": made,
         "given": [f"{call.shown.get(n) or n}" for n in call.files if n != "cluster.yaml" or not call.cluster]
-        + ([f"the saved cluster {call.cluster['name']}"] if call.cluster else []),
+        + ([f"the cluster {call.cluster['name']} as {call.cluster['by']} saved it"] if call.cluster else []),
     }
+
+
+def _not_whole(call: Call) -> str:
+    """Somebody ticked that the export holds everything. Where the export itself says that it does not, it is not
+    believed: what is missing would be taken as not there, and the answer would be a false all-clear."""
+    if call.cluster is not None or "--complete" not in call.args:
+        return ""
+    from kube_noob.yamlio import load_documents
+
+    try:
+        docs = [d.data for d in load_documents(call.files["cluster.yaml"].decode("utf-8", "replace"))]
+    except (KubeNoobError, ValueError, RecursionError):
+        return ""  # the command line says what is wrong with it
+    short = scrub.partial(docs)
+    if short:
+        call.args.remove("--complete")
+    return short
 
 
 def _run(store: Store, check: Check, call: Call) -> Obj:
@@ -653,7 +790,7 @@ def _run(store: Store, check: Check, call: Call) -> Obj:
         "question": check.id,
         "title": check.title,
         **read,
-        "safe": SAFE[read["verdict"]],
+        "safe": None if check.id in LOOKS and read["verdict"] == ALLOW else SAFE[read["verdict"]],
         "version": __version__,
         "exitCode": got.code,
         "command": "kube-noob " + shlex.join(call.args),

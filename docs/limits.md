@@ -32,7 +32,18 @@ A clean audit is evidence about the first row. It is not evidence about the four
   than seven days ago makes nothing safe.
 - It keeps answers, names of files and what was found in them. Values of Secrets and of settings with a telling name are
   taken out, so a password in a setting called `X` can still be in an answer if a command printed it.
-- Everybody who can sign in can use every saved cluster, and may save and remove them. Answers are for who asked only.
+- A saved cluster is the same: values of Secrets and ConfigMaps, logins in addresses, and settings and arguments whose
+  name says password, token, key or the like are taken out. A password under another name stays. Where a setting with such
+  a name held the bare name of a Service, `plan` does not see that the workload needs it.
+- Everybody who can sign in can use every saved cluster. Only who saved it, or an admin, replaces or removes it. Answers
+  are for who asked only.
+- "It holds everything" is believed unless the export itself says otherwise: no Namespace in it, objects of a namespace
+  that is not there, or fewer pods than a workload says it has. An export that lacks something else is not noticed.
+- For the questions that look for something (a file, a new hole, a capture, a log), an allow means that nothing was
+  found in what was given. The page says "Nothing found" and not "Safe", and `safe` is `null`.
+- Thirty wrong passwords from one address make that address wait for five minutes, so people behind one address can hold
+  each other up. Behind a proxy the address is the last one in `X-Forwarded-For`: a proxy that does not write it makes
+  everybody one address.
 - It has users of its own. There is no single sign-on and no second factor: put it behind something that has both when
   more than a few people use it.
 - It is one process on one machine, and works out two questions at once.

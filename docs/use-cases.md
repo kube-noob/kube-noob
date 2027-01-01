@@ -4423,14 +4423,14 @@ kube-noob portal
 ```
 
 It prints an address and a code. Open the address, make the first account with the code, and ask: will this change break
-anything, is this file safe to deploy, will an upgrade of the machines get through, does a new security hole touch my
-image, what does this error mean. "Try it with an example" shows an answer without a file of your own.
+anything, will a security fix break anything, what is wrong with this file, will an upgrade of the machines get through,
+does a new security hole touch my image, what does this error mean. "Try it with an example" shows an answer without a file of your own.
 
-- The answer is one of Safe, Stop or Not known, with the reasons, what could not be checked and the same command for the
+- The answer is one of Safe, Stop or Not known (or Nothing found, where it looked for something), with the reasons, what could not be checked and the same command for the
   terminal. Not known is never shown as fine, in no format.
 - Each answer is saved as a report (HTML), CSV, JSON or text.
-- Save a cluster once, from the command on the page, and every question can use it. Values of Secrets and ConfigMaps are
-  thrown away before it is saved. After seven days it makes nothing safe any more.
+- Save a cluster once, from the command on the page, and every question can use it. Only you and an admin can
+  replace it. Values of Secrets and ConfigMaps, and passwords whose name says so, are taken out before it is saved. After seven days it makes nothing safe any more.
 - The same question on the same files within an hour gets the kept answer, and says so. "Work it out again" skips it.
 - For scripts, make a token on the page Tokens and API. `/api/v1` is described in
   [api/portal-openapi.json](api/portal-openapi.json):
@@ -4440,7 +4440,7 @@ curl -H "Authorization: Bearer $KUBE_NOOB_TOKEN" -F do=apply -F change=@change.y
   'http://localhost:8088/api/v1/questions/change?format=csv'
 ```
 
-`safe` in the JSON is `true` only for an allow and `null` when nobody could tell. The header `X-Kube-Noob-Verdict` says it
+`safe` in the JSON is `true` only when a change, a fix or an upgrade gets an allow, and `null` when nobody could tell. The header `X-Kube-Noob-Verdict` says it
 in every format.
 
 Without HTTPS it serves this machine only. For others, give a certificate and the name that people open it by:
