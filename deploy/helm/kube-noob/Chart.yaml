@@ -45,6 +45,7 @@ annotations:
     - "`kube-noob rhacs check` asks RHACS's deploy-time policies about manifests, without Central (G691)."
     - "`kube-noob vuln verdict` says whether a change of image is allowed, and an empty scan is not an allow (G690)."
     - "`vuln report` called some Red Hat builds affected that have the fix."
+    - "The sample exception list in the documentation expires at the end of 2027."
   artifacthub.io/containsSecurityUpdates: "false"
   artifacthub.io/images: |
     - name: kube-noob
