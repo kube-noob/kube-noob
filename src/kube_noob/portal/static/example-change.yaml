@@ -1,0 +1,18 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: payments-db
+  namespace: shop
+spec:
+  podSelector:
+    matchLabels:
+      app: payments-db
+  policyTypes:
+  - Ingress
+  ingress:
+  - from:
+    - podSelector:
+        matchLabels:
+          app: reports
+    ports:
+    - port: 5432

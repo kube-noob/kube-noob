@@ -286,12 +286,14 @@ Every call that starts a program in the shipped package (`src/kube_noob`, the co
 | `kube_noob/debug/backends.py` | `KubectlBackend._run` | `subprocess.run` | `[self.binary, *args, '--request-timeout', f'{int(self.timeout)}s'] + ['--context', self.context]` |
 | `kube_noob/generate/helm_render.py` | `render_chart` | `subprocess.run` | `[helm, 'template', release, str(chart), '--namespace', namespace] + ['--kube-version', kube_version] + ['--values', vf] + [flag, value]` |
 | `kube_noob/hook_spawn.py` | `run_spawned` | `subprocess.Popen` | `[sys.executable, '-I', '-B', '-c', _CHILD, package_parent]` |
+| `kube_noob/portal/runner.py` | `run` | `subprocess.Popen` | `[sys.executable, '-m', 'kube_noob.portal.child', *limits, '--format', form, *args]` |
 | `kube_noob/sources/advisories.py` | `from_archive` | `subprocess.Popen` | `['zstd', '-dc', '--', str(path)]` |
 | `kube_noob/sources/git_ingest.py` | `_git` | `subprocess.run` | `[git, *args]` |
 
 - `kube_noob/debug/backends.py` runs `kubectl`, `oc`
 - `kube_noob/generate/helm_render.py` runs `helm`
 - `kube_noob/hook_spawn.py` runs `python`
+- `kube_noob/portal/runner.py` runs `python`
 - `kube_noob/sources/advisories.py` runs `zstd`
 - `kube_noob/sources/git_ingest.py` runs `git`
 
@@ -445,6 +447,16 @@ Where it is applied (found in the code):
 - `kube_noob/mustgather/report.py` `case_draft` calls `sanitize.visible_lines`
 - `kube_noob/mustgather/report.py` `markdown` calls `sanitize.visible_lines`
 - `kube_noob/operators.py` `_package_property` calls `sanitize.loads_bounded`
+- `kube_noob/portal/app.py` `Portal._inputs` calls `sanitize.loads_bounded`
+- `kube_noob/portal/app.py` `_label` calls `sanitize.one_line`
+- `kube_noob/portal/checks.py` `_cell` calls `sanitize.visible`
+- `kube_noob/portal/checks.py` `_run` calls `sanitize.loads_bounded`
+- `kube_noob/portal/pages.py` `esc` calls `sanitize.visible_lines`
+- `kube_noob/portal/scrub.py` `_notes` calls `sanitize.loads_bounded`
+- `kube_noob/portal/store.py` `Store.add_token` calls `sanitize.has_invisible`
+- `kube_noob/portal/store.py` `Store.add_user` calls `sanitize.has_invisible`
+- `kube_noob/portal/store.py` `Store.save_cluster` calls `sanitize.has_invisible`
+- `kube_noob/portal/store.py` `_held` calls `sanitize.loads_bounded`
 - `kube_noob/proof.py` `Book._head` calls `sanitize.loads_bounded`
 - `kube_noob/proof.py` `Book._read` calls `sanitize.loads_bounded`
 - `kube_noob/proof.py` `Book.entries` calls `sanitize.loads_bounded`
@@ -476,6 +488,7 @@ Where it is applied (found in the code):
 - `kube_noob/sources/db_bundle.py` `build` calls `sanitize.loads_bounded`
 - `kube_noob/sources/jira.py` `insights_markdown` calls `sanitize.visible_lines`
 - `kube_noob/sources/jira.py` `load_state` calls `sanitize.loads_bounded`
+- `kube_noob/sources/live.py` `Live._kept` calls `sanitize.loads_bounded`
 - `kube_noob/ticket_changes.py` `sync_state` calls `sanitize.loads_bounded`
 - `kube_noob/tickets.py` `_clip` calls `sanitize.visible`
 - `kube_noob/tickets.py` `_ticket_shards` calls `sanitize.loads_bounded`

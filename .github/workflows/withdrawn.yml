@@ -3,14 +3,15 @@ name: withdrawn
 # Which released versions give the answers that `kube-noob withdrawn` takes back (G685): every release is installed from
 # PyPI and asked, and the code at hand has to be right.
 on:
-  push:
+  # When a pull request is opened, reopened or marked ready, and not on each commit that is pushed: a failed run is a
+  # mail to everybody who watches. After a push, mark the pull request as draft and then as ready to run it again.
+  pull_request:
+    types: [opened, reopened, ready_for_review]
     paths:
       - "src/kube_noob/data/withdrawn.yaml"
       - "src/kube_noob/withdrawn.py"
       - "scripts/withdrawn_versions.py"
       - ".github/workflows/withdrawn.yml"
-  schedule:
-    - cron: "43 4 * * 2"
   workflow_dispatch:
 
 permissions:

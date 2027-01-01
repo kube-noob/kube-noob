@@ -17,6 +17,7 @@
   "rhacs_report.py": 2,
   "sources/corpus.py": 1,
   "sources/jira.py": 1,
+  "starts.py": 1,
   "verify_scope.py": 2,
   "vuln/layers.py": 4
 }

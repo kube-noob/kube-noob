@@ -2186,6 +2186,45 @@ def _vuln_act(a: argparse.Namespace, fmt: str) -> int:
     return act.exit_code(told)
 
 
+def _portal(a: argparse.Namespace) -> int:
+    """`kube-noob portal` (G721)."""
+    import getpass
+
+    from kube_noob.portal import app
+    from kube_noob.portal.store import Store, StoreError
+
+    if bool(a.tls_cert) != bool(a.tls_key):
+        raise ConfigError("--tls-cert and --tls-key go together")
+    base = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local" / "share")
+    folder = Path(a.data) if a.data else Path(base) / "kube-noob" / "portal"
+    try:
+        store = Store(folder)
+        if a.reset_password is not None:
+            user = store.user(a.reset_password)
+            if user is None:
+                raise StoreError(f"there is no user {a.reset_password[:64]!r}")
+            store.set_password(user.id, getpass.getpass(f"New password for {user.name}: "))
+            store.note("the command line", f"set a new password for {user.name}")
+            print(f"{user.name} has a new password, and is signed out everywhere.")
+            return 0
+        app.serve(store, host=a.host, port=a.port, names=a.name, cert=a.tls_cert, key=a.tls_key, proxy=a.behind_proxy)
+    except (StoreError, OSError) as exc:
+        raise ConfigError(str(exc)) from exc
+    return 0
+
+
+def _live_lists(a: argparse.Namespace) -> tuple[list[Path], list[dict[str, Any]], Any]:
+    """The lists of `vuln early --live`: the records, what was fetched and when, and CISA's catalogue (G720)."""
+    from kube_noob.sources import live
+    from kube_noob.vuln import kev
+
+    with live.client(_settings(a)) as http:
+        lists = live.Live(http)
+        changed = lists.changed(a.fresh)
+        used = lists.exploited(a.fresh)
+    return [f.path for f in changed], [f.told(lists.now) for f in (*changed, used)], kev.load(used.path)
+
+
 def _vuln_early(a: argparse.Namespace, found: list[Any], fmt: str) -> int:
     """`kube-noob vuln early` (G696)."""
     from kube_noob import running as running_
@@ -2198,6 +2237,10 @@ def _vuln_early(a: argparse.Namespace, found: list[Any], fmt: str) -> int:
         raise ConfigError("only one input can come from stdin")
     if not (a.report or a.image or a.running):
         raise ConfigError("give an image: its report or SBOM (-r), the image itself (--image), or the pods (--running)")
+    if a.live == bool(a.cve_list):
+        raise ConfigError("give the records (--cve-list), or have them fetched (--live), and not both")
+    if a.fresh and not a.live:
+        raise ConfigError("--fresh goes with --live")
     after = None
     if a.published_since:
         day = a.published_since if len(a.published_since) > 10 else f"{a.published_since}T00:00:00Z"
@@ -2216,9 +2259,14 @@ def _vuln_early(a: argparse.Namespace, found: list[Any], fmt: str) -> int:
         euvd = early.euvd_ids(_read(a.euvd).splitlines()) if a.euvd else None
         if euvd is not None and not euvd:
             raise ConfigError(f"{a.euvd}: no line has a CVE id and an EUVD id")
-        told = early.report(
-            read, [Path(p) for p in a.cve_list], after, programs=programs, running=running, euvd=euvd, ledger=ledger
-        )
+        lists = [Path(p) for p in a.cve_list]
+        feeds: list[Any] = []
+        exploited = None
+        if a.live:
+            lists, feeds, exploited = _live_lists(a)
+        told = early.report(read, lists, after, programs=programs, running=running, euvd=euvd, ledger=ledger)
+        if exploited is not None:
+            early.hold_to_kev(told, exploited, feeds)
         if ledger is not None:
             ledger.save(Path(a.ledger))
     except (early.EarlyError, LedgerError, LayoutError, scan.ScanError, OSError) as exc:
@@ -2438,6 +2486,19 @@ def _vuln_cmd(a: argparse.Namespace, s: Settings, fmt: str) -> int:
             return _vuln_layers(a, fmt)
         if a.vuln_cmd == "act":
             return _vuln_act(a, fmt)
+        if a.vuln_cmd == "patch":
+            from kube_noob.vuln import patch
+
+            if [*a.report, *a.file].count("-") > 1:
+                raise ConfigError("only one input can come from stdin")
+            try:
+                with _whole_cluster("vuln patch"):
+                    exported = "\n---\n".join(text for _, text in _yaml_files(a.file))
+                    fix = patch.report(a.id.upper(), a.to, exported, a.complete, parse_reports(a.report))
+            except patch.PatchError as exc:
+                raise ConfigError(str(exc)) from exc
+            _tprint(patch.text(fix)) if a.format == "text" else _emit(fix, fmt)
+            return patch.exit_code(fix)
         if a.vuln_cmd == "rebuild":
             from kube_noob.vuln import layers, rebuild
 
@@ -3261,7 +3322,7 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         "restart, drain, helm uninstall, create quota) and "
         "says what it does to what is running: the pods that stop, the Services left with no ready endpoint, the "
         "routes that then go nowhere, the volumes whose data is deleted, the disruption budgets that block a drain, "
-        "the new pods a ResourceQuota refuses. "
+        "the new pods a ResourceQuota refuses, no node takes or that name something which is not there. "
         "The command is never run, nothing is changed and Secrets are never read. With --cluster-enabled the objects "
         "come from the context the command itself names, read-only; with -f from files you exported. Exit codes: 0 "
         "allow (everything it needed was read and nothing running loses its last pod, endpoint or volume), 1 deny "
@@ -4099,8 +4160,9 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         "single files) to the packages of your images, from scanner reports or SBOMs. Says which CVE affects a package "
         "and is not in the scanner's report yet, who rated it, whether it is used in attacks and which version has the "
         "fix. A record that only names a product is matched by that name and listed to check. Also lists what the "
-        "scanner has without a severity and what was withdrawn. Offline: you fetch the archive. Exit 0 none, 1 an "
-        "image is affected, 5 there is something to check or that could not be read. Example: kube-noob vuln early -r "
+        "scanner has without a severity and what was withdrawn. Offline: you fetch the archive, or --live does. Exit "
+        "0 none, 1 an image is affected, 5 there is something to check or that could not be read. Example: kube-noob "
+        "vuln early -r "
         "app.cdx.json --cve-list 2026-12-31_delta_CVEs_at_0500Z.zip --format text",
     )
     ve.add_argument(
@@ -4120,8 +4182,13 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
     )  # fmt: skip
     ve.add_argument("--euvd", default=None, help="ENISA's list of EUVD and CVE ids, to name both")
     ve.add_argument(
-        "--cve-list", action="append", required=True, help="records of the CVE List: a .zip, folder or file; repeat"
+        "--cve-list", action="append", default=[], help="records of the CVE List: a .zip, folder or file; repeat"
     )
+    ve.add_argument(
+        "--live", action="store_true", help="fetch what the CVE List changed yesterday and today, and CISA's list of "
+        "holes used in attacks, from GitHub. Kept for an hour. Nothing about your images is sent",
+    )  # fmt: skip
+    ve.add_argument("--fresh", action="store_true", help="with --live: fetch again, whatever is kept")
     ve.add_argument(
         "--published-since", default=None, help="leave out CVEs published before this day or time (2026-12-20)"
     )
@@ -4158,6 +4225,36 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
     va.add_argument("--grace", type=int, default=0, help="days for the images that run now, before they are refused")
     va.add_argument("--deny", action="store_true", help="the policy refuses, instead of a warning")
     va.add_argument("-o", "--output", default=None, help="the folder to write the rules to")
+    vp = vu_sub.add_parser(
+        "patch",
+        help="What rolling out the image that closes a hole breaks now, workload by workload, and the commands",
+        description="Finds each workload that runs the image and asks it what `kube-noob plan 'kubectl set image'` "
+        "asks: whether its rollout gets through the quotas, nodes and budgets there are, and which Services go dark "
+        "meanwhile. Gives the commands in the order that risks the least. Whether the new image itself starts is not "
+        "seen. Runs nothing. Exit codes: 0 every rollout gets through (or, with --complete, nothing runs the image), 1 "
+        "one does not, something goes dark or the new image has the hole as well, 2 a usage error, 5 not determined. "
+        "Example: kube-noob vuln patch CVE-2026-1234 --to registry.example.com/web:1.4=registry.example.com/web:1.5 "
+        "-f export.yaml --complete --format text",
+    )
+    vp.add_argument("id", metavar="CVE", help="the hole, such as CVE-2026-1234")
+    vp.add_argument(
+        "--to", action="append", default=[], metavar="IMAGE=FIXED", help="the image and the one that closes it; repeat"
+    )
+    vp.add_argument(
+        "-f", "--file", action="append", required=True, help="exported objects: a file, a directory or '-'; repeat"
+    )
+    vp.add_argument(
+        "-r",
+        "--report",
+        action="append",
+        default=[],
+        help="a scanner's report of the image or of the fixed one. With both, --to can be left out; repeat",
+    )
+    vp.add_argument(
+        "--complete",
+        action="store_true",
+        help="the files hold every object of every namespace, so what they lack is not there",
+    )
     vt = vu_sub.add_parser(
         "threat",
         help="STRIDE threat model of the applications in manifests",
@@ -6878,6 +6975,29 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
     sv.add_argument("--allow-unauthenticated", action="store_true")
     sv.add_argument("--watch", action="store_true", help="also run the incident watch (watch.enabled)")
 
+    po = sub.add_parser(
+        "portal",
+        help="The same answers in a browser, with sign-in, tokens and a versioned API, on your own machine",
+        description="Serves a web page where somebody who does not use a terminal asks whether a change breaks "
+        "anything, whether a file is safe, and five more questions, and /api/v1 with tokens for scripts. Answers are "
+        "saved as text, CSV, JSON or a report. It runs kube-noob on the files it is given, holds no cluster credential "
+        "and "
+        "applies nothing. The first start prints a code for making the first account. Without HTTPS it serves this "
+        "machine only. "
+        "Examples: kube-noob portal; kube-noob portal --host 0.0.0.0 --name portal.example.com --tls-cert tls.crt "
+        "--tls-key tls.key; kube-noob portal --reset-password anna",
+    )
+    po.add_argument("--data", default=None, help="the folder for its data (default: under ~/.local/share/kube-noob)")
+    po.add_argument("--host", default="127.0.0.1", help="address to listen on (default: this machine only)")
+    po.add_argument("--port", type=int, default=8088)
+    po.add_argument(
+        "--name", action="append", default=[], help="a name that people open it by; repeat. No other is served"
+    )
+    po.add_argument("--tls-cert", default=None)
+    po.add_argument("--tls-key", default=None)
+    po.add_argument("--behind-proxy", action="store_true", help="something in front of it does HTTPS")
+    po.add_argument("--reset-password", metavar="NAME", default=None, help="ask for a new password for NAME, and stop")
+
     c = sub.add_parser("corpus", help="Build / inspect the local corpus (network: maintainers & CI)")
     csub = c.add_subparsers(dest="corpus_cmd", required=True)
     _patch(csub, common)
@@ -7155,7 +7275,7 @@ class _VisibleStream:
 
 #: Servers whose stdout is a protocol stream or a server log, not an answer: their streams are left alone, and
 #: each message is made safe where it is built. `watch` prints text views, so it is wrapped (G279, third review).
-_UNWRAPPED = {("serve",), ("mcp",), ("admission", "serve")}
+_UNWRAPPED = {("serve",), ("portal",), ("mcp",), ("admission", "serve")}
 
 
 def _is_server(a: argparse.Namespace) -> bool:
@@ -8047,6 +8167,9 @@ def _dispatch(a: argparse.Namespace, s: Settings) -> int:
             raise ConfigError(str(exc)) from exc
         build_server(s, profiles=profiles).run("stdio")
         return 0
+
+    if a.cmd == "portal":
+        return _portal(a)
 
     if a.cmd == "serve":
         import uvicorn

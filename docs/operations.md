@@ -73,7 +73,7 @@ A finding whose shape is neither of those is a real leak: fix the anonymiser, do
      `scripts/risk_baseline.json`
 3. Verify locally: `scripts/check.sh` (plugin copy, lint, types, tests, self-test).
 4. Bump and changelog: `python scripts/bump_version.py <next> "<one-line reason>"`.
-5. Commit, push, and wait for CI to pass on `main`.
+5. Commit, open a pull request, and merge it when its checks are green. CI does not run again on `main`.
 6. Tag and push: `git tag v<next> && git push origin v<next>`. The release workflow publishes to PyPI (trusted
    publishing), pushes the signed multi-arch image and the signed OCI Helm chart to GHCR, publishes to the MCP
    Registry and creates the GitHub release with the chart `.tgz` and demo GIFs.
@@ -190,7 +190,7 @@ requires is on PyPI, pressing **Check for new commits** first.
 ## After a release: the answers that are taken back (G685)
 
 `src/kube_noob/data/withdrawn.yaml` says which releases gave which wrong answers, and it can only be measured when a release
-is on PyPI. After each one, run `python scripts/withdrawn_versions.py --write` and commit the list. Until then the weekly
+is on PyPI. After each one, run `python scripts/withdrawn_versions.py --write` and commit the list. Until then the `withdrawn`
 `withdrawn` workflow is red and says so. A release knows itself without it: the tests held it to the right answers.
 
 When an answer that passed what it should not have is fixed, add its case to the list in the same pull request, with

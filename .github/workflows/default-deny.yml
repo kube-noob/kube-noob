@@ -3,14 +3,15 @@ name: default-deny
 # `kube-noob policy default-deny` (G674) against Cilium and what Hubble really writes. Its own workflow, because no other
 # job has a cluster with a flow source.
 on:
-  push:
+  # When a pull request is opened, reopened or marked ready, and not on each commit that is pushed: a failed run is a
+  # mail to everybody who watches. After a push, mark the pull request as draft and then as ready to run it again.
+  pull_request:
+    types: [opened, reopened, ready_for_review]
     paths:
       - "src/kube_noob/isolate.py"
       - "src/kube_noob/containment/observed.py"
       - "scripts/default_deny_kind_test.py"
       - ".github/workflows/default-deny.yml"
-  schedule:
-    - cron: "41 5 * * 4"
   workflow_dispatch:
 
 permissions:

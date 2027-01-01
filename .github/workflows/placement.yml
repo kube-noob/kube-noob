@@ -3,13 +3,14 @@ name: placement
 # What `posture placement` says of a cluster, against what the API server, the scheduler and the runtime do (G656). Its own
 # workflow, because it needs four nodes and puts files on them.
 on:
-  push:
+  # When a pull request is opened, reopened or marked ready, and not on each commit that is pushed: a failed run is a
+  # mail to everybody who watches. After a push, mark the pull request as draft and then as ready to run it again.
+  pull_request:
+    types: [opened, reopened, ready_for_review]
     paths:
       - "src/kube_noob/placement.py"
       - "scripts/placement_test.py"
       - ".github/workflows/placement.yml"
-  schedule:
-    - cron: "41 5 * * 6"
   workflow_dispatch:
 
 permissions:

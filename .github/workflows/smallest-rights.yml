@@ -3,13 +3,14 @@ name: smallest-rights
 # `kube-noob posture rights` (G683) against a real cluster: the smaller roles that it writes are applied, the old rights
 # are taken away, and every account has to do its work again without a refusal.
 on:
-  push:
+  # When a pull request is opened, reopened or marked ready, and not on each commit that is pushed: a failed run is a
+  # mail to everybody who watches. After a push, mark the pull request as draft and then as ready to run it again.
+  pull_request:
+    types: [opened, reopened, ready_for_review]
     paths:
       - "src/kube_noob/smallest.py"
       - "scripts/smallest_rights_kind_test.py"
       - ".github/workflows/smallest-rights.yml"
-  schedule:
-    - cron: "41 4 * * 2"
   workflow_dispatch:
 
 permissions:

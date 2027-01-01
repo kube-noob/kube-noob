@@ -1,5 +1,10 @@
 {
   "_comment": "Scripts for the animated videos (demos/ai-video-prompts.md, rendered without a video model). 'vo' is spoken by the Kokoro voice (../audio_kit.py); 'say' overrides it for pronunciation. Numbers are never typed: {name} is filled from the code and a terminal line '@name' is a recording made when the video is built (../facts.py); the sidecar's come from the transcript recorded on a kind cluster in CI. Checked against videos.schema.json before rendering. The end card (tagline, platforms, surfaces, kube-noob.com) comes from docs/brand/tokens.json.",
+  "films": {
+    "runtime": {
+      "title": "Every light was green"
+    }
+  },
   "videos": {
     "teaser": {
       "title": "kube-noob: no AI inside",
@@ -613,115 +618,6 @@
             "uv tool install kube-noob",
             "kube-noob posture contain -f ./manifests --sensor-events ./exports"
           ]
-        },
-        {
-          "kind": "end",
-          "min": 4.5
-        }
-      ]
-    },
-    "runtime": {
-      "title": "kube-noob: one break-in, and what the evidence says",
-      "cta": "uv tool install kube-noob",
-      "scenes": [
-        {
-          "kind": "alarm",
-          "min": 9,
-          "caption": "Somebody is inside the web shop.",
-          "captionPos": "top",
-          "term": [
-            "@runtime:attack"
-          ],
-          "vo": "This is a small web shop, running in a container. One of its pages has a hole in it. And right now, somebody who doesn't work here is typing commands inside.",
-          "pace": 0.95,
-          "say": "This is a small web shop, running in a container. One of its pages has a hole in it. // And right now, somebody who doesn't work here is typing commands inside."
-        },
-        {
-          "kind": "arrive",
-          "min": 6,
-          "caption": "So what happened?",
-          "vo": "We did this for real, on our own machine, and we kept the evidence. So let's work out what happened, one piece at a time.",
-          "pace": 1.0,
-          "say": "We did this for real, on our own machine, and we kept the evidence. // So let's work out what happened, one piece at a time."
-        },
-        {
-          "kind": "shell",
-          "min": 12,
-          "caption": "Somebody brought this file in.",
-          "term": [
-            "@runtime:programs"
-          ],
-          "vo": "Start with the programs. A small sensor writes down everything that starts. Most of it is boring. Then there's this: a file called sysupdate, in the temp folder. It wasn't there when the container began. Somebody brought it in.",
-          "say": "Start with the programs. A small sensor writes down everything that starts. Most of it is boring. // Then, there's this: a file called sis-update, in the temp folder. It wasn't there when the container began. // Somebody brought it in.",
-          "pace": 1.0
-        },
-        {
-          "kind": "wire",
-          "runtime": "wire",
-          "min": 18,
-          "caption": "The policy said no. The packets went through.",
-          "vo": "Next, the network. There's a policy in front of Redis, and it's clear: only the API gets in. So on paper, this connection is blocked. Now look at the packets. It went straight through. The policy was there, but nothing was enforcing it. And the Redis password went by in plain text. You're told that it did. You're never shown the password.",
-          "say": "Next, the network. There's a policy in front of Reddis, and it's clear: only the A P I gets in. So on paper, this connection is blocked. // Now, look at the packets. // It went straight through. The policy was there, but nothing was enforcing it. // And the Reddis password went by in plain text. You're told that it did. You're never shown the password.",
-          "pace": 1.0
-        },
-        {
-          "kind": "shell",
-          "min": 10,
-          "caption": "No file. Still found.",
-          "term": [
-            "@runtime:memory"
-          ],
-          "vo": "Then, memory. By now the tool has started itself again, this time without a file, so there's nothing on disk to scan. It still stands out, because the question is a simple one. Which file did this program come from? None.",
-          "pace": 0.98,
-          "say": "Then, memory. By now the tool has started itself again, this time without a file, so there's nothing on disk to scan. It still stands out, because the question is a simple one. Which file did this program come from? // None."
-        },
-        {
-          "kind": "tally",
-          "runtime": "tally",
-          "min": 16,
-          "caption": "What happened, and what nobody looked at.",
-          "vo": "Now hold all of that against the threat model. {runtime.threats} things that could go wrong. {runtime.happened} of them happened. {runtime.contradicted} went past a control that looked fine on paper. And {runtime.unseen} were never looked at by anyone. That last number is easy to leave out. We put it on the screen.",
-          "say": "Now, hold all of that against the threat model. {runtime.threats:words} things that could go wrong. // {runtime.happened:words} of them happened. // {runtime.contradicted:words} went past a control that looked fine on paper. // And {runtime.unseen:words} were never looked at, by anyone. // That last number is easy to leave out. We put it on the screen.",
-          "pace": 0.97
-        },
-        {
-          "kind": "shell",
-          "min": 11,
-          "caption": "Same attack. This time, no.",
-          "term": [
-            "@runtime:blocked"
-          ],
-          "vo": "So let's try that again, with blocking switched on for this one namespace. Same hole. Same file. Same command. And this time, the kernel says no. The web page still answers. The intruder's program never starts.",
-          "pace": 1.02,
-          "say": "So let's try that again, with blocking switched on for this one namespace. Same hole. Same file. Same command. // And this time, the kernel says no. // The web page still answers. The intruder's program never starts."
-        },
-        {
-          "kind": "explain",
-          "min": 11,
-          "caption": "Know where it stops.",
-          "vo": "It has limits, and you should know them. It sees programs start, not every file they touch. It can't read encrypted traffic. And blocking hasn't been tried on a full cluster yet. So run it beside what you already have.",
-          "answer": [
-            "What it does not do yet:",
-            "It sees programs start, and not each file they open",
-            "It does not open encrypted traffic",
-            "Blocking was tried on one machine, not on a cluster"
-          ],
-          "limits": true,
-          "pace": 0.98,
-          "say": "It has limits, and you should know them. It sees programs start, not every file they touch. It can't read encrypted traffic. And blocking hasn't been tried on a full cluster yet. // So run it beside what you already have."
-        },
-        {
-          "kind": "cta",
-          "min": 7,
-          "caption": "Try it on something you own",
-          "captionPos": "lower",
-          "vo": "It's free, it's open source, and it runs on your own machine. Try it on something you own. Get it at kube-noob dot com.",
-          "say": "It's free, it's open source, and it runs on your own machine. // Try it on something you own. Get it at kube noob dot com.",
-          "term": [
-            "uv tool install kube-noob",
-            "kube-noob posture packets capture.pcap -f manifests.yaml"
-          ],
-          "pace": 0.98
         },
         {
           "kind": "end",

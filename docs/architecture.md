@@ -267,6 +267,8 @@ predicate, so a gap can neither hide in a format nor read as a pass (G272, seven
   in containers choose their names and arguments, and root on the node can end it or write what it likes.
 - `vuln act` and `vuln rebuild` (CLI) read files and write rules; they apply nothing. `kube_noob.vuln.act` asks `early`,
   `layers` and `image_gate`, and `kube_noob.vuln.rebuild` compares two base images by their layers.
+- `vuln patch` (CLI) reads exported objects and reports, and runs nothing. It asks `kube_noob.impact` the same as `plan`
+  does for `kubectl set image`, one workload after another. A name that could not stand in a command as it is gets none.
 - `vuln early` (CLI) reads files only: records of the CVE List from an archive, a folder or single files, one after
   another and bounded in number and size. Trust boundary: whoever wrote the record; its text is shown on one line and
   decides nothing but the match.

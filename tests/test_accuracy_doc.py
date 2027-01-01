@@ -58,6 +58,8 @@ def test_every_case_ci_runs_is_one_the_page_can_name() -> None:
     assert _cases("crowd_kind_test.py", "CASES") == set(acc.CROWD)
     assert _cases("rehearse_kind_test.py", "CASES") == set(acc.REHEARSE)
     assert _cases("webhook_kind_test.py", "CASES", "STARTS") == set(acc.WEBHOOK)
+    assert _cases("edits_kind_test.py", "STARTS") == set(acc.START)
+    assert _cases("webhook_kind_test.py", "EDITS") == set(acc.HOOK)
 
 
 def test_only_result_lines_of_known_cases_are_read_from_a_log() -> None:

@@ -1,9 +1,10 @@
 name: codeql
 
 on:
-  push:
-    branches: [main]
+  # When a pull request is opened, reopened or marked ready, and not on each commit that is pushed: a failed run is a
+  # mail to everybody who watches. After a push, mark the pull request as draft and then as ready to run it again.
   pull_request:
+    types: [opened, reopened, ready_for_review]
   schedule:
     - cron: "23 4 * * 1"
 

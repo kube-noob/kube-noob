@@ -339,7 +339,7 @@ def test_watch_writes_through_the_boundary() -> None:
     from kube_noob import cli
 
     assert ("watch",) not in cli._UNWRAPPED
-    assert {("serve",), ("mcp",), ("admission", "serve")} == cli._UNWRAPPED
+    assert {("serve",), ("mcp",), ("admission", "serve"), ("portal",)} == cli._UNWRAPPED
 
 
 # ------------------------------------------------------------------------- 9: an unexpected error, one line

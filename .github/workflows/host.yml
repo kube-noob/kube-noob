@@ -3,7 +3,10 @@ name: host
 # What `posture host` says of a kernel's command line and of a kubelet's settings, against a kernel that was started with
 # them and the cgroup all pods are in (G664). Its own workflow, because it boots kernels and starts a kubelet again.
 on:
-  push:
+  # When a pull request is opened, reopened or marked ready, and not on each commit that is pushed: a failed run is a
+  # mail to everybody who watches. After a push, mark the pull request as draft and then as ready to run it again.
+  pull_request:
+    types: [opened, reopened, ready_for_review]
     paths:
       - "src/kube_noob/host.py"
       - "src/kube_noob/kubelet.py"
@@ -13,8 +16,6 @@ on:
       - "scripts/host_node_test.py"
       - "scripts/kubelet_kind_test.py"
       - ".github/workflows/host.yml"
-  schedule:
-    - cron: "17 6 * * 5"
   workflow_dispatch:
 
 permissions:

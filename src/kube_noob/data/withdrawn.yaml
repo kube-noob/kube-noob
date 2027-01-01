@@ -5,8 +5,174 @@
 # prints does: it is wrong where it fits `says`, and right where it fits `now`. `wrongIn` and `releases` are measured: scripts/withdrawn_versions.py --write
 # installs every release from PyPI and asks it. What no release got wrong has no place here.
 releases: [0.1.1, 0.2.0, 0.2.1, 0.2.2, 0.2.3, 0.3.0, 0.3.1, 0.4.0, 0.5.0, 0.6.0, 0.7.0, 0.7.1, 0.9.1, 0.9.2, 0.10.0,
-  0.11.0, 0.11.1, 0.12.0, 0.13.0, 0.14.0, 0.15.0, 0.16.0, 0.17.0]
+  0.11.0, 0.11.1, 0.12.0, 0.13.0, 0.14.0, 0.15.0, 0.16.0, 0.17.0, 0.18.0]
 entries:
+- id: plan-new-pods
+  title: '`plan` allowed a rollout whose new pods cannot start'
+  look: 'Look for rollouts that do not end: `kubectl get deploy -A` with fewer updated pods than wanted, and pods
+    in CreateContainerConfigError or Pending.'
+  fixed: G712
+  wrongIn:
+    plan: [0.18.0]
+  runs:
+  - [plan, -f, cluster.yaml, --complete, kubectl -n shop apply -f new.yaml]
+  files:
+    cluster.yaml: |
+      apiVersion: v1
+      kind: List
+      items:
+      - apiVersion: v1
+        kind: Namespace
+        metadata:
+          name: shop
+      - apiVersion: apps/v1
+        kind: Deployment
+        metadata:
+          name: reports
+          namespace: shop
+          uid: d-reports
+          generation: 1
+          labels: &id001
+            app: reports
+        spec:
+          replicas: 1
+          selector:
+            matchLabels: *id001
+          template:
+            metadata:
+              labels: *id001
+            spec:
+              containers:
+              - name: reports
+                image: registry.example.com/reports@sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1
+                env:
+                - name: DB
+                  value: payments-db:5432
+                ports:
+                - containerPort: 8080
+                readinessProbe:
+                  tcpSocket:
+                    port: 8080
+        status:
+          observedGeneration: 1
+          replicas: 1
+          readyReplicas: 1
+          availableReplicas: 1
+          updatedReplicas: 1
+      - apiVersion: apps/v1
+        kind: ReplicaSet
+        metadata:
+          name: reports-7c9d5b8f6
+          namespace: shop
+          uid: r-reports
+          labels: &id002
+            app: reports
+            pod-template-hash: 7c9d5b8f6
+          annotations:
+            deployment.kubernetes.io/revision: '1'
+          ownerReferences:
+          - apiVersion: apps/v1
+            kind: Deployment
+            name: reports
+            uid: d-reports
+            controller: true
+        spec:
+          replicas: 1
+          selector:
+            matchLabels: *id002
+          template:
+            metadata:
+              labels: *id002
+            spec:
+              containers:
+              - name: reports
+                image: registry.example.com/reports@sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1
+                env:
+                - name: DB
+                  value: payments-db:5432
+                ports:
+                - containerPort: 8080
+                readinessProbe:
+                  tcpSocket:
+                    port: 8080
+        status:
+          replicas: 1
+          readyReplicas: 1
+          availableReplicas: 1
+      - apiVersion: v1
+        kind: Pod
+        metadata:
+          name: reports-7c9d5b8f6-x7k2p
+          namespace: shop
+          labels:
+            app: reports
+            pod-template-hash: 7c9d5b8f6
+          uid: p-reports0
+          ownerReferences:
+          - apiVersion: apps/v1
+            kind: ReplicaSet
+            name: reports-7c9d5b8f6
+            uid: r-reports
+            controller: true
+        spec:
+          nodeName: worker-1
+          containers:
+          - name: reports
+            image: registry.example.com/reports@sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1
+            env:
+            - name: DB
+              value: payments-db:5432
+            ports:
+            - containerPort: 8080
+            readinessProbe:
+              tcpSocket:
+                port: 8080
+        status:
+          phase: Running
+          podIP: 10.42.7.10
+          conditions:
+          - type: Ready
+            status: 'True'
+          containerStatuses:
+          - name: reports
+            ready: true
+      - apiVersion: v1
+        kind: ConfigMap
+        metadata:
+          name: kube-root-ca.crt
+          namespace: shop
+        data:
+          ca.crt: x
+    new.yaml: |
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: reports
+        namespace: shop
+        labels: &id001
+          app: reports
+      spec:
+        replicas: 1
+        selector:
+          matchLabels: *id001
+        template:
+          metadata:
+            labels: *id001
+          spec:
+            containers:
+            - name: reports
+              image: registry.example.com/reports@sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1
+              env:
+              - name: DB
+                value: payments-db:5432
+              ports:
+              - containerPort: 8080
+              readinessProbe:
+                tcpSocket:
+                  port: 8080
+              envFrom:
+              - configMapRef:
+                  name: reports-settings
 - id: plan-pod-security
   title: '`plan` said that a pod is replaced, and Pod Security refuses the new one'
   look: Look for workloads with fewer pods than they ask for after a delete or a restart in a namespace that enforces

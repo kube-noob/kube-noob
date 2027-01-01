@@ -26,6 +26,28 @@ Treating these as interchangeable is the commonest way to over-read a clean repo
 
 A clean audit is evidence about the first row. It is not evidence about the fourth.
 
+## What the portal does not do
+
+- It answers from the files it is given. What changed in the cluster since is not in the answer, and a cluster saved more
+  than seven days ago makes nothing safe.
+- It keeps answers, names of files and what was found in them. Values of Secrets and of settings with a telling name are
+  taken out, so a password in a setting called `X` can still be in an answer if a command printed it.
+- A saved cluster is the same: values of Secrets and ConfigMaps, logins in addresses, and settings and arguments whose
+  name says password, token, key or the like are taken out. A password under another name stays. Where a setting with such
+  a name held the bare name of a Service, `plan` does not see that the workload needs it.
+- Everybody who can sign in can use every saved cluster. Only who saved it, or an admin, replaces or removes it. Answers
+  are for who asked only.
+- "It holds everything" is believed unless the export itself says otherwise: no Namespace in it, objects of a namespace
+  that is not there, or fewer pods than a workload says it has. An export that lacks something else is not noticed.
+- For the questions that look for something (a file, a new hole, a capture, a log), an allow means that nothing was
+  found in what was given. The page says "Nothing found" and not "Safe", and `safe` is `null`.
+- Thirty wrong passwords from one address make that address wait for five minutes, so people behind one address can hold
+  each other up. Behind a proxy the address is the last one in `X-Forwarded-For`: a proxy that does not write it makes
+  everybody one address.
+- It has users of its own. There is no single sign-on and no second factor: put it behind something that has both when
+  more than a few people use it.
+- It is one process on one machine, and works out two questions at once.
+
 ## What the admission webhook does not look at
 
 `admission.enforce` denies what the webhook is sent and can judge. These are the requests it is not sent, or lets
@@ -252,6 +274,22 @@ An absent warning means the version was checked. It does not mean the cluster ma
 kube-noob does not read Secret data, and no flag enables it. A rule about secret material therefore reasons about
 *references* — a literal value in an env var, a missing `secretKeyRef` — never about the value itself. A finding will
 name the field; it will not print the credential.
+
+`kube-noob plan` and `vuln patch` look whether a Secret that a template names is there, in files you exported and never in
+a cluster. They keep the names of Secrets and of their keys, and no value.
+
+## What `plan` and `vuln patch` cannot say of new pods
+
+They say when a new pod cannot start for want of a node or of something it names. That it starts is not said:
+
+- Whether the image can be pulled and its program works, whether its probes pass, and whether its memory limit is enough
+  for what it does.
+- Whether a cloud adds a node for it, where no autoscaler is seen in the cluster. A rollout in a full cluster is then a
+  deny that the cloud may put right.
+- What the content of a ConfigMap does to the program that reads it. A Corefile with a mistake in it is not found.
+- Whether a volume can be attached to the node a new pod goes to, and how many volumes a node may attach.
+- What a webhook for mutation changes in a pod on its way in, and whether the certificate of a webhook is the one its CA
+  signed.
 
 ## Out of scope entirely
 

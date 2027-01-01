@@ -13,7 +13,7 @@ import re
 from collections.abc import Iterable, Sequence
 from typing import TYPE_CHECKING, Any
 
-from kube_noob import change, impact, podsecurity, rights
+from kube_noob import change, impact, podsecurity, rights, starts, webhooks
 from kube_noob.audit.quantity import parse_quantity
 from kube_noob.impact import _count, _name, _ns, _strings, _sub
 
@@ -31,13 +31,14 @@ _VERSIONS = {
     "Job": ("batch/v1",), "CronJob": ("batch/v1",), "PersistentVolumeClaim": ("v1",), "ConfigMap": ("v1",),
     "NetworkPolicy": ("networking.k8s.io/v1",),
     **dict.fromkeys(("Role", "ClusterRole", "RoleBinding", "ClusterRoleBinding"), ("rbac.authorization.k8s.io/v1",)),
+    **dict.fromkeys(impact._HOOKS, ("admissionregistration.k8s.io/v1",)),
 }  # fmt: skip
 _MOUNTED = "pods that mount it see the new content, and what they do with it is not judged"
 #: Kinds that stop no pod, take no endpoint and delete no volume by being applied.
 _QUIET = {
     ("v1", "Secret"): f"{_MOUNTED}. Secrets are not read, so whether it is immutable and refused is not known",
     ("v1", "ServiceAccount"): "", ("v1", "Namespace"): "",
-    ("policy/v1", "PodDisruptionBudget"): "whether it blocks a drain is not judged",
+    ("policy/v1", "PodDisruptionBudget"): "",
 }  # fmt: skip
 #: What of a Service can change without anything that answers now going away.
 _HARMLESS = {"sessionAffinity", "sessionAffinityConfig", "clusterIP", "clusterIPs", "ports", "selector", "type",
@@ -84,18 +85,29 @@ def apply(m: _Model, documents: list[Obj]) -> None:
     _spaces(m, {ns for *_, ns, _ in pairs if ns} - {n for k, _, n in seen if k == "Namespace"})
     there = m.items("namespaces")
     made = {n for k, _, n in seen if k == "Namespace"} - {_name(n) for n in there} if there is not None else set()
+    m.new_spaces = made
+    m.made = {(kind, ns, _name(o)): o for _, kind, _, ns, o in pairs}
     judged: list[tuple[str, str, Obj | None, Obj]] = []
     access: list[rights.Edit] = []
+    budgets: list[tuple[str, Obj | None, Obj]] = []
+    hooks: list[webhooks.Edit] = []
     for who, kind, version, ns, wanted in pairs:
         if (version, kind) in _QUIET or kind == "ConfigMap":
             m.unkept.append(f"{who} is applied too, and what was in it before is not kept")
         if (version, kind) in _QUIET:
             if why := _QUIET[(version, kind)]:
                 m.out.notes.append(f"{who} is applied: {why}")
-            if kind == "PodDisruptionBudget" and ns not in made:
-                held = m.need("poddisruptionbudgets", ns, f"what {who} takes back is not known")
-                if (budget := next((x for x in held if _name(x) == _name(wanted)), None)) is not None:
+            if kind == "PodDisruptionBudget":
+                held = [] if ns in made else m.need("poddisruptionbudgets", ns,
+                                                    f"what {who} takes back is not known")  # fmt: skip
+                budget = next((x for x in held if _name(x) == _name(wanted)), None)
+                then = {**wanted, "metadata": {**wanted["metadata"], "namespace": ns}}
+                if budget is not None:
                     _takes_back(m, who, kind, budget, wanted)
+                    then = _merged(who, functools.partial(change.applied, budget, then))
+                budgets.append((who, budget, then))
+            if kind == "ServiceAccount":
+                starts.account_closes(m, wanted, ns)
             if kind == "Namespace":
                 _relabel(m, who, wanted)
         elif version not in _VERSIONS.get(kind, ()):
@@ -119,11 +131,16 @@ def apply(m: _Model, documents: list[Obj]) -> None:
                 _takes_back(m, who, kind, live, o)
             if kind in rights.KINDS:
                 _access(m, access, who, kind, live, after)
+            elif kind in impact._HOOKS:
+                _hooks(m, hooks, who, kind, live, after)
             else:
                 judged.append((who, kind, live, after))
     rights.judge(m, access)
+    webhooks.judge(m, hooks)
     _judge(m, judged, by_list=False)
     _next_pods(m)
+    for who, budget, then in budgets:
+        starts.budget(m, who, budget, then)
     m.out.notes.append(
         "only some of what the API server refuses is seen here: `kubectl apply --dry-run=server` asks it"
     )
@@ -146,6 +163,16 @@ def _access(m: _Model, into: list[rights.Edit], who: str, kind: str, live: Obj |
     else:
         into.append((kind, live, after))
         m.changes.append((kind, live, after))
+
+
+def _hooks(m: _Model, into: list[webhooks.Edit], who: str, kind: str, live: Obj | None, after: Obj) -> None:
+    if bad := impact._malformed(after, kind):
+        raise impact._NotRead(f"{who} would have a {bad} that is missing or not of its type")
+    if live is not None and change.plain(live.get("webhooks")) == change.plain(after.get("webhooks")):
+        m.out.notes.append(f"{who} already is as this leaves it, or only its labels or annotations change")
+        return
+    into.append((kind, live, after))
+    m.changes.append((kind, live, after))
 
 
 def _takes_back(m: _Model, who: str, kind: str, live: Obj, wanted: Obj) -> None:
@@ -333,6 +360,7 @@ def _next_pods(m: _Model) -> None:
     # A scale-up does not ask about a template that waits, behind a partition or in a paused Deployment.
     asked = {(a.kind, _ns(a.workload), _name(a.workload)) for a in m.asks
              if a.how != "more" or not _waits(a.workload)}  # fmt: skip
+    starts.later(m, asked)
     for ns in sorted({*m.before_that, *(k[1] for k in m.edited)}):
         own = {k: v for k, v in m.edited.items() if k[1] == ns}
         new = m._enforced(ns)
@@ -455,6 +483,7 @@ def patch(m: _Model) -> None:
     body = m.mask(_body(m.args.flags.get("--patch")))
     judged = []
     access: list[rights.Edit] = []
+    hooks: list[webhooks.Edit] = []
     for plural, kind, name in impact._targets(m.args):
         if kind not in _VERSIONS or not name:
             raise impact._NotRead(f"patching a {kind} is not modelled, or it is not named in full")
@@ -464,9 +493,12 @@ def patch(m: _Model) -> None:
             after = _merged(who, functools.partial(change.patched, live, body, how))
             if kind in rights.KINDS:
                 _access(m, access, who, kind, live, after)
+            elif kind in impact._HOOKS:
+                _hooks(m, hooks, who, kind, live, after)
             else:
                 judged.append((who, kind, live, after))
     rights.judge(m, access)
+    webhooks.judge(m, hooks)
     _judge(m, judged, by_list=how == "merge")
     _next_pods(m)
 
@@ -614,7 +646,8 @@ def _job(m: _Model, who: str, before: Obj | None, after: Obj, changed: set[str])
 
 def _claim(m: _Model, who: str, before: Obj | None, after: Obj) -> None:
     if before is None:
-        m.out.notes.append(f"{who} is new; whether it gets a volume and a quota lets it in is not judged")
+        starts.claim(m, who, after.get("spec"), _ns(after))
+        m.out.notes.append(f"{who} is new; whether a quota lets it in is not judged")
         return
     found = dict(change.differences(before.get("spec"), after.get("spec")))
     size = found.pop(("resources", "requests", "storage"), None)
@@ -658,6 +691,8 @@ def _workload(m: _Model, who: str, kind: str, before: Obj | None, after: Obj, ch
             m.started.append(impact._from_template(after))
             m._ask(kind, after, "more", [], n)
             m.autoscaled(kind, after, n, n)
+            for t in _sub(after, "spec", "volumeClaimTemplates") or []:
+                starts.claim(m, f"claim {_name(t)} of {who}", t.get("spec"), _ns(after))
         m.out.notes.append(f"{who} is new; whether its pods become ready is not judged")
         return
     if "selector" in changed:
@@ -692,6 +727,7 @@ def _workload(m: _Model, who: str, kind: str, before: Obj | None, after: Obj, ch
     if kind == "DaemonSet" and not _still_wanted_there(m, who, after, old, new):
         return
     m.changed[(kind, _ns(after), _name(after))] = before
+    starts.token(m, who, before, after, [p for p in m.pods_of(kind, after) if impact._active(p)])
     m._restart_one(kind, base)
     m.relabelled.append((kind, base))
     m.out.notes.append(

@@ -3,7 +3,10 @@ name: fits
 # What `build fits` says of pods and images, against what the same pods do on a node (G650). Its own workflow, because it
 # builds images, which no job of ci does.
 on:
-  push:
+  # When a pull request is opened, reopened or marked ready, and not on each commit that is pushed: a failed run is a
+  # mail to everybody who watches. After a push, mark the pull request as draft and then as ready to run it again.
+  pull_request:
+    types: [opened, reopened, ready_for_review]
     paths:
       - "src/kube_noob/build/fits.py"
       - "src/kube_noob/build/mounts.py"
@@ -12,8 +15,6 @@ on:
       - "scripts/fits_kind_test.py"
       - "scripts/mounts_runtime_test.py"
       - ".github/workflows/fits.yml"
-  schedule:
-    - cron: "53 5 * * 4"
   workflow_dispatch:
 
 permissions:

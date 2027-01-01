@@ -1,5 +1,7 @@
 # The account the workflow reads with: it may list what `plan` looks at, and nothing else. No Secrets, no ConfigMaps, no
 # write of any kind. What it lists includes the plain environment variables of pods, so keep its token a secret.
+# Without ConfigMaps, a template that names one which no running pod uses is not determined. Add `configmaps` to the
+# first rule if their content may be read with this token: `plan` looks at the names and keys only.
 #
 #   kubectl create namespace plan-gate
 #   kubectl apply -f reader.yaml
@@ -27,6 +29,7 @@ rules:
 - {apiGroups: ["rbac.authorization.k8s.io"], verbs: [list], resources: [clusterrolebindings, clusterroles, rolebindings, roles]}
 - {apiGroups: ["route.openshift.io"], verbs: [list], resources: [routes]}
 - {apiGroups: ["scheduling.k8s.io"], verbs: [list], resources: [priorityclasses]}
+- {apiGroups: ["storage.k8s.io"], verbs: [list], resources: [storageclasses]}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

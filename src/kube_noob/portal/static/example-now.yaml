@@ -1,0 +1,403 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: shop
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: checkout
+  namespace: shop
+  uid: d-checkout
+  generation: 1
+  labels: &id001
+    app: checkout
+spec:
+  replicas: 2
+  selector:
+    matchLabels: *id001
+  template:
+    metadata:
+      labels: *id001
+    spec:
+      containers:
+      - name: checkout
+        image: registry.example.com/checkout@sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1
+        env:
+        - name: PAYMENTS_DB
+          value: payments-db:5432
+        ports:
+        - containerPort: 8080
+        readinessProbe:
+          tcpSocket:
+            port: 8080
+status:
+  observedGeneration: 1
+  replicas: 2
+  readyReplicas: 2
+  availableReplicas: 2
+  updatedReplicas: 2
+---
+apiVersion: apps/v1
+kind: ReplicaSet
+metadata:
+  name: checkout-7c9d5b8f6
+  namespace: shop
+  uid: r-checkout
+  labels: &id001
+    app: checkout
+    pod-template-hash: 7c9d5b8f6
+  annotations:
+    deployment.kubernetes.io/revision: '1'
+  ownerReferences:
+  - apiVersion: apps/v1
+    kind: Deployment
+    name: checkout
+    uid: d-checkout
+    controller: true
+spec:
+  replicas: 2
+  selector:
+    matchLabels: *id001
+  template:
+    metadata:
+      labels: *id001
+    spec:
+      containers:
+      - name: checkout
+        image: registry.example.com/checkout@sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1
+        env:
+        - name: PAYMENTS_DB
+          value: payments-db:5432
+        ports:
+        - containerPort: 8080
+        readinessProbe:
+          tcpSocket:
+            port: 8080
+status:
+  replicas: 2
+  readyReplicas: 2
+  availableReplicas: 2
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: checkout-7c9d5b8f6-x7k2p
+  namespace: shop
+  labels:
+    app: checkout
+    pod-template-hash: 7c9d5b8f6
+  uid: p-checkout0
+  ownerReferences:
+  - apiVersion: apps/v1
+    kind: ReplicaSet
+    name: checkout-7c9d5b8f6
+    uid: r-checkout
+    controller: true
+spec:
+  nodeName: worker-1
+  containers:
+  - name: checkout
+    image: registry.example.com/checkout@sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1
+    env:
+    - name: PAYMENTS_DB
+      value: payments-db:5432
+    ports:
+    - containerPort: 8080
+    readinessProbe:
+      tcpSocket:
+        port: 8080
+status:
+  phase: Running
+  podIP: 10.42.8.10
+  conditions:
+  - type: Ready
+    status: 'True'
+  containerStatuses:
+  - name: checkout
+    ready: true
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: checkout-7c9d5b8f6-m4q9d
+  namespace: shop
+  labels:
+    app: checkout
+    pod-template-hash: 7c9d5b8f6
+  uid: p-checkout1
+  ownerReferences:
+  - apiVersion: apps/v1
+    kind: ReplicaSet
+    name: checkout-7c9d5b8f6
+    uid: r-checkout
+    controller: true
+spec:
+  nodeName: worker-1
+  containers:
+  - name: checkout
+    image: registry.example.com/checkout@sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1
+    env:
+    - name: PAYMENTS_DB
+      value: payments-db:5432
+    ports:
+    - containerPort: 8080
+    readinessProbe:
+      tcpSocket:
+        port: 8080
+status:
+  phase: Running
+  podIP: 10.42.8.11
+  conditions:
+  - type: Ready
+    status: 'True'
+  containerStatuses:
+  - name: checkout
+    ready: true
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: reports
+  namespace: shop
+  uid: d-reports
+  generation: 1
+  labels: &id001
+    app: reports
+spec:
+  replicas: 1
+  selector:
+    matchLabels: *id001
+  template:
+    metadata:
+      labels: *id001
+    spec:
+      containers:
+      - name: reports
+        image: registry.example.com/reports@sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1
+        env:
+        - name: DB
+          value: payments-db:5432
+        ports:
+        - containerPort: 8080
+        readinessProbe:
+          tcpSocket:
+            port: 8080
+status:
+  observedGeneration: 1
+  replicas: 1
+  readyReplicas: 1
+  availableReplicas: 1
+  updatedReplicas: 1
+---
+apiVersion: apps/v1
+kind: ReplicaSet
+metadata:
+  name: reports-7c9d5b8f6
+  namespace: shop
+  uid: r-reports
+  labels: &id001
+    app: reports
+    pod-template-hash: 7c9d5b8f6
+  annotations:
+    deployment.kubernetes.io/revision: '1'
+  ownerReferences:
+  - apiVersion: apps/v1
+    kind: Deployment
+    name: reports
+    uid: d-reports
+    controller: true
+spec:
+  replicas: 1
+  selector:
+    matchLabels: *id001
+  template:
+    metadata:
+      labels: *id001
+    spec:
+      containers:
+      - name: reports
+        image: registry.example.com/reports@sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1
+        env:
+        - name: DB
+          value: payments-db:5432
+        ports:
+        - containerPort: 8080
+        readinessProbe:
+          tcpSocket:
+            port: 8080
+status:
+  replicas: 1
+  readyReplicas: 1
+  availableReplicas: 1
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: reports-7c9d5b8f6-x7k2p
+  namespace: shop
+  labels:
+    app: reports
+    pod-template-hash: 7c9d5b8f6
+  uid: p-reports0
+  ownerReferences:
+  - apiVersion: apps/v1
+    kind: ReplicaSet
+    name: reports-7c9d5b8f6
+    uid: r-reports
+    controller: true
+spec:
+  nodeName: worker-1
+  containers:
+  - name: reports
+    image: registry.example.com/reports@sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1
+    env:
+    - name: DB
+      value: payments-db:5432
+    ports:
+    - containerPort: 8080
+    readinessProbe:
+      tcpSocket:
+        port: 8080
+status:
+  phase: Running
+  podIP: 10.42.7.10
+  conditions:
+  - type: Ready
+    status: 'True'
+  containerStatuses:
+  - name: reports
+    ready: true
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: payments-db
+  namespace: shop
+  uid: d-payments-db
+  generation: 1
+  labels: &id001
+    app: payments-db
+spec:
+  replicas: 1
+  selector:
+    matchLabels: *id001
+  template:
+    metadata:
+      labels: *id001
+    spec:
+      containers:
+      - name: payments-db
+        image: registry.example.com/payments-db@sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1
+        ports:
+        - containerPort: 5432
+        readinessProbe:
+          tcpSocket:
+            port: 5432
+status:
+  observedGeneration: 1
+  replicas: 1
+  readyReplicas: 1
+  availableReplicas: 1
+  updatedReplicas: 1
+---
+apiVersion: apps/v1
+kind: ReplicaSet
+metadata:
+  name: payments-db-7c9d5b8f6
+  namespace: shop
+  uid: r-payments-db
+  labels: &id001
+    app: payments-db
+    pod-template-hash: 7c9d5b8f6
+  annotations:
+    deployment.kubernetes.io/revision: '1'
+  ownerReferences:
+  - apiVersion: apps/v1
+    kind: Deployment
+    name: payments-db
+    uid: d-payments-db
+    controller: true
+spec:
+  replicas: 1
+  selector:
+    matchLabels: *id001
+  template:
+    metadata:
+      labels: *id001
+    spec:
+      containers:
+      - name: payments-db
+        image: registry.example.com/payments-db@sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1
+        ports:
+        - containerPort: 5432
+        readinessProbe:
+          tcpSocket:
+            port: 5432
+status:
+  replicas: 1
+  readyReplicas: 1
+  availableReplicas: 1
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: payments-db-7c9d5b8f6-x7k2p
+  namespace: shop
+  labels:
+    app: payments-db
+    pod-template-hash: 7c9d5b8f6
+  uid: p-payments-db0
+  ownerReferences:
+  - apiVersion: apps/v1
+    kind: ReplicaSet
+    name: payments-db-7c9d5b8f6
+    uid: r-payments-db
+    controller: true
+spec:
+  nodeName: worker-1
+  containers:
+  - name: payments-db
+    image: registry.example.com/payments-db@sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1
+    ports:
+    - containerPort: 5432
+    readinessProbe:
+      tcpSocket:
+        port: 5432
+status:
+  phase: Running
+  podIP: 10.42.11.10
+  conditions:
+  - type: Ready
+    status: 'True'
+  containerStatuses:
+  - name: payments-db
+    ready: true
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: checkout
+  namespace: shop
+spec:
+  type: ClusterIP
+  clusterIP: 10.96.0.80
+  selector:
+    app: checkout
+  ports:
+  - port: 8080
+    targetPort: 8080
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: payments-db
+  namespace: shop
+spec:
+  type: ClusterIP
+  clusterIP: 10.96.0.182
+  selector:
+    app: payments-db
+  ports:
+  - port: 5432
+    targetPort: 5432

@@ -131,6 +131,9 @@ ignore = [
 
 [tool.ruff.lint.per-file-ignores]
 "tests/**" = ["S101", "S105", "S106", "PLR2004", "S108", "S311"]
+"tests/test_portal.py" = ["S104"]  # an address that it must refuse
+# HTML in strings: a line broken in the middle of a tag reads worse than a long one.
+"src/kube_noob/portal/pages.py" = ["E501"]
 
 [tool.mypy]
 python_version = "3.11"

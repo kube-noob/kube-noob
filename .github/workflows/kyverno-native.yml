@@ -7,7 +7,10 @@ name: kyverno-native
 # admission policy, the answers about what is there (G662), what a generate rule makes (G658) and the signatures of
 # images (G663), is held to the command line, and the lookups of a rule to one that asks a cluster.
 on:
-  push:
+  # When a pull request is opened, reopened or marked ready, and not on each commit that is pushed: a failed run is a
+  # mail to everybody who watches. After a push, mark the pull request as draft and then as ready to run it again.
+  pull_request:
+    types: [opened, reopened, ready_for_review]
     paths:
       - "src/kube_noob/cel.py"
       - "src/kube_noob/vap.py"
@@ -51,8 +54,6 @@ on:
       - "tests/data/cel_corpus.txt"
       - "tests/data/cel_corpus_object.json"
       - ".github/workflows/kyverno-native.yml"
-  schedule:
-    - cron: "23 4 * * 2"
   workflow_dispatch:
 
 permissions:

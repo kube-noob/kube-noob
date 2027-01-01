@@ -126,8 +126,8 @@ def test_what_the_list_does_not_know_is_no_pass() -> None:
 def test_a_release_knows_itself_before_it_is_one() -> None:
     kept = withdrawn.load()
     kept.releases.remove("0.17.0")
-    kept.here = "0.18.0"
-    assert withdrawn.report(kept, [withdrawn.Made("a", "0.18.0")])["verdict"] == "ok"
+    kept.here = "0.99.0"
+    assert withdrawn.report(kept, [withdrawn.Made("a", "0.99.0")])["verdict"] == "ok"
     assert withdrawn.load(LIST).here == ""  # a file does not know which version it came with
 
 

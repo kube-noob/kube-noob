@@ -379,6 +379,7 @@ def _video_assets(tree: Path, problems: list[tuple[str, str]]) -> tuple[tuple[st
         scripted = list(data["videos"])
         if not scripted or not all(isinstance(v, str) and re.match(r"[a-z0-9][a-z0-9-]*\Z", v) for v in scripted):
             raise ValueError("videos.json has no videos, or one whose name is not a plain slug")
+        films = tuple(data.get("films") or ())  # drawn by hand (demos/film/) and attached, not rendered by videos.yml
     except (OSError, ValueError, KeyError, TypeError) as err:
         problems.append(("github-release:videos", f"which videos a release renders could not be read: {err}"))
         return (), set()
@@ -407,7 +408,8 @@ def _video_assets(tree: Path, problems: list[tuple[str, str]]) -> tuple[tuple[st
             raise ValueError("videos.yml no longer uploads dist/* to the release")
     except ValueError as err:
         problems.append(("github-release:videos", f"what videos.yml attaches could not be derived: {err}"))
-        return videos, set()
+        return tuple(sorted({*videos, *films})), set()
+    videos = tuple(sorted({*videos, *films}))
     names |= {f"kube-noob-{v}{suffix}" for v in videos for suffix in per_video}
     names |= {Path(p).name for p in once} | {sums, transcript}
     return videos, names

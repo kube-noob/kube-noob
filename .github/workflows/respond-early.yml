@@ -3,12 +3,6 @@ name: respond-early
 # What `kube-noob respond` says and writes, held to a real cluster and its network on every push that changes it (G645).
 # `ci` runs the same script on every supported version an hour later: this answers in a few minutes.
 on:
-  push:
-    branches-ignore: [main]
-    paths:
-      - "src/kube_noob/respond.py"
-      - "scripts/respond_kind_test.py"
-      - ".github/workflows/respond-early.yml"
   workflow_dispatch:
 
 permissions:

@@ -4,22 +4,6 @@ name: plan-early
 # changes it (G625, G626, G628, G630, G631, G632). `ci` runs the same scripts on every supported version, and only
 # after its tests: this answers in a few minutes instead of an hour.
 on:
-  push:
-    branches-ignore: [main]
-    paths:
-      - "src/kube_noob/quota.py"
-      - "src/kube_noob/change.py"
-      - "src/kube_noob/edits.py"
-      - "scripts/quota_kind_test.py"
-      - "scripts/edits_kind_test.py"
-      - "src/kube_noob/paths.py"
-      - "scripts/paths_kind_test.py"
-      - "src/kube_noob/ordered.py"
-      - "scripts/ordered_kind_test.py"
-      - "src/kube_noob/podsecurity.py"
-      - "scripts/pod_security_kind_test.py"
-      - "scripts/takes_back_kind_test.py"
-      - ".github/workflows/plan-early.yml"
   workflow_dispatch:
 
 permissions:

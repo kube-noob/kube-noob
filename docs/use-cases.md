@@ -1793,6 +1793,10 @@ CVE-2026-33818 high (CISA-ADP 7.5), public since 2026-08-13 21:58
 - Most records name only a product. A package of that name is listed to check, exit 5, and never called affected. For
   1,685 names earlier CVEs have shown which package is meant ("isaacs node-tar" is npm's `tar`), and those are found
   too. One that goes by another name is missed, so this is a warning ahead of the scanner and does not replace it.
+- `--live` fetches the records of yesterday and today, and CISA's list of holes that are used in attacks, and no
+  `--cve-list` is needed: `kube-noob vuln early -r web.cdx.json --live --format text`. They are kept for an hour and
+  their age is in the answer. `--fresh` fetches them again. Nothing about your images is sent. When a list cannot be
+  fetched an older one is used, the answer says so, and it is not an all-clear (exit 5).
 - `--ledger early.json` keeps one file between runs. Each run then says what is new, gone, rated anew or withdrawn, and
   how many hours after the record each scanner's report had it. It learns names from what your scanner finds.
 - `--running pods.json` (`kubectl get pods -A -o json`) holds the Red Hat images in the cluster to what Red Hat says of
@@ -1833,6 +1837,41 @@ and whether the program was ever started, going by Tetragon's export. Then it li
   lock file it is not known, because a sensor sees the program that loads it.
 - A new base image is out: `kube-noob vuln rebuild -r web.json -r api.json --old ubi-old.json --new ubi-new.json` says
   which images stand on the old one and which build takes away the most.
+
+### What does rolling out the fix break?
+
+The fixed image is there, and somebody has to put it into every workload. `vuln patch` finds the workloads that run the
+old one and asks each what `plan 'kubectl set image'` asks:
+
+```bash
+kubectl get deploy,rs,sts,ds,jobs,cronjobs,pods,svc,ing,pvc,pdb,hpa,quota,limits,cm,sa -A -o yaml > export.yaml
+kubectl get ns,nodes,pv,priorityclasses,validatingwebhookconfigurations,mutatingwebhookconfigurations -o yaml > cluster.yaml
+kube-noob vuln patch CVE-2026-1234 --to registry.example.com/web:1.4.0=registry.example.com/web:1.4.1 \
+  -f export.yaml -f cluster.yaml --complete --format text
+```
+
+```text
+to fix CVE-2026-1234: something breaks, or the fix does not get through
+  1. ok   Deployment shop/web (3 pods, container web)
+  2. GAP  StatefulSet shop/db (1 pod, container db)
+       - Service shop/db has no ready endpoint until a replacement pod is ready
+to roll it out (stops at the first that does not get through):
+
+kubectl -n shop set image deployment/web web=registry.example.com/web:1.4.1 &&
+kubectl -n shop rollout status deployment/web --timeout=10m
+```
+
+- The order is: what gets through first, the smallest of those before the larger, and what the cluster itself needs
+  after the others. If the new image is bad, that shows where it costs the least.
+- `GAP` gets through, and something is dark meanwhile: its commands are listed apart. `STOP` does not get through, and has
+  no command. A StatefulSet with `OnDelete` or a partition is a `STOP`: its pods keep the hole.
+- With the reports of both images (`-r old.json -r new.json`) `--to` can be left out, and a new image that has the hole as
+  well is found.
+- "Nothing runs it" is said only of a complete export in which every image could be read. Another version of the same
+  image, a pod without an owner, a kind that is not read, such as an Argo Rollout, and an image by a digest that no report
+  names are not determined.
+- Whether the new image starts is not seen. `kube-noob build fits` holds an image on disk to the pods that use it.
+- Exit 0: every rollout gets through. 1: one does not, or something goes dark. 5: not determined.
 
 ### What would a rollback bring back?
 
@@ -4377,6 +4416,43 @@ command, `notChecked` names the other programs on the line that verify says noth
 
 
 
+### Give the answers to people who do not use a terminal
+
+```bash
+kube-noob portal
+```
+
+It prints an address and a code. Open the address, make the first account with the code, and ask: will this change break
+anything, will a security fix break anything, what is wrong with this file, will an upgrade of the machines get through,
+does a new security hole touch my image, what does this error mean. "Try it with an example" shows an answer without a file of your own.
+
+- The answer is one of Safe, Stop or Not known (or Nothing found, where it looked for something), with the reasons, what could not be checked and the same command for the
+  terminal. Not known is never shown as fine, in no format.
+- Each answer is saved as a report (HTML), CSV, JSON or text.
+- Save a cluster once, from the command on the page, and every question can use it. Only you and an admin can
+  replace it. Values of Secrets and ConfigMaps, and passwords whose name says so, are taken out before it is saved. After seven days it makes nothing safe any more.
+- The same question on the same files within an hour gets the kept answer, and says so. "Work it out again" skips it.
+- For scripts, make a token on the page Tokens and API. `/api/v1` is described in
+  [api/portal-openapi.json](api/portal-openapi.json):
+
+```bash
+curl -H "Authorization: Bearer $KUBE_NOOB_TOKEN" -F do=apply -F change=@change.yaml -F cluster=@now.yaml \
+  'http://localhost:8088/api/v1/questions/change?format=csv'
+```
+
+`safe` in the JSON is `true` only when a change, a fix or an upgrade gets an allow, and `null` when nobody could tell. The header `X-Kube-Noob-Verdict` says it
+in every format.
+
+Without HTTPS it serves this machine only. For others, give a certificate and the name that people open it by:
+
+```bash
+kube-noob portal --host 0.0.0.0 --port 8443 --name portal.example.com --tls-cert tls.crt --tls-key tls.key
+```
+
+`--behind-proxy` is for when something in front of it does HTTPS. It holds no cluster credential, applies nothing, and keeps
+no uploaded file. Its data is one SQLite file under `~/.local/share/kube-noob/portal` (`--data` for another folder).
+`kube-noob portal --reset-password NAME` is for a forgotten password.
+
 ### See what a command would break before you run it
 
 `verify` judges a command from its text. `plan` reads what is running, so it can say what stops:
@@ -4387,7 +4463,7 @@ kube-noob --cluster-enabled plan 'kubectl scale deploy/web --replicas=0 -n shop'
 
 It names the pods that stop, the Services left with no ready endpoint, the Ingresses, Routes and HTTPRoutes that then
 go nowhere, the volumes whose data is deleted, the disruption budgets that would hang a drain, the evicted pods that
-no other node takes, the new pods a quota or Pod Security refuses, the connections a NetworkPolicy cuts, and the accounts that lose a right they use. The command is never run, nothing is changed, and Secrets are never read. With krew it is `kubectl noob --cluster-enabled plan '...'`.
+no other node takes, the new pods a quota or Pod Security refuses, the new pods that cannot start because no node takes them or something they name is not there, the connections a NetworkPolicy cuts, what a changed admission webhook refuses, and the accounts that lose a right they use. The command is never run, nothing is changed, and Secrets are never read. With krew it is `kubectl noob --cluster-enabled plan '...'`.
 
 It models `apply -f`, `patch`, `set image`, `scale`, `delete`, `rollout restart`, `drain`, `helm uninstall`,
 `create quota` and `label namespace`. The objects come from the context the command itself names. Without cluster access, export them first and pass the files:
@@ -4412,8 +4488,8 @@ then only as good as that. Reading the cluster with `--cluster-enabled` needs no
 How often it is right, and every time it was not, is in [accuracy.md](accuracy.md): CI makes each prediction, does the
 thing on a real cluster and compares.
 
-What it does not see: clients that reach pods without a Service, whether a node has room for the new pods of a
-scale-up or a restart, custom resources in a namespace, and anything that changes between the reading and the command.
+What it does not see: clients that reach pods without a Service, custom resources in a namespace, and anything that
+changes between the reading and the command.
 
 #### Will the evicted pods find another node?
 
@@ -4493,11 +4569,74 @@ It works out the merge as kubectl does: the file, what was applied last, and wha
 the working directory only. Objects of one command are judged with each other. A value that looks like a credential is
 never shown or kept; whether it changes is still seen.
 
-What is not judged: whether the new pods start (image, command, configuration, admission policies), what a ConfigMap or
-Secret does to the pods that mount it, and most of what the API server's validation refuses (`kubectl apply
---dry-run=server` asks it). These make the answer not determined and never an allow: a kind it does not model, such as
+What is not judged: whether the program in the new pods works (image, command, memory it needs, probes), admission
+policies, what the content of a ConfigMap or Secret does to the pods that mount it, and most of what the API server's
+validation refuses (`kubectl apply --dry-run=server` asks it). These make the answer not determined and never an allow: a kind it does not model, such as
 a Role or a custom resource; a Service or Ingress that sends somewhere else; a rollout that waits and
 that the change can set going; `--server-side`, `--prune`, `--force`, `-k` and a JSON patch.
+
+#### Can the new pods start at all?
+
+`kubectl apply` prints `configured`, and the new pods wait for a node that does not exist or for a ConfigMap that nobody
+made. `plan` says it before, with how many of the old pods stay:
+
+```text
+leaves pods with no node (Pending until one that takes them is there):
+  - the restart of Deployment shop/web stops with 3 old and 0 new pods, and the old pods keep running: no node could take
+    a new pod, even with nothing else on it: each of n1, n2, n3 has too little cpu left (6 asked, 2 free)
+does not come up:
+  - the restart of Deployment shop/web stops with 3 old and 0 new pods, and the old pods keep running: container web takes
+    its environment from ConfigMap shop/web-config-v2, which is not there
+```
+
+| The change | What it says |
+|---|---|
+| New pods that fit on no node: CPU, memory, `nodeSelector`, required affinity, taints, spread | Deny, with each node's reason. Old pods that the rollout takes away first count as gone |
+| A new workload that only waits for room | A note: it hurts nobody who runs |
+| The same where an autoscaler is seen (Karpenter, cluster-autoscaler, Fargate, GKE Autopilot) | Not determined |
+| A ConfigMap, Secret, key or claim that is not there | Deny: the new pods wait. `optional: true` is respected |
+| A ServiceAccount or PriorityClass that is not there | Deny: the API server refuses the new pods |
+| A ConfigMap that loses a key which a template needs | Deny: nothing stops now, and a pod that is lost does not start again |
+| A disruption budget that lets no pod go | Deny: the next drain or upgrade hangs |
+| A new claim whose StorageClass is not there | Deny, unless somebody made a volume with that class name |
+| `automountServiceAccountToken: false` for an account that has rights | Not determined: whether its pods use the API is not seen |
+
+What to know:
+
+- What the same files make counts as there.
+- "Not there" needs a complete reading. An export says so with `--complete`, and only for a kind of which it holds at
+  least one: every namespace has a ConfigMap and a ServiceAccount of its own, so an export with none left them out. What a
+  pod that has started uses already is not asked about again, so an export without them still answers for a new image.
+- Secrets are never read from a cluster. A new name of one is not determined. In files only the names of Secrets and of
+  their keys are looked at, and no value is kept.
+- Without the nodes, a rollout that asks for more than now, or has other rules on where it runs, is not determined.
+- From a live cluster the names of ConfigMaps and of their keys are read when a template names one or when one is applied.
+  An account that may not read them gets "not determined" for a new name.
+
+#### What does this admission webhook do to the cluster?
+
+```bash
+kube-noob --cluster-enabled plan 'kubectl apply -f guard.yaml'
+```
+
+```text
+goes wrong at the next restart, drain or upgrade:
+  - ValidatingWebhookConfiguration guard (guard.example.com) is answered by 1 ready pod of guard/guard, and while that
+    does not answer the API server refuses starting its own pods, so it cannot come back by itself; ...
+```
+
+It is asked for a ValidatingWebhookConfiguration or MutatingWebhookConfiguration that is applied, patched or deleted,
+with the rules of [`policy outage`](#what-happens-when-the-guardrail-itself-goes-down).
+
+| The change | Verdict |
+|---|---|
+| Fails closed, and nothing answers it | Deny: from then on everything it matches is refused |
+| Fails closed, is up, and would keep itself, kube-system or the nodes from coming back | Deny, unless it was so before |
+| Fails closed, is up, and needs nothing of that | Allow, with what it refuses while it is down |
+| Names no CA, and nothing says who fills one in | Not determined |
+| Is called by URL, or has `matchConditions` | Not determined |
+| Is deleted | Deny: what it would refuse is let in, or what it adds to pods is missing |
+| Is deleted while nothing answers it | Allow: that is the way out of a lock-out |
 
 #### Would it have said so in a real outage?
 

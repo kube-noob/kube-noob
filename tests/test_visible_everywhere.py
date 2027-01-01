@@ -1011,7 +1011,8 @@ DRIVEN: dict[str, list[list[str]]] = {
 #: `test_every_command_writes_through_the_boundary` holds for every command the parser has.
 NOT_DRIVEN: dict[str, str] = {
     **dict.fromkeys(
-        ["admission serve", "serve", "mcp", "watch"], "a long-running server or loop; its output is the same streams"
+        ["admission serve", "serve", "mcp", "watch", "portal"],
+        "a long-running server or loop; its output is the same streams",
     ),
     **dict.fromkeys(["debug", "bundle"], "needs a live cluster; the live text is covered in test_absent_vs_unread*"),
     "hook unseen": "needs the record of the hooks; hostile names in an audit log are driven in tests/test_unseen.py",
@@ -1190,6 +1191,7 @@ NOT_DRIVEN: dict[str, str] = {
             "vuln rollback",
             "vuln scan",
             "vuln layers",
+            "vuln patch",
             "vuln verdict",
         ],
         "takes an input shape (a chart, a must-gather, SARIF, a scanner report, a snapshot, a policy export, an "
@@ -1261,7 +1263,7 @@ def test_every_command_writes_through_the_boundary(
     leaf: tuple[str, ...], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """Whatever a command writes, to stdout or stderr, reaches the reader through `sanitize.visible_lines` --
-    except the three servers in `cli._UNWRAPPED` (serve, mcp, admission serve), which are not wrapped at all
+    except the four servers in `cli._UNWRAPPED` (serve, mcp, admission serve, portal), which are not wrapped at all
     (review D6): their stdout is a protocol stream (MCP JSON-RPC) or a server log, each message already made safe
     where it is built, and a line filter in front of a protocol stream could only corrupt it. `watch` prints text
     views and is wrapped (third review)."""
@@ -1316,7 +1318,7 @@ def test_the_model_mode_prints_none_of_it_either(
 def test_only_the_three_servers_are_left_unwrapped() -> None:
     from kube_noob import cli
 
-    assert {("serve",), ("mcp",), ("admission", "serve")} == cli._UNWRAPPED
+    assert {("serve",), ("mcp",), ("admission", "serve"), ("portal",)} == cli._UNWRAPPED
 
 
 def test_the_yaml_view_carries_no_format_characters_and_json_escapes_them(capsys: pytest.CaptureFixture[str]) -> None:

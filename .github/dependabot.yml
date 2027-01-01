@@ -2,20 +2,23 @@ version: 2
 updates:
   - package-ecosystem: pip
     directory: /
-    schedule: {interval: weekly}
+    schedule: {interval: monthly}
     versioning-strategy: increase-if-necessary   # ranges already admit new releases; requirements.lock pins them
     groups:
       python:
         patterns: ["*"]
   - package-ecosystem: uv
     directory: /plugin/kube-noob
-    schedule: {interval: weekly}
+    schedule: {interval: monthly}
+    # A new pin here needs `python scripts/build_skill.py` as well, which Dependabot cannot run, so its pull request fails
+    # each time and mails about it. 0: no version updates. Security updates still come.
+    open-pull-requests-limit: 0
     groups:
       plugin:
         patterns: ["*"]
   - package-ecosystem: github-actions
     directory: /
-    schedule: {interval: weekly}
+    schedule: {interval: monthly}
     groups:
       actions:
         patterns: ["*"]
@@ -30,4 +33,4 @@ updates:
         versions: ["4.39.4"]
   - package-ecosystem: docker
     directory: /
-    schedule: {interval: weekly}
+    schedule: {interval: monthly}

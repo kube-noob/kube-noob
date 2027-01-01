@@ -229,7 +229,7 @@ contents); your cluster's logging decides how long that is kept. Details: [PRIVA
 - MCP Registry: `io.github.kube-noob/kube-noob` is published by the release workflow.
 - Homebrew: `brew tap kube-noob/kube-noob https://github.com/kube-noob/kube-noob`, then
   `brew trust --formula kube-noob/kube-noob/kube-noob` and `brew install kube-noob`. The release workflow writes the formula once PyPI has the version, and CI installs it
-  that way on macOS and Linux after every release and every week. Other ways and fixes: [install.md](install.md).
+  that way on macOS and Linux after every release. Other ways and fixes: [install.md](install.md).
 - Container image: `ghcr.io/kube-noob/kube-noob:<version>` is multi-arch and signed with cosign. Verify it
   with the commands in [SECURITY.md](../SECURITY.md).
 - Claude plugin: `/plugin marketplace add kube-noob/kube-noob`. It runs the bundled server source with

@@ -253,8 +253,11 @@ rewrite history on a shared branch.
   The plugin must not import `sources`: that package is how the Jira client, which names `JIRA_API_TOKEN`, would
   be bundled. Held by `tests/test_db_bundle.py::test_a_shard_over_the_member_cap_is_written_as_parts_and_read_back`
   and `tests/test_jira_main_copy.py::test_the_plugin_gets_reconciliation_without_the_jira_client` (G262).
-- `brew.yml` asks for macOS only on `workflow_dispatch` and `workflow_call`. A push, a pull request and the schedule
-  run Ubuntu. Run 41858323552 was cancelled because GitHub did not assign a macOS runner. The formula itself passed
+- Workflows run when a pull request is opened, reopened or marked ready, and not on a pushed commit, not on main and not
+  on a schedule (G722): each failed run is a mail. After a push to an open pull request, mark it as draft and then as
+  ready (`gh pr ready --undo`, `gh pr ready`), once, when the work is finished. What publishes data, CodeQL, Scorecard
+  and the weekly risk review keep their schedule.
+- `brew.yml` asks for macOS only on `workflow_dispatch` and `workflow_call`. A pull request runs Ubuntu. Run 41858323552 was cancelled because GitHub did not assign a macOS runner. The formula itself passed
   on Ubuntu.
 - Issue #22 (weekly risk review 2026-W45) stays open until a later week supersedes it.
 - kube-noob.com is built by the private site repo and pushed to `kube-noob/kube-noob-www`. The path

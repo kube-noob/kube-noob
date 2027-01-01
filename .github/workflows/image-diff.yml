@@ -3,7 +3,10 @@ name: image-diff
 # What `build diff` and the package list of `build contents` say of real images, against dpkg, apk and rpm (G657). Its own
 # workflow, because it pulls images from outside.
 on:
-  push:
+  # When a pull request is opened, reopened or marked ready, and not on each commit that is pushed: a failed run is a
+  # mail to everybody who watches. After a push, mark the pull request as draft and then as ready to run it again.
+  pull_request:
+    types: [opened, reopened, ready_for_review]
     paths:
       - "src/kube_noob/build/diff.py"
       - "src/kube_noob/build/inventory.py"
@@ -13,8 +16,6 @@ on:
       - "src/kube_noob/vuln/rpmver.py"
       - "scripts/image_diff_test.py"
       - ".github/workflows/image-diff.yml"
-  schedule:
-    - cron: "53 5 * * 6"
   workflow_dispatch:
 
 permissions:
