@@ -264,6 +264,22 @@ kube-noob does not read Secret data, and no flag enables it. A rule about secret
 *references* — a literal value in an env var, a missing `secretKeyRef` — never about the value itself. A finding will
 name the field; it will not print the credential.
 
+`kube-noob plan` and `vuln patch` look whether a Secret that a template names is there, in files you exported and never in
+a cluster. They keep the names of Secrets and of their keys, and no value.
+
+## What `plan` and `vuln patch` cannot say of new pods
+
+They say when a new pod cannot start for want of a node or of something it names. That it starts is not said:
+
+- Whether the image can be pulled and its program works, whether its probes pass, and whether its memory limit is enough
+  for what it does.
+- Whether a cloud adds a node for it, where no autoscaler is seen in the cluster. A rollout in a full cluster is then a
+  deny that the cloud may put right.
+- What the content of a ConfigMap does to the program that reads it. A Corefile with a mistake in it is not found.
+- Whether a volume can be attached to the node a new pod goes to, and how many volumes a node may attach.
+- What a webhook for mutation changes in a pod on its way in, and whether the certificate of a webhook is the one its CA
+  signed.
+
 ## Out of scope entirely
 
 Not gaps to be filled later. Different tools:

@@ -5,6 +5,9 @@ Each case applies a small application, asks `kube-noob plan --promise` about one
 same command and counts what is left: pods, and whether the Service has a ready endpoint. `kube-noob prove` must say the
 same. For every file, the object kube-noob expects is compared with what the API server makes of it.
 
+`STARTS` are changes whose new pods cannot start (G711, G712, G713): for want of a node, or of something the template
+names. There the pods that are ready are counted, since the others are made and wait.
+
 Usage: python scripts/edits_kind_test.py --out edits.json   (needs kubectl on a disposable cluster)
 """
 
@@ -52,6 +55,31 @@ CASES: list[tuple[str, str, int, int, bool, str]] = [
     ("edit-written-out", "", 3, 0, True, "allow"),
     ("edit-autoscaler-lower", "", 2, 0, True, "allow"),
     ("edit-autoscaler-fights", "scale deploy/web --replicas=6", ANY, 4, True, "deny"),
+]  # fmt: skip
+
+#: name, what the change puts into the pod, how many old and new pods are ready afterwards, where plan says it, and the
+#: verdict. The last three are about what comes later: a pod that is lost, a drain, a claim.
+STARTS: list[tuple[str, Obj, int, int, str, str]] = [
+    ("start-too-big", {"box": {"resources": {"requests": {"cpu": "1000"}}}}, 3, 0, "strands", "deny"),
+    ("start-too-big-one-down", {"box": {"resources": {"requests": {"cpu": "1000"}}}}, 2, 0, "strands", "deny"),
+    ("start-no-such-node", {"spec": {"nodeSelector": {"kube-noob.test/none": "x"}}}, 3, 0, "strands", "deny"),
+    ("start-config-missing", {"box": {"envFrom": [{"configMapRef": {"name": "gone"}}]}}, 3, 0, "fails", "deny"),
+    ("start-key-missing", {"box": {"env": [{"name": "A", "valueFrom": {"configMapKeyRef": {
+        "name": "here", "key": "gone"}}}]}}, 3, 0, "fails", "deny"),
+    ("start-config-optional", {"box": {"envFrom": [{"configMapRef": {"name": "gone", "optional": True}}]}}, 0, 3, "",
+     "allow"),
+    ("start-config-there", {"box": {"envFrom": [{"configMapRef": {"name": "here"}}]}}, 0, 3, "", "allow"),
+    ("start-volume-missing", {"spec": {"volumes": [{"name": "v", "configMap": {"name": "gone"}}]}}, 3, 0, "fails",
+     "deny"),
+    ("start-claim-missing", {"spec": {"volumes": [{"name": "v", "persistentVolumeClaim": {"claimName": "gone"}}]}}, 3,
+     0, "fails", "deny"),
+    ("start-account-missing", {"spec": {"serviceAccountName": "gone"}}, 3, 0, "refuses", "deny"),
+    ("start-class-missing", {"spec": {"priorityClassName": "gone"}}, 3, 0, "refuses", "deny"),
+    ("start-secret-missing", {"box": {"envFrom": [{"secretRef": {"name": "gone"}}]}}, 3, 0, "", "not-determined"),
+    ("start-key-taken-out", {"box": {"env": [{"name": "A", "valueFrom": {"configMapKeyRef": {
+        "name": "here", "key": "a"}}}]}}, 2, 0, "later", "deny"),
+    ("start-budget", {}, 3, 0, "traps", "deny"),
+    ("start-claim-class", {}, 3, 0, "fails", "deny"),
 ]  # fmt: skip
 
 
@@ -178,6 +206,91 @@ def run_case(name: str, line: str, old: int, new: int, answers: bool, verdict: s
     return problems
 
 
+def changed(web: Obj, more: Obj) -> Obj:
+    out = copy.deepcopy(web)
+    spec = out["spec"]["template"]["spec"]
+    spec |= more.get("spec", {})
+    spec["containers"][0] |= more.get("box", {})
+    return out
+
+
+def start(name: str, ns: str, more: Obj) -> tuple[list[Obj], list[Obj]]:
+    """What is there, and the files of the change. tests/test_plan_starts.py asks plan about both without a cluster."""
+    web, service = app(ns)
+    down = int(name == "start-too-big-one-down")
+    web["spec"]["strategy"] = {"rollingUpdate": {"maxUnavailable": down, "maxSurge": 1 - down}}
+    config = {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "here", "namespace": ns},
+              "data": {"a": "1", "b": "2"}}  # fmt: skip
+    if name == "start-key-taken-out":
+        web = changed(web, more)
+        return [config, web, service], [{**config, "data": {"b": "2"}}]
+    there = [config, web, service]
+    if name == "start-budget":
+        meta = {"name": "web", "namespace": ns}
+        spec: Obj = {"minAvailable": 3, "selector": {"matchLabels": {"app": "web"}}}
+        return there, [{"apiVersion": "policy/v1", "kind": "PodDisruptionBudget", "metadata": meta, "spec": spec}]
+    if name == "start-claim-class":
+        meta = {"name": "data", "namespace": ns}
+        spec = {"storageClassName": "gone", "accessModes": ["ReadWriteOnce"],
+                "resources": {"requests": {"storage": "1Mi"}}}  # fmt: skip
+        return there, [{"apiVersion": "v1", "kind": "PersistentVolumeClaim", "metadata": meta, "spec": spec}]
+    return there, [changed(web, more)]
+
+
+def run_start(name: str, more: Obj, old: int, new: int, where: str, verdict: str) -> list[str]:
+    ns, problems = f"kn-{name}", []
+    kind.kubectl("create", "namespace", ns)
+    there, files = start(name, ns, more)
+    kind.apply(there)
+    before = kind.settle(ns, lambda s: s["ready"] == 3 and s["answers"], 180)
+    if before["ready"] != 3:
+        return [f"the application never became ready: {before}"]
+    with tempfile.TemporaryDirectory(dir=Path.cwd()) as tmp:
+        path = Path(tmp) / "app.json"
+        path.write_text(json.dumps({"apiVersion": "v1", "kind": "List", "items": files}), encoding="utf-8")
+        command = f"kubectl -n {ns} apply -f {path.relative_to(Path.cwd())}"
+        code, said = kind.noob("plan", command)
+        kind.kubectl(*command.split()[1:])
+    some_pod = sorted(before["uids"].values())[0]
+    if name == "start-key-taken-out":
+        kind.kubectl("-n", ns, "delete", "pod", some_pod)
+    elif name == "start-budget":
+        kind.settle(
+            ns, lambda s: bool(kind.items("poddisruptionbudgets", ns)[0].get("status", {}).get("expectedPods")), 60
+        )
+        body = {"apiVersion": "policy/v1", "kind": "Eviction", "metadata": {"name": some_pod, "namespace": ns}}
+        try:
+            kind.kubectl("create", "--raw", f"/api/v1/namespaces/{ns}/pods/{some_pod}/eviction", "-f", "-",
+                         stdin=json.dumps(body))  # fmt: skip
+            problems.append("the pod was evicted, and plan says that the budget lets none go")
+        except RuntimeError as exc:
+            if "disruption budget" not in str(exc):
+                problems.append(f"the eviction failed for another reason: {exc}")
+
+    def count() -> tuple[int, int]:
+        live = [p for p in kind.items("pods", ns) if not p["metadata"].get("deletionTimestamp")]
+        ready = {p["metadata"]["uid"] for p in live if any(
+            c["type"] == "Ready" and c["status"] == "True" for c in p["status"].get("conditions", []))}  # fmt: skip
+        return len(ready & set(before["uids"])), len(ready - set(before["uids"]))
+
+    kind.settle(ns, lambda s: count() == (old, new), 240, 30)
+    if (seen := count()) != (old, new):
+        problems.append(f"old and new pods that are ready: {seen}, and the case expects {(old, new)}")
+    if name == "start-claim-class" and kind.items("persistentvolumeclaims", ns)[0]["status"]["phase"] != "Pending":
+        problems.append("the claim got a volume")
+    if said["verdict"] != verdict or (where and not said[where]):
+        rest = {k: said[k] for k in ("strands", "fails", "refuses", "later", "traps", "notDetermined")}
+        problems.append(
+            f"plan says {said['verdict']} (exit {code}), expected {verdict} under {where or 'nothing'}: {rest}"
+        )
+    less = f"stops with {old} old and 0 new pods"
+    if (where in {"strands", "refuses"} or (where == "fails" and name != "start-claim-class")) and not any(
+        less in x for x in said[where]
+    ):
+        problems.append(f"{old} old pods stay, and plan says {said[where]}")
+    return problems
+
+
 def reached(ns: str) -> bool:
     """Whether the Service has a ready address with a port to send to."""
     found = [e for e in kind.items("endpoints", ns) if e["metadata"]["name"] == "web"]
@@ -191,9 +304,11 @@ def main() -> int:
     server = json.loads(kind.kubectl("version", "-o", "json"))["serverVersion"]["gitVersion"]
     record: Obj = {"kubernetes": server, "cases": {}}
 
-    def one(case: tuple[str, str, int, int, bool, str]) -> list[str]:
+    every: list[Any] = [*CASES, *STARTS]
+
+    def one(case: Any) -> list[str]:
         try:
-            return run_case(*case)
+            return (run_start if case in STARTS else run_case)(*case)
         except (RuntimeError, subprocess.SubprocessError, LookupError, ValueError) as exc:
             return [f"the case did not run: {exc}"]
         finally:
@@ -201,14 +316,14 @@ def main() -> int:
 
     with tempfile.TemporaryDirectory() as home, ThreadPoolExecutor(6) as pool:
         os.environ["KUBE_NOOB_DATA_DIR"] = home
-        for case, problems in zip(CASES, pool.map(one, CASES), strict=True):
+        for case, problems in zip(every, pool.map(one, every), strict=True):
             print(f"{'FAIL' if problems else 'ok  '} {case[0]}: {'; '.join(problems) or 'as predicted'}", flush=True)
             for p in problems:
                 print(f"::error title=plan {case[0]} on {server}::{p}")
             record["cases"][case[0]] = problems
     Path(a.out).write_text(json.dumps(record, indent=1) + "\n", encoding="utf-8")
     wrong = [n for n, p in record["cases"].items() if p]
-    right = f"{len(CASES) - len(wrong)} of {len(CASES)} predictions matched the cluster"
+    right = f"{len(every) - len(wrong)} of {len(every)} predictions matched the cluster"
     print(f"::notice title=edit accuracy on {server}::{right}")
     return 1 if wrong else 0
 

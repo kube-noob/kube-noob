@@ -170,6 +170,29 @@ CROWD = {
     "crowd-apart": "Two pods that must be on two nodes and one node: the second waits, whoever is there",
     "crowd-spread": "Two pods a topology spread keeps apart, and one node: the same",
 }
+START = {
+    "start-too-big": "Apply a size that no node has: nothing is replaced",
+    "start-too-big-one-down": "The same when one pod may be down: it is lost",
+    "start-no-such-node": "A node selector that no node meets",
+    "start-config-missing": "A ConfigMap that is not there",
+    "start-key-missing": "A key that its ConfigMap does not have",
+    "start-config-optional": "The same ConfigMap, marked optional: a rollout",
+    "start-config-there": "A ConfigMap that is there: a rollout",
+    "start-volume-missing": "A volume from a ConfigMap that is not there",
+    "start-claim-missing": "A volume claim that is not there",
+    "start-account-missing": "A ServiceAccount that is not there",
+    "start-class-missing": "A PriorityClass that is not there",
+    "start-secret-missing": "A Secret that is not there: plan says that it does not know",
+    "start-key-taken-out": "Take a key out of a ConfigMap, then lose a pod that needs it: it does not come back",
+    "start-budget": "A budget that wants all of the pods: an eviction is refused",
+    "start-claim-class": "A new claim with a StorageClass that is not there: it waits",
+}
+HOOK = {
+    "hook-added": "Add a webhook that fails closed and that nothing answers: pods are refused",
+    "hook-added-open": "The same with `Ignore`: pods are let in",
+    "hook-closed": "Change it from `Ignore` to `Fail`: pods are refused",
+    "hook-deleted": "Delete one that refuses everything because it is down: pods are let in again",
+}
 REHEARSE = {
     "rehearse-passes": "Three copies with a budget: every node drains and the Service answers throughout",
     "rehearse-apart": "Three copies that must be apart, on three nodes: one waits while each node is away",
@@ -200,7 +223,8 @@ WEBHOOK = {
 #: Cases that were run once and are asked another way now. Their misses stay on the page.
 RETIRED = {"subresources-only": "A rule for `pods/*`, predicted to leave pods out"}
 WORDS = {**PLAN, **DRAIN, **QUOTA, **EDIT, **PATHS, **ORDERED, **POD_SECURITY, **TAKES_BACK, **RIGHTS, **CROWD,
-         **REHEARSE, **WEBHOOK, **RETIRED}  # fmt: skip
+         **START,
+         **HOOK, **REHEARSE, **WEBHOOK, **RETIRED}  # fmt: skip
 KINDS = (("plan", "`kube-noob plan`: what a command does", PLAN),
          ("drain", "`kube-noob plan 'kubectl drain ...'`: which pods no other node takes", DRAIN),
          ("quota", "`kube-noob plan`: what a ResourceQuota refuses", QUOTA),
@@ -211,6 +235,8 @@ KINDS = (("plan", "`kube-noob plan`: what a command does", PLAN),
          ("back", "`kube-noob plan`: what `kubectl apply` takes back", TAKES_BACK),
          ("rights", "`kube-noob plan`: who loses and gains access by a change to RBAC", RIGHTS),
          ("crowd", "`kube-noob plan`: whom new pods push out", CROWD),
+         ("start", "`kube-noob plan`: new pods that cannot start", START),
+         ("hook", "`kube-noob plan`: a webhook that is added, changed or deleted", HOOK),
          ("rehearse", "`kube-noob rehearse`: what an upgrade of every node does", REHEARSE),
          ("webhook", "`kube-noob policy outage`: what a webhook that is down does", WEBHOOK))  # fmt: skip
 
@@ -318,8 +344,9 @@ def page(record: list[dict[str, Any]]) -> str:
         "- Each prediction is one small case: a Deployment, a StatefulSet with volumes, two Services, or one webhook. "
         "Your cluster is not that small.",
         "- `helm uninstall` is modelled and tested, and not run on a real cluster yet.",
-        "- Clients that reach pods without a Service are not seen. Whether another node takes a pod is predicted for a "
-        "drain only, by the rules of the default scheduler; how many volumes a node may attach is not read.",
+        "- Clients that reach pods without a Service are not seen. Whether a node takes a pod is predicted for "
+        "a drain and for new pods, by the rules of the default scheduler; how many volumes a node may attach is not "
+        "read.",
         "",
         "Got one that is wrong? Open an issue with the command and what happened: it becomes a case here.",
         "",

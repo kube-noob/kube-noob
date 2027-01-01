@@ -20,7 +20,11 @@ from kube_noob.vuln.kev import parse
 
 NOON = dt.datetime(2027, 1, 1, 12, 20, tzinfo=dt.UTC)
 KEV = json.dumps(
-    {"catalogVersion": "1", "count": 1, "vulnerabilities": [{"cveID": "CVE-2026-0001", "dateAdded": "2026-12-31", "dueDate": "2027-01-21"}]}
+    {
+        "catalogVersion": "1",
+        "count": 1,
+        "vulnerabilities": [{"cveID": "CVE-2026-0001", "dateAdded": "2026-12-31", "dueDate": "2027-01-21"}],
+    }
 )
 
 
