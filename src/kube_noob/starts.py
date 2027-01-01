@@ -24,8 +24,9 @@ from collections.abc import Iterator, Sequence
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any, NamedTuple
 
-from kube_noob import change, impact, quota, rights, room
+from kube_noob import change, contradicts, impact, quota, rights, room
 from kube_noob.impact import _active, _controller, _count, _meta, _name, _ns, _ready, _strings, _sub
+from kube_noob.vuln.rank import parse_ref
 
 if TYPE_CHECKING:
     from kube_noob.impact import _Model
@@ -231,6 +232,13 @@ def lacks(m: _Model, who: str, workload: Obj, template: Any) -> tuple[list[str],
             refused.append(f"there is no PriorityClass {r.name}, so the API server refuses its new pods")
         else:
             (refused if r.kind in _REFUSED else waits).append(_said(r, ns, how))
+    kind = who.split(" ", 1)[0]
+    ran = (
+        [p for p in m.pods_of(kind, workload) if _active(p)]
+        if kind in {"Deployment", "StatefulSet", "DaemonSet"}
+        else []
+    )
+    waits += [f"{w}, which a node never starts" for w in contradicts.not_root(_sub(template, "spec"), ran)[0].values()]
     if unknown and not refused and not waits:
         names = list(dict.fromkeys(f"{r.kind} {r.name}{f' (key {r.key})' if r.key else ''}" for r in unknown))
         secret = ". Secrets are never read from a cluster" if any(r.kind == "Secret" for r in unknown) else ""
@@ -516,12 +524,12 @@ def judge(m: _Model, asks: list[quota.Ask]) -> list[quota.Ask]:
         try:
             x = quota.answer(q, a, [a.pods[0] if a.pods else {}], _ready)
         except room.Unknown as exc:
+            if refused or waits:  # that none starts is known, and only what becomes of the old ones is not
+                getattr(m.out, where).append(f"{a.who}: no new pod of it starts: {_all(refused or waits)}")
+                m.miss(f"how many pods {a.who} keeps is not known: {exc}")
+                continue
             m.out.notes.append(f"whether the nodes have room for the new pods of {a.who} is not known: {exc}")
             out.append(a)
-            continue
-        except quota.Unknown as exc:
-            why = getattr(q, "why", "")
-            m.miss(f"{f'{why}. ' if isinstance(why, str) and why else ''}What becomes of {a.who} is not known: {exc}")
             continue
         if x.ok:
             out.append(a)
@@ -592,6 +600,69 @@ def _templates(m: _Model, ns: str, asked: set[tuple[str, str, str]]) -> Iterator
             if _controller(o) is not None or key in asked or key in m.edited:
                 continue
             yield f"{kind} {ns}/{_name(o)}", o, impact.template_of(o)
+
+
+# -- what nothing here shows ----------------------------------------------------------------------------------------
+
+
+def _pulls(box: Obj) -> bool:
+    """Whether the kubelet asks the registry even when the node has the image (defaults.go, parsers.ParseImageName)."""
+    how, image = box.get("imagePullPolicy"), str(box.get("image"))
+    if how in {"Always", "IfNotPresent", "Never"}:
+        return bool(how == "Always")
+    return "@" not in image and parse_ref(image).tag in {"", "latest"}
+
+
+def image_shown(m: _Model, box: Obj) -> str:
+    """What here shows that a node gets this image, or "". A list that does not have it shows nothing: a node names no
+    more than fifty of its images, and one that was never pulled can be a good one."""
+    image = box.get("image")
+    look = m.w.look if isinstance(m.w, impact.FileWorld) else m.items
+    for p in look("pods", None) or []:
+        held = [*_dicts(_sub(p, "spec", "containers")), *_dicts(_sub(p, "spec", "initContainers"))]
+        names = {c.get("name") for c in held if c.get("image") == image}
+        said = [*_dicts(_sub(p, "status", "containerStatuses")), *_dicts(_sub(p, "status", "initContainerStatuses"))]
+        if any(c.get("name") in names and (c.get("ready") is True or _sub(c, "state", "running")) for c in said):
+            return f"pod {_ns(p)}/{_name(p)} runs it"
+    nodes = look("nodes", None) or []
+    want = parse_ref(str(image))
+    if nodes and not _pulls(box) and all(
+        any(parse_ref(n) == want or (want.digest and parse_ref(n).digest == want.digest)
+            for i in _dicts(_sub(o, "status", "images")) for n in i.get("names") or [] if isinstance(n, str))
+        for o in nodes
+    ):  # fmt: skip
+        return "every node has it"
+    return ""
+
+
+def unshown(m: _Model, who: str, old: Any, new: Any) -> None:
+    """The new pods of a workload, and what nothing here shows about their start. That is no claim that they fail."""
+    if any(x.startswith(f"{who}: ") for x in m.out.unshown):
+        return
+    why = [
+        f"no pod that runs and no node here shows that the image {str(c.get('image'))[:200]} can be had"
+        for c in _boxes_of(new)
+        if not image_shown(m, c)
+    ]
+    if old != new:
+        why.append("what its program does with the change is not known" if old is not None
+                   else "it is new, and what its program does is not known")  # fmt: skip
+    if why:
+        m.out.unshown.append(f"{who}: " + "; ".join(dict.fromkeys(why)))
+
+
+def unshown_of(m: _Model, asks: Sequence[quota.Ask]) -> None:
+    """The same for new pods that are like the old ones: of a restart, a scale-up, a pod that is deleted or moved."""
+    for a in asks:
+        unshown(m, a.who, a.template, a.template)
+    for p in m.returning:
+        ns, kind, name = m._top(p)
+        unshown(m, f"{kind} {ns}/{name}", {"spec": p.get("spec")}, {"spec": p.get("spec")})
+
+
+def _boxes_of(template: Any) -> list[Obj]:
+    spec = _sub(template, "spec")
+    return [*_dicts(_sub(spec, "initContainers")), *_dicts(_sub(spec, "containers"))]
 
 
 # -- a claim --------------------------------------------------------------------------------------------------------

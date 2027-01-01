@@ -1,0 +1,1204 @@
+{
+ "generationTime": "0001-01-01T00:00:00Z",
+ "summaryDetails": {
+  "controls": {
+   "C-0001": {
+    "name": "Forbidden Container Registries",
+    "status": "skipped"
+   },
+   "C-0013": {
+    "name": "Non-root containers",
+    "status": "failed"
+   },
+   "C-0016": {
+    "name": "Allow privilege escalation",
+    "status": "failed"
+   },
+   "C-0017": {
+    "name": "Immutable container filesystem",
+    "status": "failed"
+   },
+   "C-0034": {
+    "name": "Automatic mapping of service account",
+    "status": "failed"
+   },
+   "C-0041": {
+    "name": "HostNetwork access",
+    "status": "failed"
+   },
+   "C-0042": {
+    "name": "SSH server running inside container",
+    "status": "passed"
+   },
+   "C-0045": {
+    "name": "Writable hostPath mount",
+    "status": "failed"
+   },
+   "C-0048": {
+    "name": "HostPath mount",
+    "status": "failed"
+   },
+   "C-0055": {
+    "name": "Linux hardening",
+    "status": "failed"
+   },
+   "C-0057": {
+    "name": "Privileged container",
+    "status": "failed"
+   },
+   "C-0193": {
+    "name": "Minimize the admission of privileged containers",
+    "status": "failed"
+   },
+   "C-0197": {
+    "name": "Minimize the admission of containers with allowPrivilegeEscalation",
+    "status": "failed"
+   },
+   "C-0210": {
+    "name": "Ensure that the seccomp profile is set to docker/default in your pod definitions",
+    "status": "failed"
+   },
+   "C-0211": {
+    "name": "Apply Security Context to Your Pods and Containers",
+    "status": "failed"
+   },
+   "C-0236": {
+    "name": "Verify image signature",
+    "status": "failed"
+   },
+   "C-0270": {
+    "name": "Ensure CPU limits are set",
+    "status": "failed"
+   }
+  }
+ },
+ "results": [
+  {
+   "resourceID": "/shop/Deployment/web",
+   "controls": [
+    {
+     "controlID": "C-0042",
+     "name": "SSH server running inside container",
+     "status": {
+      "status": "passed"
+     },
+     "rules": [
+      {
+       "name": "rule-can-ssh-to-pod-v1",
+       "status": "passed",
+       "subStatus": ""
+      }
+     ],
+     "severity": "Low"
+    }
+   ]
+  },
+  {
+   "resourceID": "path=2002393460/api=apps/v1/shop/Deployment/web",
+   "controls": [
+    {
+     "controlID": "C-0270",
+     "name": "Ensure CPU limits are set",
+     "status": {
+      "status": "failed"
+     },
+     "rules": [
+      {
+       "name": "resources-cpu-limits",
+       "status": "failed",
+       "subStatus": "",
+       "paths": [
+        {
+         "resourceID": "path=2002393460/api=apps/v1/shop/Deployment/web",
+         "fixPath": {
+          "path": "spec.template.spec.containers[0].resources.limits.cpu",
+          "value": "YOUR_VALUE"
+         }
+        }
+       ]
+      }
+     ],
+     "severity": "High"
+    },
+    {
+     "controlID": "C-0048",
+     "name": "HostPath mount",
+     "status": {
+      "status": "passed"
+     },
+     "rules": [
+      {
+       "name": "alert-any-hostpath",
+       "status": "passed",
+       "subStatus": ""
+      }
+     ],
+     "severity": "High"
+    },
+    {
+     "controlID": "C-0016",
+     "name": "Allow privilege escalation",
+     "status": {
+      "status": "failed"
+     },
+     "rules": [
+      {
+       "name": "rule-allow-privilege-escalation",
+       "status": "failed",
+       "subStatus": "",
+       "paths": [
+        {
+         "resourceID": "path=2002393460/api=apps/v1/shop/Deployment/web",
+         "fixPath": {
+          "path": "spec.template.spec.containers[0].securityContext.allowPrivilegeEscalation",
+          "value": "false"
+         }
+        },
+        {
+         "resourceID": "path=2002393460/api=apps/v1/shop/Deployment/web",
+         "fixPath": {
+          "path": "spec.template.spec.containers[0].securityContext.privileged",
+          "value": "false"
+         }
+        }
+       ]
+      }
+     ],
+     "severity": "Medium"
+    },
+    {
+     "controlID": "C-0211",
+     "name": "Apply Security Context to Your Pods and Containers",
+     "status": {
+      "status": "failed"
+     },
+     "rules": [
+      {
+       "name": "rule-privilege-escalation",
+       "status": "passed",
+       "subStatus": ""
+      },
+      {
+       "name": "immutable-container-filesystem",
+       "status": "failed",
+       "subStatus": "",
+       "paths": [
+        {
+         "resourceID": "path=2002393460/api=apps/v1/shop/Deployment/web",
+         "fixPath": {
+          "path": "spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem",
+          "value": "true"
+         }
+        }
+       ]
+      },
+      {
+       "name": "non-root-containers",
+       "status": "failed",
+       "subStatus": "",
+       "paths": [
+        {
+         "resourceID": "path=2002393460/api=apps/v1/shop/Deployment/web",
+         "fixPath": {
+          "path": "spec.template.spec.containers[0].securityContext.runAsNonRoot",
+          "value": "true"
+         }
+        },
+        {
+         "resourceID": "path=2002393460/api=apps/v1/shop/Deployment/web",
+         "fixPath": {
+          "path": "spec.template.spec.containers[0].securityContext.runAsGroup",
+          "value": "1000"
+         }
+        }
+       ]
+      },
+      {
+       "name": "drop-capability-netraw",
+       "status": "failed",
+       "subStatus": "",
+       "paths": [
+        {
+         "resourceID": "path=2002393460/api=apps/v1/shop/Deployment/web",
+         "fixPath": {
+          "path": "spec.template.spec.containers[0].securityContext.capabilities.drop[0]",
+          "value": "NET_RAW"
+         }
+        }
+       ]
+      },
+      {
+       "name": "set-seLinuxOptions",
+       "status": "failed",
+       "subStatus": "",
+       "paths": [
+        {
+         "resourceID": "path=2002393460/api=apps/v1/shop/Deployment/web",
+         "fixPath": {
+          "path": "spec.template.spec.containers[0].securityContext.seLinuxOptions",
+          "value": "YOUR_VALUE"
+         }
+        }
+       ]
+      },
+      {
+       "name": "set-seccomp-profile",
+       "status": "failed",
+       "subStatus": "",
+       "paths": [
+        {
+         "resourceID": "path=2002393460/api=apps/v1/shop/Deployment/web",
+         "fixPath": {
+          "path": "spec.template.spec.containers[0].securityContext.seccompProfile",
+          "value": "YOUR_VALUE"
+         }
+        }
+       ]
+      },
+      {
+       "name": "set-procmount-default",
+       "status": "passed",
+       "subStatus": ""
+      },
+      {
+       "name": "set-fsgroup-value",
+       "status": "passed",
+       "subStatus": ""
+      },
+      {
+       "name": "set-fsgroupchangepolicy-value",
+       "status": "passed",
+       "subStatus": ""
+      },
+      {
+       "name": "set-sysctls-params",
+       "status": "passed",
+       "subStatus": ""
+      },
+      {
+       "name": "set-supplementalgroups-values",
+       "status": "passed",
+       "subStatus": ""
+      },
+      {
+       "name": "rule-allow-privilege-escalation",
+       "status": "failed",
+       "subStatus": "",
+       "paths": [
+        {
+         "resourceID": "path=2002393460/api=apps/v1/shop/Deployment/web",
+         "fixPath": {
+          "path": "spec.template.spec.containers[0].securityContext.allowPrivilegeEscalation",
+          "value": "false"
+         }
+        },
+        {
+         "resourceID": "path=2002393460/api=apps/v1/shop/Deployment/web",
+         "fixPath": {
+          "path": "spec.template.spec.containers[0].securityContext.privileged",
+          "value": "false"
+         }
+        }
+       ]
+      },
+      {
+       "name": "set-gmsacredentialspecname-value",
+       "status": "passed",
+       "subStatus": ""
+      },
+      {
+       "name": "set-hostprocess-true",
+       "status": "passed",
+       "subStatus": ""
+      },
+      {
+       "name": "set-runasusername-value",
+       "status": "passed",
+       "subStatus": ""
+      }
+     ],
+     "severity": "High"
+    },
+    {
+     "controlID": "C-0057",
+     "name": "Privileged container",
+     "status": {
+      "status": "passed"
+     },
+     "rules": [
+      {
+       "name": "rule-privilege-escalation",
+       "status": "passed",
+       "subStatus": ""
+      }
+     ],
+     "severity": "High"
+    },
+    {
+     "controlID": "C-0017",
+     "name": "Immutable container filesystem",
+     "status": {
+      "status": "failed"
+     },
+     "rules": [
+      {
+       "name": "immutable-container-filesystem",
+       "status": "failed",
+       "subStatus": "",
+       "paths": [
+        {
+         "resourceID": "path=2002393460/api=apps/v1/shop/Deployment/web",
+         "fixPath": {
+          "path": "spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem",
+          "value": "true"
+         }
+        }
+       ]
+      }
+     ],
+     "severity": "Low"
+    },
+    {
+     "controlID": "C-0055",
+     "name": "Linux hardening",
+     "status": {
+      "status": "failed"
+     },
+     "rules": [
+      {
+       "name": "linux-hardening",
+       "status": "failed",
+       "subStatus": "",
+       "paths": [
+        {
+         "resourceID": "path=2002393460/api=apps/v1/shop/Deployment/web",
+         "fixPath": {
+          "path": "spec.template.spec.containers[0].securityContext.seccompProfile",
+          "value": "YOUR_VALUE"
+         }
+        }
+       ]
+      }
+     ],
+     "severity": "Medium"
+    },
+    {
+     "controlID": "C-0001",
+     "name": "Forbidden Container Registries",
+     "status": {
+      "status": "skipped",
+      "subStatus": "configuration",
+      "info": "Control configurations are empty (docs: https://kubescape.io/docs/frameworks-and-controls/configuring-controls)"
+     },
+     "rules": [
+      {
+       "controlConfigurations": {
+        "publicRegistries": [],
+        "untrustedRegistries": []
+       },
+       "name": "rule-identify-blocklisted-image-registries-v1",
+       "status": "passed",
+       "subStatus": ""
+      }
+     ],
+     "severity": "High"
+    },
+    {
+     "controlID": "C-0045",
+     "name": "Writable hostPath mount",
+     "status": {
+      "status": "passed"
+     },
+     "rules": [
+      {
+       "name": "alert-rw-hostpath",
+       "status": "passed",
+       "subStatus": ""
+      }
+     ],
+     "severity": "High"
+    },
+    {
+     "controlID": "C-0013",
+     "name": "Non-root containers",
+     "status": {
+      "status": "failed"
+     },
+     "rules": [
+      {
+       "name": "non-root-containers",
+       "status": "failed",
+       "subStatus": "",
+       "paths": [
+        {
+         "resourceID": "path=2002393460/api=apps/v1/shop/Deployment/web",
+         "fixPath": {
+          "path": "spec.template.spec.containers[0].securityContext.runAsNonRoot",
+          "value": "true"
+         }
+        },
+        {
+         "resourceID": "path=2002393460/api=apps/v1/shop/Deployment/web",
+         "fixPath": {
+          "path": "spec.template.spec.containers[0].securityContext.runAsGroup",
+          "value": "1000"
+         }
+        }
+       ]
+      }
+     ],
+     "severity": "Medium"
+    },
+    {
+     "controlID": "C-0034",
+     "name": "Automatic mapping of service account",
+     "status": {
+      "status": "failed"
+     },
+     "rules": [
+      {
+       "name": "automount-service-account",
+       "status": "failed",
+       "subStatus": "",
+       "paths": [
+        {
+         "resourceID": "path=2002393460/api=apps/v1/shop/Deployment/web",
+         "fixPath": {
+          "path": "spec.template.spec.automountServiceAccountToken",
+          "value": "false"
+         }
+        }
+       ]
+      }
+     ],
+     "severity": "Medium"
+    },
+    {
+     "controlID": "C-0236",
+     "name": "Verify image signature",
+     "status": {
+      "status": "failed"
+     },
+     "rules": [
+      {
+       "controlConfigurations": {
+        "cosignRequireTransparencyLog": [
+         "true"
+        ],
+        "trustedCosignPublicKeys": []
+       },
+       "name": "verify-image-signature",
+       "status": "failed",
+       "subStatus": "",
+       "paths": [
+        {
+         "resourceID": "path=2002393460/api=apps/v1/shop/Deployment/web",
+         "failedPath": "spec.template.spec.containers[0].image",
+         "fixPath": {
+          "path": "",
+          "value": ""
+         }
+        },
+        {
+         "resourceID": "path=2002393460/api=apps/v1/shop/Deployment/web",
+         "reviewPath": "spec.template.spec.containers[0].image",
+         "fixPath": {
+          "path": "",
+          "value": ""
+         }
+        }
+       ]
+      }
+     ],
+     "severity": "High"
+    },
+    {
+     "controlID": "C-0041",
+     "name": "HostNetwork access",
+     "status": {
+      "status": "passed"
+     },
+     "rules": [
+      {
+       "name": "host-network-access",
+       "status": "passed",
+       "subStatus": ""
+      }
+     ],
+     "severity": "High"
+    },
+    {
+     "controlID": "C-0210",
+     "name": "Ensure that the seccomp profile is set to docker/default in your pod definitions",
+     "status": {
+      "status": "failed"
+     },
+     "rules": [
+      {
+       "name": "set-seccomp-profile-RuntimeDefault",
+       "status": "failed",
+       "subStatus": "",
+       "paths": [
+        {
+         "resourceID": "path=2002393460/api=apps/v1/shop/Deployment/web",
+         "fixPath": {
+          "path": "spec.template.spec.containers[0].securityContext.seccompProfile.type",
+          "value": "RuntimeDefault"
+         }
+        }
+       ]
+      }
+     ],
+     "severity": "Medium"
+    }
+   ]
+  },
+  {
+   "resourceID": "path=2052726317/api=/v1/shop/Service/web",
+   "controls": []
+  },
+  {
+   "resourceID": "path=2035948698/api=apps/v1/shop/DaemonSet/logs",
+   "controls": [
+    {
+     "controlID": "C-0270",
+     "name": "Ensure CPU limits are set",
+     "status": {
+      "status": "failed"
+     },
+     "rules": [
+      {
+       "name": "resources-cpu-limits",
+       "status": "failed",
+       "subStatus": "",
+       "paths": [
+        {
+         "resourceID": "path=2035948698/api=apps/v1/shop/DaemonSet/logs",
+         "fixPath": {
+          "path": "spec.template.spec.containers[0].resources.limits.cpu",
+          "value": "YOUR_VALUE"
+         }
+        }
+       ]
+      }
+     ],
+     "severity": "High"
+    },
+    {
+     "controlID": "C-0048",
+     "name": "HostPath mount",
+     "status": {
+      "status": "failed"
+     },
+     "rules": [
+      {
+       "name": "alert-any-hostpath",
+       "status": "failed",
+       "subStatus": "",
+       "paths": [
+        {
+         "resourceID": "path=2035948698/api=apps/v1/shop/DaemonSet/logs",
+         "failedPath": "spec.template.spec.volumes[0]",
+         "fixPath": {
+          "path": "",
+          "value": ""
+         }
+        },
+        {
+         "resourceID": "path=2035948698/api=apps/v1/shop/DaemonSet/logs",
+         "failedPath": "spec.template.spec.containers[0].volumeMounts[0]",
+         "fixPath": {
+          "path": "",
+          "value": ""
+         }
+        },
+        {
+         "resourceID": "path=2035948698/api=apps/v1/shop/DaemonSet/logs",
+         "deletePath": "spec.template.spec.volumes[0]",
+         "fixPath": {
+          "path": "",
+          "value": ""
+         }
+        },
+        {
+         "resourceID": "path=2035948698/api=apps/v1/shop/DaemonSet/logs",
+         "deletePath": "spec.template.spec.containers[0].volumeMounts[0]",
+         "fixPath": {
+          "path": "",
+          "value": ""
+         }
+        }
+       ]
+      }
+     ],
+     "severity": "High"
+    },
+    {
+     "controlID": "C-0016",
+     "name": "Allow privilege escalation",
+     "status": {
+      "status": "failed"
+     },
+     "rules": [
+      {
+       "name": "rule-allow-privilege-escalation",
+       "status": "failed",
+       "subStatus": "",
+       "paths": [
+        {
+         "resourceID": "path=2035948698/api=apps/v1/shop/DaemonSet/logs",
+         "fixPath": {
+          "path": "spec.template.spec.containers[0].securityContext.allowPrivilegeEscalation",
+          "value": "false"
+         }
+        },
+        {
+         "resourceID": "path=2035948698/api=apps/v1/shop/DaemonSet/logs",
+         "fixPath": {
+          "path": "spec.template.spec.containers[0].securityContext.privileged",
+          "value": "false"
+         }
+        }
+       ]
+      }
+     ],
+     "severity": "Medium"
+    },
+    {
+     "controlID": "C-0211",
+     "name": "Apply Security Context to Your Pods and Containers",
+     "status": {
+      "status": "failed"
+     },
+     "rules": [
+      {
+       "name": "rule-privilege-escalation",
+       "status": "failed",
+       "subStatus": "",
+       "paths": [
+        {
+         "resourceID": "path=2035948698/api=apps/v1/shop/DaemonSet/logs",
+         "failedPath": "spec.template.spec.containers[0].securityContext.privileged",
+         "fixPath": {
+          "path": "",
+          "value": ""
+         }
+        },
+        {
+         "resourceID": "path=2035948698/api=apps/v1/shop/DaemonSet/logs",
+         "deletePath": "spec.template.spec.containers[0].securityContext.privileged",
+         "fixPath": {
+          "path": "",
+          "value": ""
+         }
+        }
+       ]
+      },
+      {
+       "name": "immutable-container-filesystem",
+       "status": "failed",
+       "subStatus": "",
+       "paths": [
+        {
+         "resourceID": "path=2035948698/api=apps/v1/shop/DaemonSet/logs",
+         "fixPath": {
+          "path": "spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem",
+          "value": "true"
+         }
+        }
+       ]
+      },
+      {
+       "name": "non-root-containers",
+       "status": "failed",
+       "subStatus": "",
+       "paths": [
+        {
+         "resourceID": "path=2035948698/api=apps/v1/shop/DaemonSet/logs",
+         "fixPath": {
+          "path": "spec.template.spec.containers[0].securityContext.runAsUser",
+          "value": "1000"
+         }
+        },
+        {
+         "resourceID": "path=2035948698/api=apps/v1/shop/DaemonSet/logs",
+         "fixPath": {
+          "path": "spec.template.spec.containers[0].securityContext.runAsGroup",
+          "value": "1000"
+         }
+        }
+       ]
+      },
+      {
+       "name": "drop-capability-netraw",
+       "status": "failed",
+       "subStatus": "",
+       "paths": [
+        {
+         "resourceID": "path=2035948698/api=apps/v1/shop/DaemonSet/logs",
+         "fixPath": {
+          "path": "spec.template.spec.containers[0].securityContext.capabilities.drop[0]",
+          "value": "NET_RAW"
+         }
+        }
+       ]
+      },
+      {
+       "name": "set-seLinuxOptions",
+       "status": "failed",
+       "subStatus": "",
+       "paths": [
+        {
+         "resourceID": "path=2035948698/api=apps/v1/shop/DaemonSet/logs",
+         "fixPath": {
+          "path": "spec.template.spec.containers[0].securityContext.seLinuxOptions",
+          "value": "YOUR_VALUE"
+         }
+        }
+       ]
+      },
+      {
+       "name": "set-seccomp-profile",
+       "status": "failed",
+       "subStatus": "",
+       "paths": [
+        {
+         "resourceID": "path=2035948698/api=apps/v1/shop/DaemonSet/logs",
+         "fixPath": {
+          "path": "spec.template.spec.containers[0].securityContext.seccompProfile",
+          "value": "YOUR_VALUE"
+         }
+        }
+       ]
+      },
+      {
+       "name": "set-procmount-default",
+       "status": "passed",
+       "subStatus": ""
+      },
+      {
+       "name": "set-fsgroup-value",
+       "status": "passed",
+       "subStatus": ""
+      },
+      {
+       "name": "set-fsgroupchangepolicy-value",
+       "status": "passed",
+       "subStatus": ""
+      },
+      {
+       "name": "set-sysctls-params",
+       "status": "passed",
+       "subStatus": ""
+      },
+      {
+       "name": "set-supplementalgroups-values",
+       "status": "passed",
+       "subStatus": ""
+      },
+      {
+       "name": "rule-allow-privilege-escalation",
+       "status": "failed",
+       "subStatus": "",
+       "paths": [
+        {
+         "resourceID": "path=2035948698/api=apps/v1/shop/DaemonSet/logs",
+         "fixPath": {
+          "path": "spec.template.spec.containers[0].securityContext.allowPrivilegeEscalation",
+          "value": "false"
+         }
+        },
+        {
+         "resourceID": "path=2035948698/api=apps/v1/shop/DaemonSet/logs",
+         "fixPath": {
+          "path": "spec.template.spec.containers[0].securityContext.privileged",
+          "value": "false"
+         }
+        }
+       ]
+      },
+      {
+       "name": "set-gmsacredentialspecname-value",
+       "status": "passed",
+       "subStatus": ""
+      },
+      {
+       "name": "set-hostprocess-true",
+       "status": "passed",
+       "subStatus": ""
+      },
+      {
+       "name": "set-runasusername-value",
+       "status": "passed",
+       "subStatus": ""
+      }
+     ],
+     "severity": "High"
+    },
+    {
+     "controlID": "C-0057",
+     "name": "Privileged container",
+     "status": {
+      "status": "failed"
+     },
+     "rules": [
+      {
+       "name": "rule-privilege-escalation",
+       "status": "failed",
+       "subStatus": "",
+       "paths": [
+        {
+         "resourceID": "path=2035948698/api=apps/v1/shop/DaemonSet/logs",
+         "failedPath": "spec.template.spec.containers[0].securityContext.privileged",
+         "fixPath": {
+          "path": "",
+          "value": ""
+         }
+        },
+        {
+         "resourceID": "path=2035948698/api=apps/v1/shop/DaemonSet/logs",
+         "deletePath": "spec.template.spec.containers[0].securityContext.privileged",
+         "fixPath": {
+          "path": "",
+          "value": ""
+         }
+        }
+       ]
+      }
+     ],
+     "severity": "High"
+    },
+    {
+     "controlID": "C-0017",
+     "name": "Immutable container filesystem",
+     "status": {
+      "status": "failed"
+     },
+     "rules": [
+      {
+       "name": "immutable-container-filesystem",
+       "status": "failed",
+       "subStatus": "",
+       "paths": [
+        {
+         "resourceID": "path=2035948698/api=apps/v1/shop/DaemonSet/logs",
+         "fixPath": {
+          "path": "spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem",
+          "value": "true"
+         }
+        }
+       ]
+      }
+     ],
+     "severity": "Low"
+    },
+    {
+     "controlID": "C-0055",
+     "name": "Linux hardening",
+     "status": {
+      "status": "failed"
+     },
+     "rules": [
+      {
+       "name": "linux-hardening",
+       "status": "failed",
+       "subStatus": "",
+       "paths": [
+        {
+         "resourceID": "path=2035948698/api=apps/v1/shop/DaemonSet/logs",
+         "fixPath": {
+          "path": "spec.template.spec.containers[0].securityContext.seccompProfile",
+          "value": "YOUR_VALUE"
+         }
+        }
+       ]
+      }
+     ],
+     "severity": "Medium"
+    },
+    {
+     "controlID": "C-0001",
+     "name": "Forbidden Container Registries",
+     "status": {
+      "status": "skipped",
+      "subStatus": "configuration",
+      "info": "Control configurations are empty (docs: https://kubescape.io/docs/frameworks-and-controls/configuring-controls)"
+     },
+     "rules": [
+      {
+       "controlConfigurations": {
+        "publicRegistries": [],
+        "untrustedRegistries": []
+       },
+       "name": "rule-identify-blocklisted-image-registries-v1",
+       "status": "passed",
+       "subStatus": ""
+      }
+     ],
+     "severity": "High"
+    },
+    {
+     "controlID": "C-0045",
+     "name": "Writable hostPath mount",
+     "status": {
+      "status": "failed"
+     },
+     "rules": [
+      {
+       "name": "alert-rw-hostpath",
+       "status": "failed",
+       "subStatus": "",
+       "paths": [
+        {
+         "resourceID": "path=2035948698/api=apps/v1/shop/DaemonSet/logs",
+         "fixPath": {
+          "path": "spec.template.spec.containers[0].volumeMounts[0].readOnly",
+          "value": "true"
+         }
+        }
+       ]
+      }
+     ],
+     "severity": "High"
+    },
+    {
+     "controlID": "C-0013",
+     "name": "Non-root containers",
+     "status": {
+      "status": "failed"
+     },
+     "rules": [
+      {
+       "name": "non-root-containers",
+       "status": "failed",
+       "subStatus": "",
+       "paths": [
+        {
+         "resourceID": "path=2035948698/api=apps/v1/shop/DaemonSet/logs",
+         "fixPath": {
+          "path": "spec.template.spec.containers[0].securityContext.runAsUser",
+          "value": "1000"
+         }
+        },
+        {
+         "resourceID": "path=2035948698/api=apps/v1/shop/DaemonSet/logs",
+         "fixPath": {
+          "path": "spec.template.spec.containers[0].securityContext.runAsGroup",
+          "value": "1000"
+         }
+        }
+       ]
+      }
+     ],
+     "severity": "Medium"
+    },
+    {
+     "controlID": "C-0034",
+     "name": "Automatic mapping of service account",
+     "status": {
+      "status": "failed"
+     },
+     "rules": [
+      {
+       "name": "automount-service-account",
+       "status": "failed",
+       "subStatus": "",
+       "paths": [
+        {
+         "resourceID": "path=2035948698/api=apps/v1/shop/DaemonSet/logs",
+         "fixPath": {
+          "path": "spec.template.spec.automountServiceAccountToken",
+          "value": "false"
+         }
+        }
+       ]
+      }
+     ],
+     "severity": "Medium"
+    },
+    {
+     "controlID": "C-0236",
+     "name": "Verify image signature",
+     "status": {
+      "status": "failed"
+     },
+     "rules": [
+      {
+       "controlConfigurations": {
+        "cosignRequireTransparencyLog": [
+         "true"
+        ],
+        "trustedCosignPublicKeys": []
+       },
+       "name": "verify-image-signature",
+       "status": "failed",
+       "subStatus": "",
+       "paths": [
+        {
+         "resourceID": "path=2035948698/api=apps/v1/shop/DaemonSet/logs",
+         "failedPath": "spec.template.spec.containers[0].image",
+         "fixPath": {
+          "path": "",
+          "value": ""
+         }
+        },
+        {
+         "resourceID": "path=2035948698/api=apps/v1/shop/DaemonSet/logs",
+         "reviewPath": "spec.template.spec.containers[0].image",
+         "fixPath": {
+          "path": "",
+          "value": ""
+         }
+        }
+       ]
+      }
+     ],
+     "severity": "High"
+    },
+    {
+     "controlID": "C-0041",
+     "name": "HostNetwork access",
+     "status": {
+      "status": "failed"
+     },
+     "rules": [
+      {
+       "name": "host-network-access",
+       "status": "failed",
+       "subStatus": "",
+       "paths": [
+        {
+         "resourceID": "path=2035948698/api=apps/v1/shop/DaemonSet/logs",
+         "failedPath": "spec.template.spec.hostNetwork",
+         "fixPath": {
+          "path": "",
+          "value": ""
+         }
+        },
+        {
+         "resourceID": "path=2035948698/api=apps/v1/shop/DaemonSet/logs",
+         "deletePath": "spec.template.spec.hostNetwork",
+         "fixPath": {
+          "path": "",
+          "value": ""
+         }
+        }
+       ]
+      }
+     ],
+     "severity": "High"
+    },
+    {
+     "controlID": "C-0210",
+     "name": "Ensure that the seccomp profile is set to docker/default in your pod definitions",
+     "status": {
+      "status": "failed"
+     },
+     "rules": [
+      {
+       "name": "set-seccomp-profile-RuntimeDefault",
+       "status": "failed",
+       "subStatus": "",
+       "paths": [
+        {
+         "resourceID": "path=2035948698/api=apps/v1/shop/DaemonSet/logs",
+         "fixPath": {
+          "path": "spec.template.spec.containers[0].securityContext.seccompProfile.type",
+          "value": "RuntimeDefault"
+         }
+        }
+       ]
+      }
+     ],
+     "severity": "Medium"
+    }
+   ]
+  },
+  {
+   "resourceID": "path=2019171079/api=/v1//Namespace/shop",
+   "controls": [
+    {
+     "controlID": "C-0197",
+     "name": "Minimize the admission of containers with allowPrivilegeEscalation",
+     "status": {
+      "status": "failed"
+     },
+     "rules": [
+      {
+       "name": "pod-security-admission-restricted-applied-1",
+       "status": "failed",
+       "subStatus": "",
+       "paths": [
+        {
+         "resourceID": "path=2019171079/api=/v1//Namespace/shop",
+         "fixPath": {
+          "path": "metadata.labels[pod-security.kubernetes.io/enforce]",
+          "value": "restricted"
+         }
+        }
+       ]
+      },
+      {
+       "name": "pod-security-admission-restricted-applied-2",
+       "status": "failed",
+       "subStatus": "",
+       "paths": [
+        {
+         "resourceID": "path=2019171079/api=/v1//Namespace/shop",
+         "fixPath": {
+          "path": "metadata.labels[pod-security.kubernetes.io/enforce]",
+          "value": "restricted"
+         }
+        }
+       ]
+      }
+     ],
+     "severity": "Medium"
+    },
+    {
+     "controlID": "C-0193",
+     "name": "Minimize the admission of privileged containers",
+     "status": {
+      "status": "failed"
+     },
+     "rules": [
+      {
+       "name": "pod-security-admission-baseline-applied-1",
+       "status": "failed",
+       "subStatus": "",
+       "paths": [
+        {
+         "resourceID": "path=2019171079/api=/v1//Namespace/shop",
+         "fixPath": {
+          "path": "metadata.labels[pod-security.kubernetes.io/enforce]",
+          "value": "baseline"
+         }
+        }
+       ]
+      },
+      {
+       "name": "pod-security-admission-baseline-applied-2",
+       "status": "failed",
+       "subStatus": "",
+       "paths": [
+        {
+         "resourceID": "path=2019171079/api=/v1//Namespace/shop",
+         "fixPath": {
+          "path": "metadata.labels[pod-security.kubernetes.io/enforce]",
+          "value": "baseline"
+         }
+        }
+       ]
+      }
+     ],
+     "severity": "High"
+    }
+   ]
+  }
+ ],
+ "metadata": {
+  "scanMetadata": {
+   "note": "cut down from a report of Kubescape 4.0.8"
+  }
+ }
+}

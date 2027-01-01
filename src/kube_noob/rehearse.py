@@ -57,6 +57,7 @@ class _FilesWith(_With, impact.FileWorld):
 
     def __init__(self, world: impact.FileWorld, node: Obj) -> None:
         _With.__init__(self, world, node)
+        self._by = {**world._by, "nodes": [*world._by.get("nodes", []), node]}
 
     items = _With.items
 

@@ -1,0 +1,46 @@
+apiVersion: v1
+kind: Namespace
+metadata: {name: shop}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: web, namespace: shop, labels: {app: web}}
+spec:
+  replicas: 2
+  selector: {matchLabels: {app: web}}
+  template:
+    metadata: {labels: {app: web}}
+    spec:
+      containers:
+      - name: web
+        image: nginx:1.27
+        ports: [{containerPort: 80}]
+        volumeMounts: [{name: cache, mountPath: /var/cache/nginx}]
+      volumes: [{name: cache, emptyDir: {}}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: web, namespace: shop}
+spec: {selector: {app: web}, ports: [{port: 80}]}
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata: {name: logs, namespace: shop}
+spec:
+  selector: {matchLabels: {app: logs}}
+  template:
+    metadata: {labels: {app: logs}}
+    spec:
+      hostNetwork: true
+      containers:
+      - name: logs
+        image: fluent/fluent-bit:3.1
+        securityContext: {privileged: true, runAsUser: 0}
+        volumeMounts: [{name: v, mountPath: /var/log}]
+      volumes: [{name: v, hostPath: {path: /var/log}}]
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: logs-a, namespace: shop, labels: {app: logs}, ownerReferences: [{apiVersion: apps/v1, kind: DaemonSet, name: logs, uid: u1, controller: true}]}
+spec: {nodeName: n1, containers: [{name: logs, image: "fluent/fluent-bit:3.1"}]}
+status: {phase: Running, conditions: [{type: Ready, status: "True"}]}

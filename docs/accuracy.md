@@ -192,6 +192,9 @@ Every week the same predictions are made on the Kubernetes after these, from its
 | A Secret that is not there: plan says that it does not know | right | right | right | right | right |
 | Take a key out of a ConfigMap, then lose a pod that needs it: it does not come back | right | right | right | right | right |
 | A budget that wants all of the pods: an eviction is refused | right | right | right | right | right |
+| Ask a container that runs as root not to: nothing is replaced | not run | not run | not run | not run | not run |
+| The same for one that does not run as root: a rollout | not run | not run | not run | not run | not run |
+| Forbid a privileged container more rights: the API server refuses it | not run | not run | not run | not run | not run |
 | A new claim with a StorageClass that is not there: it waits | right | right | right | right | right |
 
 ## `kube-noob plan`: a webhook that is added, changed or deleted

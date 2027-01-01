@@ -114,7 +114,8 @@ def test_a_level_and_the_templates_that_meet_it_in_one_command() -> None:
     here = _world(_spec())
     space = {**here[0], "metadata": {"name": "shop", "labels": _level("restricted")}}
     file = json.loads(json.dumps({**here[1], "metadata": {"name": "web", "namespace": "shop"}}))
-    file["spec"]["template"]["spec"] = _spec("web:2", **STRICT)
+    # Without a user of its own, a container that asks for runAsNonRoot for the first time may not start (G723).
+    file["spec"]["template"]["spec"] = _spec("web:2", **STRICT, runAsUser=1000)
     r = _plan("kubectl apply -f x", here, space, file)
     assert (r["verdict"], r["later"], r["refuses"]) == ("allow", [], [])
     file["spec"]["template"]["spec"] = _spec("web:2")
@@ -235,7 +236,7 @@ def test_a_template_that_shows_only_later(kind: str, more: Obj, says: str) -> No
 
 
 def test_a_level_and_a_template_are_read_together_whatever_waits() -> None:
-    for spec, then, verdict in ((_spec(**STRICT), WORSE, "deny"), (_spec(), _spec(**STRICT), "allow")):
+    for spec, then, verdict in ((_spec(**STRICT), WORSE, "deny"), (_spec(), _spec(**STRICT, runAsUser=1000), "allow")):
         here = _world(spec, kind="ReplicaSet")
         space = {**here[0], "metadata": {"name": "shop", "labels": _level("restricted")}}
         for files in ([space, _as_file(here[1], then)], [_as_file(here[1], then), space]):

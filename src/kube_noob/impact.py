@@ -627,6 +627,7 @@ class Impact:
     reduces: list[str] = field(default_factory=list)  # Services left with fewer endpoints, but some
     fails: list[str] = field(default_factory=list)  # new pods and claims that are made and wait for what is not there
     traps: list[str] = field(default_factory=list)  # nothing now, and the next restart, drain or upgrade hangs on it
+    unshown: list[str] = field(default_factory=list)  # new pods, and what nothing shows about whether they start (G724)
     notes: list[str] = field(default_factory=list)
     missing: list[str] = field(default_factory=list)  # what this could not read or does not model
 
@@ -1430,6 +1431,7 @@ class _Model:
     def _quota(self) -> None:
         from kube_noob import crowd, starts
 
+        starts.unshown_of(self, self.asks)
         own, self.asks = starts.judge(self, self._secured(self.asks)), []
         returning, self.returning = self.returning, []
         self._ask_back(returning)
@@ -2290,9 +2292,10 @@ def _documents(cmd: _Command, files: Files | None) -> list[Obj]:
 
 
 def study(
-    command: str, open_world: OpenWorld, files: Files | None = None
+    command: str, open_world: OpenWorld, files: Files | None = None, strict: bool = False
 ) -> tuple[dict[str, Any], _Model | None]:  # fmt: skip
-    """``plan`` with the model behind the answer, or None when the command could not be modelled at all."""
+    """``plan`` with the model behind the answer, or None when the command could not be modelled at all. ``strict``
+    also asks whether the new pods start: where nothing shows it, that is no allow."""
     from kube_noob.debug.cluster import keeping_applied
     from kube_noob.sanitize import visible
 
@@ -2324,6 +2327,8 @@ def study(
     except _NotRead as exc:
         out.missing.insert(0, f"this command is not planned: {exc}")
         model = None
+    if strict:
+        out.missing += [f"whether the new pods start: {why}" for why in out.unshown]
     harm = bool(
         out.ends
         or out.breaks
@@ -2376,6 +2381,7 @@ def study(
                 "fights",
                 "undoes",
                 "reduces",
+                "unshown",
                 "notes",
             )
         },
@@ -2457,6 +2463,8 @@ def text(result: dict[str, Any]) -> str:
     section("pods that are replaced", result["replaces"])
     if result["verdict"] == "allow":
         lines.append("nothing that is running loses its last pod, endpoint or volume")
+        section("this allow is about what runs now. Whether the new pods start is not shown (exit 5 with --strict)",
+                result["unshown"])  # fmt: skip
     section("not determined", result["notDetermined"])
     section("not read", [f"{r['what']}: {r['why']}" for r in result["notRead"] if r["why"] != _NOT_HERE])
     section("also", result["notes"])

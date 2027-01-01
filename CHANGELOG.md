@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- **`kube-noob posture fixes` says which fixes of a Kubescape report break something, before you apply one (G725).** It
+  makes each fix the change that it is and asks about it what `plan` asks. What several controls ask for is told once, a
+  fix that the API server refuses alone is told with the one it needs, and what only the program can answer is a question
+  with a name. `--canary` writes a pod to ask it with, which gets no traffic, and the same command reads the answer. It
+  was held to an API server on the reports of ten published applications, and every answer about what it takes was right.
+- **`kube-noob plan` was wrong to allow two settings that do not go together (G723).** `allowPrivilegeEscalation: false`
+  on a privileged container is refused by the API server, and `runAsNonRoot: true` for a program that runs as root is
+  taken and never starts. Both are a deny now. Where the pods there are say which user the image has, that is used, and
+  where nothing says it the answer is not determined. So are a request over its limit and a mount without its volume.
+- **`kube-noob plan` says what its allow does not cover, and `--strict` makes that an exit 5 (G724).** A rollout to an
+  image that does not exist loses nothing that runs, so it was an allow with a small note. The answer now names the image
+  that no pod runs and no node has. A pipeline that waits for the rollout wants `--strict`.
+- **`kube-noob plan` was wrong to allow a DaemonSet whose new pods cannot start, when its status was not complete.** That
+  none starts was known, and was lost in a note about how many pods it has.
+
 ## 0.19.0 - 2027-01-01
 
 - **`kube-noob portal` gives the answers in a browser, with sign-in, tokens and a versioned API (G721).** Somebody who does not use a terminal asks whether a change breaks anything, and gets Safe, Stop or Not known with the reasons. Answers are saved as a report, CSV, JSON or text. The same question within an hour gets the kept answer, and a tick skips it. It runs on your own machine, holds no cluster credential and keeps no uploaded file.

@@ -261,6 +261,10 @@ predicate, so a gap can neither hide in a format nor read as a pass (G272, seven
   boundary: every byte is a stranger's, and what is secret in them is never put into the answer. `posture threads` (CLI)
   reads what a script of its own printed on a node; whoever holds that node's kernel writes it. `vuln threat --evidence`
   reads the answers of these and changes no status by a quiet one.
+- `posture fixes` (CLI) reads a report of Kubescape and exported objects, and writes one file when `--canary` asks for it.
+  `kube_noob.fixes` turns each fix into a patch and asks `kube_noob.impact` about it. Trust boundary: whoever wrote the
+  report chooses fields, values and names, so each is quoted for the shell in a command and shown without control
+  characters, and whoever can make pods can make one that looks like a canary.
 - `posture sensor` (CLI) is the one part that runs on a node, and only where somebody puts it. `kube_noob.sensor` starts a
   second process that asks fanotify and answers it, and the first ends that one when it gives no sign. It needs
   CAP_SYS_ADMIN, CAP_SYS_PTRACE and CAP_DAC_READ_SEARCH, holds no token and opens no connection. Trust boundary: programs

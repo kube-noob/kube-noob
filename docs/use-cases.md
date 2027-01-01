@@ -2605,6 +2605,37 @@ of programs that never ran there before. `kube-noob respond` then works out how 
 `posture left-behind` what the intruder made elsewhere. Hand on `evidence/` with the sum in the report:
 `kube-noob posture investigate --verify evidence/cca8a6b23f.jsonl` finds a line that was changed or taken out.
 
+### The scan has a hundred failed controls. Which fix can go in on a Friday?
+
+Keep the scanner. Ask what its fixes do before you apply them:
+
+```bash
+kubescape scan framework nsa --format json --output scan.json
+kubectl get ns,deploy,ds,sts,rs,pods,nodes,svc,sa,pdb,quota,netpol,rolebindings,clusterrolebindings -A -o yaml > now.yaml
+kube-noob posture fixes scan.json -f now.yaml --canary canary.yaml
+```
+
+```text
+DaemonSet shop/logs
+  nothing read here speaks against it, and only the program can say the rest:
+    - container logs: securityContext.allowPrivilegeEscalation = false  [C-0016, C-0211]
+        alone it is refused: container logs sets allowPrivilegeEscalation to false and is privileged, so the API server
+        refuses it. Apply it with container logs: securityContext.privileged
+Namespace shop
+  breaks something:
+    - metadata.labels.pod-security.kubernetes.io/enforce = "restricted"  [C-0197, C-0198, C-0200, C-0201]
+        DaemonSet shop/logs: a pod that is lost is not made again: Pod Security restricted:latest does not allow it
+```
+
+- The same change is asked for by several controls, and is told once with all of them.
+- What can go in now comes with one command for each object. What a chart or a GitOps tool holds has none: change it there.
+- Some questions only the program can answer, such as whether it writes outside its volumes. Read `canary.yaml`, apply
+  it, wait, export the pods again and run the same command: it reads how the pod did. It counts as an answer when the pod
+  is as it was written, has a readiness probe, is ready and never restarted. The pod has none of the workload's labels,
+  so no Service sends it traffic. It does run the program a second time, so none is written for a workload that keeps or
+  shares data, has init containers, uses its node, or is held by a NetworkPolicy that goes by its labels.
+- What the scanner did not check is listed. It is not a pass.
+
 ### Do my NetworkPolicies really hold? Ask the packets
 
 A policy is a promise of the network plugin. A capture shows whether it was kept:
