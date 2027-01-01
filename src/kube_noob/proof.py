@@ -143,6 +143,8 @@ def promise(result: Obj, model: impact._Model | None, by: str = PERSON) -> Obj:
         raise ProofError("nothing to promise: the command is not one plan models, or it names nothing that is there")
     if model.refused:
         raise ProofError("nothing to promise: a webhook that is down would refuse the new pods, which leaves no mark")
+    if model.pending:
+        raise ProofError("nothing to promise: new pods would be made and wait, and how many of them is not predicted")
     if model.crowded:
         raise ProofError("nothing to promise: some of the new pods have no room, and which ones is not predicted")
     if any(resource == "networkpolicies" for _, resource, _, _ in model.effects) and (

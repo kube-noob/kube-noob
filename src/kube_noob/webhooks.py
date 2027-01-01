@@ -30,7 +30,7 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from kube_noob.impact import (
     Key,
@@ -47,6 +47,9 @@ from kube_noob.impact import (
     _sub,
     selects,
 )
+
+if TYPE_CHECKING:
+    from kube_noob.impact import _Model
 
 CONFIGS = {
     "validatingwebhookconfigurations": "ValidatingWebhookConfiguration",
@@ -477,6 +480,14 @@ def outage(world: World, accepted: Iterable[str] = ()) -> dict[str, Any]:
     }
 
 
+def _stopped(cluster: Cluster, r: Refusals) -> list[str]:
+    what = [_ITSELF] if r.itself else []
+    what += r.vital
+    if r.namespaces:
+        what.append(_where(r.namespaces, len(cluster.labels)))
+    return what
+
+
 def consequences(world: World, dark: dict[Key, bool]) -> tuple[list[tuple[bool, str]], list[str]]:
     """For `kube-noob plan`: what follows when these Services lose every endpoint, for good (True) or until a
     replacement is ready (False), as (for good, sentence); and what could not be told."""
@@ -490,10 +501,7 @@ def consequences(world: World, dark: dict[Key, bool]) -> tuple[list[tuple[bool, 
             out.append((dark[h.service], f"{who} stops checking: what it would refuse is let in and nothing says so"))
             continue
         r = cluster.refuses(h)
-        what = [_ITSELF] if r.itself else []
-        what += r.vital
-        if r.namespaces:
-            what.append(_where(r.namespaces, len(cluster.labels)))
+        what = _stopped(cluster, r)
         after = " (Kyverno removes it on a clean shutdown: then its policies silently stop)" if h.kyverno else ""
         out.append(
             (dark[h.service], f"{who} makes the API server refuse {'; '.join(what) or 'what it matches'}{after}")
@@ -538,6 +546,122 @@ def refused_now(world: World, pods: Iterable[Obj]) -> Now:
     if hooks is None or cluster.missing:
         out.not_read.append("whether an admission webhook that is down would refuse the new pods")
     return out
+
+
+# -- a webhook that is added, changed or deleted (G714) --------------------------------------------------------------
+
+Edit = tuple[str, Obj | None, Obj | None]  # the kind, the object as it is and as it will be
+#: Annotations by which another program fills in the CA after the apply.
+_FILLS_CA = ("cert-manager.io/inject-", "service.beta.openshift.io/inject-cabundle")
+
+
+class _Then:
+    """The world with the webhook objects as the command leaves them."""
+
+    def __init__(self, world: World, edits: Iterable[Edit]) -> None:
+        self.world, self.source, self.unread = world, world.source, world.unread
+        self.edits = list(edits)
+
+    def items(self, resource: str, namespace: str | None = None) -> list[Obj] | None:
+        found = self.world.items(resource, namespace)
+        if found is None or resource not in CONFIGS:
+            return found
+        mine = [(b, a) for k, b, a in self.edits if k == CONFIGS[resource]]
+        gone = {_name(b or a or {}) for b, a in mine}
+        return [*(o for o in found if _name(o) not in gone), *(a for _, a in mine if a is not None)]
+
+
+def judge(m: _Model, edits: list[Edit]) -> None:
+    """What the API server refuses, lets in or comes to depend on when these webhook objects change."""
+    if not edits:
+        return
+    now, then = Cluster(m.w), Cluster(_Then(m.w, edits))
+    for kind, before, after in edits:
+        olds = read_hooks([(kind, before)])[0] if before is not None else []
+        news, bad = read_hooks([(kind, after)]) if after is not None else ([], [])
+        for why in bad:
+            m.miss(why)
+        if not bad:
+            _let_in(m, now, kind, [h for h in olds if h.name not in {x.name for x in news}], after is None)
+        raw = {str(h.get("name")): h for h in (after or {}).get("webhooks") or []}
+        for h in news:
+            old = next((x for x in olds if x.name == h.name), None)
+            if old != h:
+                _asked(m, now, then, h, old)
+                _without_ca(m, h, raw.get(h.name) or {}, after or {})
+    sure, _ = _loops(then, then.hooks() or [])
+    were, _ = _loops(now, now.hooks() or [])
+    for group in sure:
+        if group not in were:
+            m.out.traps.append(f"{', '.join('/'.join(k) for k in group)} refuse each other's pods: after a full "
+                               "restart none of them can start")  # fmt: skip
+
+
+def _let_in(m: _Model, now: Cluster, kind: str, gone: list[Hook], whole: bool) -> None:
+    """Webhooks that are asked no more. One that is down and refuses everything is what somebody locked out deletes."""
+    if not gone:
+        return
+    who = f"{kind} {gone[0].config}" + ("" if whole else f" no longer has {', '.join(h.name for h in gone)}")
+    if all(now.backend(h).state == "down" for h in gone):
+        does = ("the API server takes again what it refuses for that" if any(h.closed for h in gone)
+                else "it checks nothing already")  # fmt: skip
+        m.out.notes.append(f"{who}: nothing answers it now, so {does}")
+        return
+    does = ("what it puts into new objects, such as a sidecar or a default, is missing from then on"
+            if kind.startswith("Mutating") else "what it would refuse is let in")  # fmt: skip
+    m.out.opens.append(f"{who}{' is deleted' if whole else ''}: {does}, and nothing says so")
+    if any(h.kyverno for h in gone):
+        m.out.notes.append(f"Kyverno writes {kind} {gone[0].config} itself, and makes it again while it runs")
+
+
+def _asked(m: _Model, now: Cluster, then: Cluster, h: Hook, old: Hook | None) -> None:
+    b = then.backend(h)
+    by = "/".join(h.service) if h.service else "a URL"
+    comes = h.service is not None and b.state != "up" and ("Service", *h.service) in m.made
+    if old is not None and (old.rules, old.namespaces, old.objects, old.conditional) != (
+        h.rules, h.namespaces, h.objects, h.conditional
+    ):  # fmt: skip
+        m.out.notes.append(f"{h.label} is asked about other requests than before, and what it no longer checks is not "
+                           "worked out")  # fmt: skip
+    if not h.closed:
+        if old is not None and old.closed:
+            m.out.notes.append(f"{h.label} goes from Fail to Ignore: when {by} does not answer, what it would refuse "
+                               "is let in")  # fmt: skip
+        if b.state == "down" and not comes:
+            m.out.notes.append(f"{h.label}: nothing answers it ({b.why}), so it checks nothing")
+        return
+    r = then.refuses(h)
+    what = _stopped(then, r)
+    refuses = f"the API server refuses {'; '.join(what) or 'what it matches'}"
+    was: set[str] = set()
+    if old is not None and old.closed:
+        before = now.refuses(old)
+        was = {*before.vital, *([_ITSELF] if before.itself else [])}
+    locks = {*r.vital, *([_ITSELF] if r.itself else [])}
+    if b.state == "down" and not comes:
+        m.out.breaks.append(f"{h.label}: nothing answers it ({b.why}), so from then on {refuses}")
+    elif h.service is None:
+        m.miss(f"{h.label} is called by URL, and whether that answers is not known: while it does not, {refuses}")
+    elif locks - was:
+        up = f"{_count(b.ready, 'ready pod')} of " if b.ready else ""
+        m.out.traps.append(f"{h.label} is answered by {up}{by}, and while that does not answer {refuses}")
+    elif comes:
+        m.miss(f"{h.label} is answered by {by}, which comes with the same files: until it answers, {refuses}")
+    elif b.state == "unknown":
+        m.miss(f"whether {h.label} is answered is not known ({b.why}): while it is not, {refuses}")
+    else:
+        m.out.notes.append(f"{h.label}: while {by} does not answer, {refuses}")
+    own = ["starting its own pods"] if r.itself is None else []
+    for x in [*own, *r.unsure] if h.service is not None else []:
+        m.miss(f"whether {h.label} would refuse {x}")
+
+
+def _without_ca(m: _Model, h: Hook, raw: Obj, whole: Obj) -> None:
+    if not h.closed or h.service is None or _sub(raw, "clientConfig", "caBundle"):
+        return
+    if not any(k.startswith(_FILLS_CA) for k in _strings(_meta(whole).get("annotations"))):
+        m.miss(f"{h.label} names no CA and has no annotation by which one is filled in: unless something does, every "
+               "call to it fails and the API server refuses what it matches")  # fmt: skip
 
 
 def exit_command(objects: Iterable[str]) -> list[str]:

@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import json
 import re
 import sys
 import tempfile
@@ -312,7 +313,16 @@ def _run_plan(b: RecordingBackend, _: Path) -> Any:
         "kubectl drain n1 --ignore-daemonsets", f"{shop} delete netpol default-deny",
         f"{shop} delete rolebinding,serviceaccount --all",
     )  # fmt: skip
-    return [impact.plan(line, lambda _: (impact.LiveWorld(b), "here", NS)) for line in lines]
+    # A new workload with a ConfigMap and a claim of its own: whether what it names is there (kube_noob.starts).
+    pod = {"containers": [{"name": "c", "envFrom": [{"configMapRef": {"name": "base"}}]}]}
+    labels = {"app": "new"}
+    new = {"apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"name": "new", "namespace": NS}, "spec": {
+        "selector": {"matchLabels": labels}, "template": {"metadata": {"labels": labels}, "spec": pod}}}  # fmt: skip
+    claim = {"apiVersion": "v1", "kind": "PersistentVolumeClaim", "metadata": {"name": "new", "namespace": NS},
+             "spec": {"storageClassName": "fast"}}  # fmt: skip
+    files = [json.dumps({"apiVersion": "v1", "kind": "List", "items": [new, claim]})]
+    return [impact.plan(line, lambda _: (impact.LiveWorld(b), "here", NS), lambda _: files)
+            for line in (*lines, f"{shop} apply -f new.json")]  # fmt: skip
 
 
 def _run_outage(b: RecordingBackend, _: Path) -> Any:

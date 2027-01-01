@@ -62,6 +62,10 @@ _KINDS: dict[str, tuple[str, str, str]] = {
             "ClusterRoleBinding",
             "rbac.authorization.k8s.io",
         ),
+        *(
+            (f"{kind.lower()} {kind.lower()}s", f"{kind.lower()}s", kind, "admissionregistration.k8s.io")
+            for kind in ("ValidatingWebhookConfiguration", "MutatingWebhookConfiguration")
+        ),
     )
     for spelling in spellings.split()
 }
@@ -69,16 +73,15 @@ _KINDS: dict[str, tuple[str, str, str]] = {
 _KIND_OF = {plural: kind for plural, kind, _ in _KINDS.values()} | {
     "persistentvolumes": "PersistentVolume", "poddisruptionbudgets": "PodDisruptionBudget",
     "horizontalpodautoscalers": "HorizontalPodAutoscaler", "routes": "Route", "httproutes": "HTTPRoute",
-    "priorityclasses": "PriorityClass",
+    "priorityclasses": "PriorityClass", "configmaps": "ConfigMap", "storageclasses": "StorageClass",
     "nodes": "Node", "limitranges": "LimitRange", "adminnetworkpolicies": "AdminNetworkPolicy",
     "baselineadminnetworkpolicies": "BaselineAdminNetworkPolicy", "clusternetworkpolicies": "ClusterNetworkPolicy",
     "ciliumclusterwidenetworkpolicies": "CiliumClusterwideNetworkPolicy",
     "globalnetworkpolicies": "GlobalNetworkPolicy",
-    "validatingwebhookconfigurations": "ValidatingWebhookConfiguration",
-    "mutatingwebhookconfigurations": "MutatingWebhookConfiguration",
 }  # fmt: skip
 #: Kinds of these that are in no namespace.
-_CLUSTER_WIDE = {"Namespace", "ClusterRole", "ClusterRoleBinding"}
+_HOOKS = {"ValidatingWebhookConfiguration", "MutatingWebhookConfiguration"}
+_CLUSTER_WIDE = {"Namespace", "ClusterRole", "ClusterRoleBinding", *_HOOKS}
 _WORKLOADS = ("deployments", "statefulsets", "daemonsets", "replicasets", "jobs", "cronjobs")
 #: What a namespace holds that this reads. Everything else in it is deleted too, and is named as not read.
 _IN_NAMESPACE = (*_WORKLOADS, "pods", "services", "ingresses", "persistentvolumeclaims")
@@ -162,6 +165,8 @@ class FileWorld:
             else "the files given (taken as the whole of each kind in each namespace they hold)"
         )
         self.unread: dict[str, str] = {}
+        #: The Secrets of the files by namespace and name, with the names of their keys. No value of one is kept.
+        self.secrets: dict[str, dict[str, frozenset[str]]] = {}
         self._by: dict[str, list[Obj]] = {}
         plurals = {kind: plural for plural, kind in _KIND_OF.items()}
         for doc in load_documents(text):
@@ -170,6 +175,10 @@ class FileWorld:
                 continue
             plural = plurals.get(str(data.get("kind")))
             meta = data.get("metadata")
+            if data.get("kind") == "Secret" and isinstance(meta, dict) and isinstance(meta.get("name"), str):
+                held = [data.get(k) for k in ("data", "stringData")]
+                keys = frozenset(str(k) for d in held if isinstance(d, dict) for k in d)
+                self.secrets.setdefault(_ns(data), {})[meta["name"]] = keys
             if plural is None or not isinstance(meta, dict) or not isinstance(meta.get("name"), str):
                 continue
             self._by.setdefault(plural, []).append(data)
@@ -182,11 +191,18 @@ class FileWorld:
         """Whether there is one of these in the files, asked without noting it down as not read."""
         return bool(self._by.get(resource))
 
+    def look(self, resource: str, namespace: str | None = None) -> list[Obj]:
+        """The same without noting down that there is none, for a question that does not hang on it."""
+        return [o for o in self._by.get(resource, []) if namespace is None or _ns(o) == namespace]
+
+    def knows(self, namespace: str) -> bool:
+        """Whether the files hold anything of a namespace."""
+        return any(_ns(o) == namespace for held in self._by.values() for o in held)
+
     def items(self, resource: str, namespace: str | None = None) -> list[Obj] | None:
-        found = [o for o in self._by.get(resource, []) if namespace is None or _ns(o) == namespace]
+        found = self.look(resource, namespace)
         if not found:
-            known = namespace is None or any(_ns(o) == namespace for held in self._by.values() for o in held)
-            if self.complete and known:
+            if self.complete and (namespace is None or self.knows(namespace)):
                 return []
             where = f"{resource} in {namespace}" if namespace else resource
             self.unread[where] = "the files hold none, which does not mean the cluster has none"
@@ -609,6 +625,8 @@ class Impact:
     grants: list[str] = field(default_factory=list)  # accounts that gain a right that leads to more
     opens: list[str] = field(default_factory=list)  # pods no NetworkPolicy holds any more, and what gets in
     reduces: list[str] = field(default_factory=list)  # Services left with fewer endpoints, but some
+    fails: list[str] = field(default_factory=list)  # new pods and claims that are made and wait for what is not there
+    traps: list[str] = field(default_factory=list)  # nothing now, and the next restart, drain or upgrade hangs on it
     notes: list[str] = field(default_factory=list)
     missing: list[str] = field(default_factory=list)  # what this could not read or does not model
 
@@ -651,6 +669,9 @@ class _Model:
         # What `apply`, `patch` and `set image` make of objects (kube_noob.edits, G626):
         self.documents: list[Obj] = []
         self.coming: dict[Key, Obj] = {}  # Services as they will be
+        self.made: dict[tuple[str, str, str], Obj] = {}  # every object of the files, by kind, namespace and name
+        self.new_spaces: set[str] = set()  # and the namespaces they make
+        self.pending = False  # new pods are made and stay Pending or not ready, beside those it is left with
         self.changed: dict[tuple[str, str, str], Obj] = {}  # workloads with another pod template, as they are now
         self.relabelled: list[tuple[str, Obj]] = []  # the same, as they will be
         self.leaves: dict[Key, set[Key]] = {}  # running pods each Service has now and not afterwards
@@ -858,8 +879,9 @@ class _Model:
                     self._namespace(o)
                 else:
                     self._delete_one(kind, o)
-        from kube_noob import paths, rights
+        from kube_noob import paths, rights, webhooks
 
+        webhooks.judge(self, [(k, o, None) for k, o in self.gone if k in _HOOKS])
         rights.judge(self, [(k, o, None) for k, o in self.gone if k in rights.KINDS])
         rights.gone(self, [o for k, o in self.gone if k == "ServiceAccount"])
         paths.judge(
@@ -1173,30 +1195,10 @@ class _Model:
             self.miss(f"node {node} is not among the nodes that were read, so where its pods go is not known")
             return
 
-        def volumes(pod: Obj) -> list[Obj]:
-            held = _sub(pod, "spec", "volumes")
-            found = []
-            for v in held if isinstance(held, list) else []:
-                claim = _sub(v, "persistentVolumeClaim", "claimName")
-                if claim is None:
-                    continue  # an ephemeral volume's claim goes with the pod, and the new one is made where it lands
-                claims = self.items("persistentvolumeclaims", _ns(pod))
-                mine = next((c for c in claims or [] if _name(c) == claim), None)
-                bound = _sub(mine, "spec", "volumeName")
-                if mine is None:
-                    raise room.Unknown(f"its claim {claim} could not be read")
-                if not bound:
-                    continue
-                volume = next((x for x in self.items("persistentvolumes") or [] if _name(x) == bound), None)
-                if volume is None:
-                    raise room.Unknown(f"the volume of its claim {claim} could not be read")
-                found.append(volume)
-            return found
-
         leaving = {(_ns(p), _name(p)) for p in evicted}
         others = [p for p in everywhere if (_ns(p), _name(p)) not in leaving]
         try:
-            said = room.Room(nodes, others, node, moved, volumes, getattr(self.w, "sums", None)).judge()
+            said = room.Room(nodes, others, node, moved, self.volumes, getattr(self.w, "sums", None)).judge()
         except room.Unknown as exc:
             self.miss(f"whether another node takes the evicted pods is not known: {exc}")
             return
@@ -1216,6 +1218,29 @@ class _Model:
                 f"{_count(said.fits, 'evicted pod')} {'has' if said.fits == 1 else 'have'} another node to go to, each "
                 "taken on its own; how many volumes a node may attach is not read"
             )
+
+    def volumes(self, pod: Obj) -> list[Obj]:
+        """The bound volumes of a pod, each of which may be reached from some nodes only."""
+        from kube_noob import room
+
+        held = _sub(pod, "spec", "volumes")
+        found = []
+        for v in held if isinstance(held, list) else []:
+            claim = _sub(v, "persistentVolumeClaim", "claimName")
+            if claim is None:
+                continue  # an ephemeral volume's claim goes with the pod, and the new one is made where it lands
+            claims = self.items("persistentvolumeclaims", _ns(pod))
+            mine = next((c for c in claims or [] if _name(c) == claim), None)
+            bound = _sub(mine, "spec", "volumeName")
+            if mine is None:
+                raise room.Unknown(f"its claim {claim} could not be read")
+            if not bound:
+                continue
+            volume = next((x for x in self.items("persistentvolumes") or [] if _name(x) == bound), None)
+            if volume is None:
+                raise room.Unknown(f"the volume of its claim {claim} could not be read")
+            found.append(volume)
+        return found
 
     def _budgets_block(self, evicted: list[Obj]) -> None:
         # The eviction API asks no budget about a pod that has not started.
@@ -1403,11 +1428,12 @@ class _Model:
         )  # fmt: skip
 
     def _quota(self) -> None:
+        from kube_noob import crowd, starts
+
+        own, self.asks = starts.judge(self, self._secured(self.asks)), []
         returning, self.returning = self.returning, []
         self._ask_back(returning)
-        asks, self.asks = self._secured(self.asks), []
-        from kube_noob import crowd
-
+        asks, self.asks = [*own, *self._secured(self.asks)], []
         crowd.judge(self, asks)
         for ns in sorted({_ns(a.workload) for a in asks}):
             found = self.need("resourcequotas", ns, "whether a quota refuses the new pods is not known")
@@ -1700,16 +1726,19 @@ class _Model:
             h.kind.startswith("Mutating") and cluster.starts(h, ns, labels) is not False for h in hooks
         )
 
-    def _refused(self, a: quota.Ask, x: quota.Answer) -> None:
-        """What a quota does to one workload: how many pods it is left with, and which are gone for good."""
+    def _refused(self, a: quota.Ask, x: quota.Answer, where: str = "refuses") -> None:
+        """What a quota does to one workload: how many pods it is left with, and which are gone for good. ``where`` is
+        the list it is said in: a pod that waits for a node or a ConfigMap is made, and of no more use."""
+        into: list[str] = getattr(self.out, where)
+        self.pending |= where != "refuses"
         top = _controller(a.workload) if a.kind == "ReplicaSet" else None
         kind, name = (str(top.get("kind")), str(top.get("name"))) if top else (a.kind, _name(a.workload))
-        ns = _ns(a.workload)
+        ns, again = _ns(a.workload), "made again" if where == "refuses" else "replaced by one that gets ready"
         now = len(self._running(ns, self._top).get((kind, name), ()))
         left = self.short.get((ns, kind, name), now) + x.left - len(a.pods)
         self.short[(ns, kind, name)] = left
         if a.how == "more":
-            self.out.refuses.append(f"{a.who} asks for {_count(now + a.count, 'pod')} and runs {left}: {x.why}")
+            into.append(f"{a.who} asks for {_count(now + a.count, 'pod')} and runs {left}: {x.why}")
             return
         turned = {id(p) for p in a.pods}
         self.turned = [p for p in self.turned if id(p) not in turned]
@@ -1724,7 +1753,7 @@ class _Model:
             else:
                 self.less.append((a.leaves, x.short, False))
             one = _names(a.leaves) if len(a.leaves) == 1 else f"{x.short} of {_count(len(a.leaves), 'pod')} of {a.who}"
-            self.out.refuses.append(f"{one} {'is' if x.short == 1 else 'are'} not made again: {x.why}")
+            into.append(f"{one} {'is' if x.short == 1 else 'are'} not {again}: {x.why}")
         else:
             for p in a.pods:
                 self.replaced.pop((_ns(p), _name(p)), None)
@@ -1734,7 +1763,7 @@ class _Model:
                 self.less.append((a.pods, x.short, True))
             after = f"stops with {x.old} old and {x.made} new pods" if a.how == "surge" else "does not get through"
             less = f", {x.short} fewer than now" if x.short else ", and the old pods keep running"
-            self.out.refuses.append(f"the restart of {a.who} {after}{less}: {x.why}")
+            into.append(f"the restart of {a.who} {after}{less}: {x.why}")
         if left == 0:
             self.out.ends.append(f"{kind} {ns}/{name} is left with no pod ({now} now)")
 
@@ -2084,7 +2113,7 @@ def never_allows(budget: Obj) -> str:
 
 
 def _safe_targets(args: _Args) -> list[tuple[str, str, str]]:
-    if args.verb not in {"delete", "label"}:
+    if args.verb not in {"delete", "label", "patch"}:
         return []
     try:
         return _targets(args)
@@ -2280,13 +2309,16 @@ def study(
         kinds = {kind for _, kind, _ in _safe_targets(cmd.args)}
         cluster_wide = cmd.args.verb == "drain" or bool(kinds and kinds <= _CLUSTER_WIDE)
         namespace = cmd.namespace or default
-        if namespace is None and not cluster_wide:
+        documents = _documents(cmd, files) if cmd.args.verb == "apply" else []
+        placed = bool(documents) and all(d.get("kind") in _CLUSTER_WIDE or _sub(d, "metadata", "namespace")
+                                         for d in documents)  # fmt: skip
+        if namespace is None and not cluster_wide and not placed:
             raise _NotRead("it names no namespace and the current one is not known: add -n NAMESPACE")
         model = _Model(world, cmd.args, namespace or "default")
         out = model.out
         with keeping_applied(managers=cmd.args.verb == "apply"):
             if cmd.args.verb == "apply":
-                model.documents = [model.mask(o) for o in _documents(cmd, files)]
+                model.documents = [model.mask(o) for o in documents]
             getattr(model, cmd.args.verb)()
         model.follow()
     except _NotRead as exc:
@@ -2307,6 +2339,8 @@ def study(
         or out.opens
         or out.fights
         or out.undoes
+        or out.fails
+        or out.traps
     )
     verdict = "deny" if harm else ("not-determined" if out.missing else "allow")
 
@@ -2332,6 +2366,8 @@ def study(
                 "destroys",
                 "blocks",
                 "refuses",
+                "fails",
+                "traps",
                 "pushes",
                 "later",
                 "loses",
@@ -2384,6 +2420,8 @@ _SECTIONS = (
     ("interrupts", "interrupts"),
     ("strands", "leaves pods with no node (Pending until one that takes them is there)"),
     ("refuses", "new pods that are refused"),
+    ("fails", "does not come up"),
+    ("traps", "goes wrong at the next restart, drain or upgrade"),
     ("pushes", "pushes out pods of a lower priority"),
     ("later", "cannot be made again once lost"),
     ("loses", "takes away access that something running has"),

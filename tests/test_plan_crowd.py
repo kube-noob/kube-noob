@@ -148,7 +148,7 @@ def test_what_is_not_read_is_said_and_claims_nothing() -> None:
     r = _apply(_work("a", "3", 1, ns="new"), *no_classes)
     assert not r["pushes"] and any("PriorityClasses were not read" in n for n in r["notes"])
     volume = _work("a", "3", 1, ns="new", volumes=[{"name": "d", "persistentVolumeClaim": {"claimName": "d"}}])
-    r = _apply(volume, *_grafana())
+    r = _apply(volume, *_grafana(), _o("PersistentVolumeClaim", "d", "new", spec={}))
     assert not r["pushes"] and any("where its volumes can be reached" in n for n in r["notes"])
 
 

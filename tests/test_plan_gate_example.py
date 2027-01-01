@@ -82,6 +82,7 @@ def test_the_account_may_list_what_plan_reads_and_nothing_else() -> None:
     role = next(d for d in yaml.safe_load_all((HERE / "reader.yaml").read_text(encoding="utf-8"))
                 if d["kind"] == "ClusterRole")  # fmt: skip
     may = {(g, r) for rule in role["rules"] for g in rule["apiGroups"] for r in rule["resources"]}
-    assert may - reads <= {("", "nodes"), ("", "persistentvolumes")} and reads <= may
+    # Their content would be in reach of the token. Without them a new name is not determined (kube_noob.starts).
+    assert may - reads <= {("", "nodes"), ("", "persistentvolumes")} and reads - may == {("", "configmaps")}
     assert {v for rule in role["rules"] for v in rule["verbs"]} == {"list"}
     assert not may & {("", "secrets"), ("", "configmaps")}
