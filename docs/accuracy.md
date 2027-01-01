@@ -4,7 +4,7 @@
 
 kube-noob says what a command will break before it runs, so it has to be right. CI makes the prediction, does the thing on a disposable cluster, and compares what is left. A wrong prediction fails the build, and stays on this page after it is fixed.
 
-**157 different predictions**, each on Kubernetes 1.33, 1.34, 1.35, 1.37, 1.38: 764 of 769 hold today. The record covers 20 CI runs. Making the same prediction again guards against a regression; it is not evidence that other commands are predicted right.
+**158 different predictions**, each on Kubernetes 1.33, 1.34, 1.35, 1.37, 1.38: 790 of 790 hold today. The record covers 22 CI runs. Making the same prediction again guards against a regression; it is not evidence that other commands are predicted right.
 
 Every week the same predictions are made on the Kubernetes after these, from its first alpha on: [the latest runs](https://github.com/kube-noob/kube-noob/actions/workflows/next-kubernetes.yml).
 
@@ -184,8 +184,8 @@ Every week the same predictions are made on the Kubernetes after these, from its
 | A key that its ConfigMap does not have | right | right | right | right | right |
 | The same ConfigMap, marked optional: a rollout | right | right | right | right | right |
 | A ConfigMap that is there: a rollout | right | right | right | right | right |
-| A volume from a ConfigMap that is not there | **wrong** | **wrong** | **wrong** | **wrong** | **wrong** |
-| The same volume, and no container mounts it | not run | not run | not run | not run | not run |
+| A volume from a ConfigMap that is not there | right | right | right | right | right |
+| The same volume, and no container mounts it | right | right | right | right | right |
 | A volume claim that is not there | right | right | right | right | right |
 | A ServiceAccount that is not there | right | right | right | right | right |
 | A PriorityClass that is not there | right | right | right | right | right |
@@ -198,10 +198,10 @@ Every week the same predictions are made on the Kubernetes after these, from its
 
 | Prediction | 1.33 | 1.34 | 1.35 | 1.37 | 1.38 |
 |---|---|---|---|---|---|
-| Add a webhook that fails closed and that nothing answers: pods are refused | not run | not run | not run | not run | right |
-| The same with `Ignore`: pods are let in | not run | not run | not run | not run | right |
-| Change it from `Ignore` to `Fail`: pods are refused | not run | not run | not run | not run | right |
-| Delete one that refuses everything because it is down: pods are let in again | not run | not run | not run | not run | right |
+| Add a webhook that fails closed and that nothing answers: pods are refused | right | right | right | right | right |
+| The same with `Ignore`: pods are let in | right | right | right | right | right |
+| Change it from `Ignore` to `Fail`: pods are refused | right | right | right | right | right |
+| Delete one that refuses everything because it is down: pods are let in again | right | right | right | right | right |
 
 ## `kube-noob rehearse`: what an upgrade of every node does
 
