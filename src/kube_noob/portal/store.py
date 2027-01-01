@@ -1,6 +1,6 @@
 """What the portal keeps, in one SQLite file (G721).
 
-Passwords are kept as PBKDF2 (SHA-256) with a salt each, sessions and tokens as SHA-256 only, so the file lets nobody in.
+Passwords are kept as PBKDF2 (SHA-256) with a salt, sessions and tokens as SHA-256 only, so the file lets nobody in.
 Uploaded files are not kept. An answer belongs to who asked: every read takes the owner, and a stranger's is not there.
 """
 
