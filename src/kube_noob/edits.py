@@ -13,7 +13,7 @@ import re
 from collections.abc import Iterable, Sequence
 from typing import TYPE_CHECKING, Any
 
-from kube_noob import change, impact, podsecurity, rights, starts, webhooks
+from kube_noob import change, contradicts, impact, podsecurity, rights, starts, webhooks
 from kube_noob.audit.quantity import parse_quantity
 from kube_noob.impact import _count, _name, _ns, _strings, _sub
 
@@ -562,6 +562,11 @@ def _judge(m: _Model, judged: Sequence[tuple[str, str, Obj | None, Obj]], by_lis
         if kind in {*_ROLLED, "ReplicaSet"} and not _sub(after, "spec", "template", "spec", "containers"):
             m.out.blocks.append(f"{who} would have no container, so the API server refuses it")
             continue
+        if kind in {*_ROLLED, "ReplicaSet", "Job", "CronJob"}:
+            claims = [_name(t) for t in _sub(after, "spec", "volumeClaimTemplates") or []]
+            if why := contradicts.refused(_sub(impact.template_of(after), "spec"), claims):
+                m.out.blocks += [f"{who}: {w}, so the API server refuses it" for w in why]
+                continue
         found = (
             None
             if before is None
@@ -605,6 +610,7 @@ def _judge(m: _Model, judged: Sequence[tuple[str, str, Obj | None, Obj]], by_lis
         elif kind == "PersistentVolumeClaim":
             _claim(m, who, before, after)
         elif kind == "CronJob":
+            starts.unshown(m, who, impact.template_of(before) if before else None, impact.template_of(after))
             m.out.notes.append(f"{who} is applied: what its next run does is not judged, only whether it is let in")
     policies = [(who, before, after) for who, kind, before, after, _ in changing if kind == "NetworkPolicy"]
     if policies:
@@ -693,6 +699,8 @@ def _workload(m: _Model, who: str, kind: str, before: Obj | None, after: Obj, ch
             m.autoscaled(kind, after, n, n)
             for t in _sub(after, "spec", "volumeClaimTemplates") or []:
                 starts.claim(m, f"claim {_name(t)} of {who}", t.get("spec"), _ns(after))
+        _not_root(m, who, after, [])
+        starts.unshown(m, who, None, _sub(after, "spec", "template"))
         m.out.notes.append(f"{who} is new; whether its pods become ready is not judged")
         return
     if "selector" in changed:
@@ -717,6 +725,7 @@ def _workload(m: _Model, who: str, kind: str, before: Obj | None, after: Obj, ch
             )
         return
     old, new = _sub(before, "spec", "template"), _sub(after, "spec", "template")
+    _not_root(m, who, after, [p for p in m.pods_of(kind, before) if impact._active(p)], old)
     if kind == "ReplicaSet":
         m.out.notes.append(f"{who}: its pods keep running as they are, and only new ones follow the template")
         return
@@ -730,9 +739,22 @@ def _workload(m: _Model, who: str, kind: str, before: Obj | None, after: Obj, ch
     starts.token(m, who, before, after, [p for p in m.pods_of(kind, after) if impact._active(p)])
     m._restart_one(kind, base)
     m.relabelled.append((kind, base))
+    starts.unshown(m, who, old, new)
     m.out.notes.append(
         f"whether the new pods of {who} start and become ready (image, command, config, admission) is not judged"
     )
+
+
+def _not_root(m: _Model, who: str, after: Obj, pods: list[Obj], old: Any = None) -> None:
+    """New pods that ask not to be root, and nothing says whether they are. `starts.lacks` has those that are."""
+    spec = _sub(impact.template_of(after), "spec")
+    # A container that asked for it before has started with it, and another image of it is said in `unshown`.
+    was = contradicts.not_root(_sub(old, "spec"), [])[1] if old is not None else {}
+    for name, w in contradicts.not_root(spec, pods)[1].items():
+        if old is None:  # nothing ran before it, and whether a new one becomes ready is never judged
+            m.out.notes.append(f"{who}: {w}")
+        elif name not in was:
+            m.miss(f"{who}: {w}")
 
 
 def _pending(m: _Model, kind: str, before: Obj) -> str:

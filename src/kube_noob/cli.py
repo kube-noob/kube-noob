@@ -3338,6 +3338,12 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         "kind they lack is taken as not there; the answer is only as good as that",
     )
     pl.add_argument(
+        "--strict",
+        action="store_true",
+        help="also ask whether the new pods start: an allow becomes `not determined` (exit 5) when nothing shows it, "
+        "such as an image that no pod runs and no node has. For a pipeline that waits for the rollout",
+    )
+    pl.add_argument(
         "--promise",
         action="store_true",
         help="with --cluster-enabled: keep what this answer claims, for `kube-noob prove` to check after the command",
@@ -5873,6 +5879,32 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
             "--level", choices=["low", "medium", "high", "critical"], default="high" if each is plo else "medium",
             help="the least that is told of (lookout: high, investigate: medium)",
         )  # fmt: skip
+    pfx = posub.add_parser(
+        "fixes",
+        help="Which fixes of a Kubescape report break something, before one of them is applied",
+        description="A scan ends in a list of failed controls, each with a field and the value it should have, and "
+        "nothing says what happens then. This reads Kubescape's JSON report and the objects of the cluster, makes each "
+        "fix the change that it is, and asks about it what `plan` asks: whether the API server takes it, whether new "
+        "pods start, and what that runs is lost. What several controls ask for is told once. A question that only the "
+        "program can answer is named, and --canary writes a pod to ask it with: it has none of the workload's labels, "
+        "so it gets no traffic. Apply it, export the pods again, and the same command reads the answer. Nothing is "
+        "changed here. Exit codes: 0 every fix holds, 1 at least one breaks something, 2 a usage error, 5 something is "
+        "open. Example: kubescape scan framework nsa --format json --output scan.json && kubectl get "
+        "ns,deploy,ds,sts,rs,pods,svc,sa,pdb,quota,netpol,rolebindings,clusterrolebindings -A -o yaml > now.yaml && "
+        "kube-noob posture fixes scan.json -f now.yaml",
+    )
+    pfx.add_argument("report", metavar="SCAN.json", help="what `kubescape scan --format json --output FILE` wrote")
+    pfx.add_argument("-f", "--file", action="append", required=True, help="the cluster's objects, exported; repeat")
+    pfx.add_argument(
+        "--complete", action="store_true",
+        help="the files hold every object of the namespaces in them, so a kind they lack is taken as not there",
+    )  # fmt: skip
+    pfx.add_argument(
+        "--canary",
+        default=None,
+        metavar="FILE",
+        help="write the pods that would settle what is open, and apply nothing",
+    )
     pth = posub.add_parser(
         "threads",
         help="Code that runs in a container and came from no file: injected memory, changed libraries, odd threads",
@@ -10364,7 +10396,7 @@ def _plan_cmd(a: argparse.Namespace, s: Settings, fmt: str) -> int:
         raise ConfigError("--promise is held to a live cluster afterwards: pass --cluster-enabled, not -f")
     try:
         with _whole_cluster("plan"):
-            result, model = impact.study(command, open_world, _files_of(Path.cwd()))
+            result, model = impact.study(command, open_world, _files_of(Path.cwd()), a.strict)
     except impact.PlanError as exc:
         raise ConfigError(str(exc)) from exc
     made: dict[str, Any] | None = None
@@ -11971,6 +12003,33 @@ def _posture_investigate(a: argparse.Namespace, fmt: str) -> int:
     return lookout.exit_code(told)
 
 
+def _posture_fixes(a: argparse.Namespace, fmt: str) -> int:
+    """`kube-noob posture fixes` (G725)."""
+    from kube_noob import fixes
+    from kube_noob.yamlio import dump_documents
+
+    if [a.report, *a.file].count("-") > 1:
+        raise ConfigError("only one input can come from stdin")
+    target = Path(a.canary) if a.canary else None
+    if target is not None and (target.exists() or target.is_symlink()):
+        raise ConfigError(f"--canary: {a.canary} is there already, and nothing is written over it")
+    try:
+        said, pods = fixes.report(_read(a.report), "\n---\n".join(text for _, text in _yaml_files(a.file)), a.complete)
+    except fixes.FixError as exc:
+        raise ConfigError(str(exc)) from exc
+    if target is not None and pods:
+        target.write_text(dump_documents(pods), encoding="utf-8")
+    _tprint(fixes.text(said)) if a.format == "text" else _emit(said, fmt)
+    if target is not None:
+        n = len(pods)
+        print(
+            f"{n} pod{'' if n == 1 else 's'} written to {a.canary}: read it before you apply it" if pods
+            else "no canary is written: nothing is open that one would settle",
+            file=sys.stderr,
+        )  # fmt: skip
+    return fixes.exit_code(said)
+
+
 def _posture_threads(a: argparse.Namespace, fmt: str) -> int:
     """`kube-noob posture threads` (G706)."""
     from kube_noob import threads
@@ -12269,6 +12328,7 @@ def _posture(a: argparse.Namespace, s: Settings, fmt: str) -> int:
         "investigate": _posture_investigate,
         "packets": _posture_packets,
         "sensor": lambda a, _: _posture_sensor(a),
+        "fixes": _posture_fixes,
         "threads": _posture_threads,
         "lookout": lambda a, _: _posture_lookout(a),
         "first-seen": _posture_first_seen,

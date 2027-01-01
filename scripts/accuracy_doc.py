@@ -186,6 +186,9 @@ START = {
     "start-secret-missing": "A Secret that is not there: plan says that it does not know",
     "start-key-taken-out": "Take a key out of a ConfigMap, then lose a pod that needs it: it does not come back",
     "start-budget": "A budget that wants all of the pods: an eviction is refused",
+    "start-root-asked-not-to-be": "Ask a container that runs as root not to: nothing is replaced",
+    "start-not-root": "The same for one that does not run as root: a rollout",
+    "start-privileged-and-not": "Forbid a privileged container more rights: the API server refuses it",
     "start-claim-class": "A new claim with a StorageClass that is not there: it waits",
 }
 HOOK = {

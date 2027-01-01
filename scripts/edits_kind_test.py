@@ -81,6 +81,11 @@ STARTS: list[tuple[str, Obj, int, int, str, str]] = [
         "name": "here", "key": "a"}}}]}}, 2, 0, "later", "deny"),
     ("start-budget", {}, 3, 0, "traps", "deny"),
     ("start-claim-class", {}, 3, 0, "fails", "deny"),
+    ("start-root-asked-not-to-be", {"box": {"securityContext": {"runAsNonRoot": True, "runAsUser": 0}}}, 3, 0, "fails",
+     "deny"),
+    ("start-not-root", {"box": {"securityContext": {"runAsNonRoot": True, "runAsUser": 65535}}}, 0, 3, "", "allow"),
+    ("start-privileged-and-not", {"box": {"securityContext": {"privileged": True, "allowPrivilegeEscalation": False}}},
+     3, 0, "blocks", "deny"),
 ]  # fmt: skip
 
 
@@ -251,7 +256,15 @@ def run_start(name: str, more: Obj, old: int, new: int, where: str, verdict: str
         path.write_text(json.dumps({"apiVersion": "v1", "kind": "List", "items": files}), encoding="utf-8")
         command = f"kubectl -n {ns} apply -f {path.relative_to(Path.cwd())}"
         code, said = kind.noob("plan", command)
-        kind.kubectl(*command.split()[1:])
+        try:
+            kind.kubectl(*command.split()[1:])
+            if where == "blocks":
+                problems.append("the API server took it, and plan says that it refuses it")
+        except RuntimeError as exc:
+            if where != "blocks":
+                raise
+            if "allowPrivilegeEscalation" not in str(exc):
+                problems.append(f"it was refused for another reason: {exc}")
     some_pod = sorted(before["uids"].values())[0]
     if name == "start-key-taken-out":
         kind.kubectl("-n", ns, "delete", "pod", some_pod)
