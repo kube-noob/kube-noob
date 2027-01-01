@@ -10,7 +10,7 @@ File (YAML, kept in Git next to the manifests and reviewed by pull request)::
       scope: {namespace: monitoring, kind: DaemonSet, name: node-exporter}
       owner: team-observability
       reason: Node metrics need the host network namespace
-      expires: 2026-12-31
+      expires: 2027-12-31
       ticket: OPS-1234                 # optional
 
 An entry can instead accept one object the rules did not read (the audit's ``notAudited``), with the same owner,
