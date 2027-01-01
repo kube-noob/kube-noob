@@ -35,7 +35,7 @@ from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Re
 from starlette.routing import Route
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from kube_noob import __version__
+from kube_noob import __version__, sanitize
 from kube_noob.errors import KubeNoobError
 from kube_noob.portal import checks, pages, scrub
 from kube_noob.portal.runner import RunError
@@ -658,7 +658,6 @@ class Portal:
             return await self._form(request)
         if kind != "application/json":
             raise HTTPException(415, "send a form (multipart/form-data) or application/json")
-        from kube_noob import sanitize
 
         text = (await request.body()).decode("utf-8", "replace")
         try:
@@ -741,7 +740,7 @@ class Portal:
 
 def _label(name: Any) -> str:
     """What the client called a file: shown, and never used as a path."""
-    text = "".join(c for c in str(name or "a file").replace("\\", "/").rsplit("/", 1)[-1] if c.isprintable())
+    text = sanitize.one_line(str(name or "a file").replace("\\", "/").rsplit("/", 1)[-1])
     return text[:80] or "a file"
 
 

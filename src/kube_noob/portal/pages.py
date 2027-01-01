@@ -9,7 +9,7 @@ import shlex
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from kube_noob import __version__
+from kube_noob import __version__, sanitize
 from kube_noob.portal.checks import ALLOW, CHECKS, DENY, LOOKS, OPEN, STALE_DAYS, TOLD, Check, Field
 from kube_noob.portal.store import LONGEST, MAX_TOKEN_DAYS, MIN_PASSWORD, Session
 
@@ -24,7 +24,7 @@ EXPORT = (
 
 
 def esc(value: Any) -> str:
-    return html.escape(str(value), quote=True)
+    return html.escape(sanitize.visible_lines(str(value)), quote=True)
 
 
 def when(at: float, now: float) -> str:

@@ -153,7 +153,7 @@ class Store:
 
     def add_user(self, name: str, password: str, role: str = "run", first: bool = False) -> User:
         name = name.strip()
-        if not 1 <= len(name) <= 64 or not name.isprintable():
+        if not 1 <= len(name) <= 64 or sanitize.has_invisible(name):
             raise StoreError("a name has 1 to 64 characters that can be seen")
         if role not in ROLES:
             raise StoreError(f"a role is one of {', '.join(ROLES)}")
@@ -244,7 +244,7 @@ class Store:
     def add_token(self, user: str, name: str, scope: str, days: int) -> str:
         """The token, which is shown once: only its hash is kept."""
         name = name.strip()
-        if not 1 <= len(name) <= 64 or not name.isprintable():
+        if not 1 <= len(name) <= 64 or sanitize.has_invisible(name):
             raise StoreError("give the token a name of 1 to 64 characters, such as what uses it")
         if scope not in SCOPES:
             raise StoreError(f"a token can {' or '.join(SCOPES)}")
@@ -324,7 +324,7 @@ class Store:
     def save_cluster(self, name: str, by: User, body: bytes, objects: int, whole: bool) -> str:
         """Everybody's answers rest on it, so only who saved it, or an admin, puts another one in its place."""
         name = name.strip()
-        if not 1 <= len(name) <= 64 or not name.isprintable():
+        if not 1 <= len(name) <= 64 or sanitize.has_invisible(name):
             raise StoreError("give the cluster a name of 1 to 64 characters")
         with self._write() as db:
             held = db.execute("SELECT owner, by FROM clusters WHERE name = ? COLLATE NOCASE", (name,)).fetchone()

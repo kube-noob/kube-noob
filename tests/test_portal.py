@@ -28,6 +28,7 @@ HOSTILE = [
     "</textarea><b>",
     "{{7*7}}",
 ]
+TURNED = "safe\u202egnihtyreve\u200b"  # a name that turns the letters after it around
 
 
 class Clock:
@@ -646,6 +647,17 @@ def test_every_answer_forbids_scripts_frames_and_keeping(portal: app.Portal) -> 
         assert h["cache-control"] in ("no-store", "no-cache")
     for page in (pages.login(), pages.setup()):
         assert not re.search(r"<script(?! src=\"/static/)|\son\w+=|style=", page)
+
+
+def test_a_name_cannot_turn_a_page_around(portal: app.Portal) -> None:
+    user = portal.store.add_user("anna", PASSWORD)
+    made = portal.store.keep(user.id, "change", {**an_answer(), "sentence": TURNED, "given": [TURNED]})
+    c, _ = signed_in(portal)
+    for path in (f"/answers/{made}", f"/answers/{made}/file?format=html", f"/answers/{made}/file?format=csv"):
+        text = c.get(path).text
+        assert "gnihtyreve" in text and "\u202e" not in text, path
+    with pytest.raises(StoreError):
+        portal.store.add_user(TURNED, PASSWORD)
 
 
 @pytest.mark.parametrize("word", ["=HYPERLINK(1)", "+1", "-1", "@x", "\t=1", "  =1", "|calc", "a\r\n=1"])

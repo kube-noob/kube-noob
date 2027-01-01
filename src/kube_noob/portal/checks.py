@@ -831,7 +831,7 @@ FORMATS = {
 
 def _cell(value: Any) -> str:
     """A spreadsheet runs what begins like a formula."""
-    text = str(value).replace("\r", " ").replace("\n", " ").replace("\0", "")
+    text = sanitize.visible(str(value))
     return f"'{text}" if text.lstrip()[:1] in ("=", "+", "-", "@", "\t", "|", "%") else text
 
 

@@ -448,8 +448,14 @@ Where it is applied (found in the code):
 - `kube_noob/mustgather/report.py` `markdown` calls `sanitize.visible_lines`
 - `kube_noob/operators.py` `_package_property` calls `sanitize.loads_bounded`
 - `kube_noob/portal/app.py` `Portal._inputs` calls `sanitize.loads_bounded`
+- `kube_noob/portal/app.py` `_label` calls `sanitize.one_line`
+- `kube_noob/portal/checks.py` `_cell` calls `sanitize.visible`
 - `kube_noob/portal/checks.py` `_run` calls `sanitize.loads_bounded`
+- `kube_noob/portal/pages.py` `esc` calls `sanitize.visible_lines`
 - `kube_noob/portal/scrub.py` `_notes` calls `sanitize.loads_bounded`
+- `kube_noob/portal/store.py` `Store.add_token` calls `sanitize.has_invisible`
+- `kube_noob/portal/store.py` `Store.add_user` calls `sanitize.has_invisible`
+- `kube_noob/portal/store.py` `Store.save_cluster` calls `sanitize.has_invisible`
 - `kube_noob/portal/store.py` `_held` calls `sanitize.loads_bounded`
 - `kube_noob/proof.py` `Book._head` calls `sanitize.loads_bounded`
 - `kube_noob/proof.py` `Book._read` calls `sanitize.loads_bounded`
