@@ -53,7 +53,7 @@ ROOT = Path(__file__).resolve().parents[2]
 # The source tree whose example and sidecar manifest the facts describe: the release tag's checkout when
 # .github/workflows/videos.yml renders an older tag with a newer pipeline (pipeline_ref); this tree otherwise.
 PRODUCT = Path(os.environ.get("KN_PRODUCT_ROOT") or ROOT).resolve()
-RUNTIME = Path(__file__).resolve().parent / "stage" / "runtime"  # the recording of the runtime video
+RUNTIME = Path(__file__).resolve().parent / "stage" / "runtime"  # the recording of the film (demos/film/)
 EXAMPLE = "examples/insecure-deployment.yaml"
 SIDECAR_MANIFEST = "deploy/sidecar/app-with-kube-noob-sidecar.yaml"
 #: The adversarial corpus case the scan video is about: a privileged container inside a kind no rule reads,
@@ -759,8 +759,8 @@ class Facts:
         ]
 
     def _runtime(self) -> None:
-        """The runtime video: the commands on the recording in stage/runtime/, run again now. The group refuses to
-        render when they stop telling what the voice says: one program that was brought along, one connection that
+        """The film (demos/film/): the commands on the recording in stage/runtime/, run again now. The group refuses to
+        give them when they stop telling what the voice says: one program that was brought along, one connection that
         the policy denies and a password beside it, a program without a file, and what was not looked at."""
 
         def run(want: int, *args: str) -> str:
@@ -829,7 +829,7 @@ class Facts:
             model = json.loads(run(1, *args, "--format", "json"))
         count = model["evidence"]["counts"]
         if not count["happened"] or not count["contradicted"] or not count["not looked at"]:
-            raise FactError(f"the threat model says {count}, and the video tells of all three")
+            raise FactError(f"the threat model says {count}, and the film tells of all three")
         order = ["happened", "contradicted", "not looked at", "shown", "watched", "a setting"]
         rows = [
             {"id": t["threat"], "of": t["element"]["ref"].replace("/shop/", "/"), "word": t["seen"]["word"],
@@ -853,7 +853,7 @@ class Facts:
         )
 
     def runtime(self, name: str) -> dict[str, Any]:
-        """A board of the runtime video."""
+        """What one of the commands said of the recording of the film."""
         self._ensure("runtime")
         board: dict[str, Any] = json.loads(json.dumps(self._runs[name]))
         return board

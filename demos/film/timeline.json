@@ -1,0 +1,258 @@
+{
+ "duration": 129.939,
+ "scenes": [
+  {
+   "name": "open",
+   "start": 0,
+   "end": 11.947,
+   "says": [
+    {
+     "at": 2.6,
+     "dur": 1.978,
+     "text": "Every light on the board is green."
+    },
+    {
+     "at": 5.528,
+     "dur": 1.818,
+     "text": "And somebody is inside."
+    }
+   ]
+  },
+  {
+   "name": "in",
+   "start": 11.947,
+   "end": 24.984,
+   "says": [
+    {
+     "at": 12.147,
+     "dur": 1.498,
+     "text": "No alarm went off."
+    },
+    {
+     "at": 14.095,
+     "dur": 3.994,
+     "text": "They came in through one page. The kind that checks whether a server is up."
+    },
+    {
+     "at": 18.589,
+     "dur": 2.244,
+     "text": "They typed a command into the address bar."
+    },
+    {
+     "at": 21.533,
+     "dur": 2.152,
+     "text": "And the machine answered: you are root."
+    }
+   ]
+  },
+  {
+   "name": "who",
+   "start": 24.984,
+   "end": 33.919,
+   "says": [
+    {
+     "at": 25.184,
+     "dur": 1.653,
+     "text": "This is who we build for."
+    },
+    {
+     "at": 27.338,
+     "dur": 1.899,
+     "text": "Not the one who breaks down the door."
+    },
+    {
+     "at": 29.686,
+     "dur": 2.732,
+     "text": "The one who walks through everything you took for granted."
+    }
+   ]
+  },
+  {
+   "name": "image",
+   "start": 33.919,
+   "end": 45.38,
+   "says": [
+    {
+     "at": 34.619,
+     "dur": 1.722,
+     "text": "You scanned the image. Good."
+    },
+    {
+     "at": 36.941,
+     "dur": 4.825,
+     "text": "But this file was never in the image. It was brought in afterwards, while everything was running."
+    },
+    {
+     "at": 42.365,
+     "dur": 1.715,
+     "text": "kube-noob saw it start."
+    }
+   ]
+  },
+  {
+   "name": "rule",
+   "start": 45.38,
+   "end": 59.692,
+   "says": [
+    {
+     "at": 46.08,
+     "dur": 3.641,
+     "text": "You wrote a rule for the database. Only the API gets in."
+    },
+    {
+     "at": 50.321,
+     "dur": 0.721,
+     "text": "Watch."
+    },
+    {
+     "at": 53.543,
+     "dur": 1.809,
+     "text": "Nothing was enforcing it."
+    },
+    {
+     "at": 55.952,
+     "dur": 2.44,
+     "text": "And the password went across in plain text."
+    }
+   ]
+  },
+  {
+   "name": "memory",
+   "start": 59.692,
+   "end": 75.137,
+   "says": [
+    {
+     "at": 60.392,
+     "dur": 3.134,
+     "text": "Then the program started itself again. From memory."
+    },
+    {
+     "at": 64.025,
+     "dur": 3.32,
+     "text": "No file behind it. Nothing for a scanner to open."
+    },
+    {
+     "at": 68.046,
+     "dur": 3.466,
+     "text": "So we ask a simpler question. Which file did this come from?"
+    },
+    {
+     "at": 72.412,
+     "dur": 1.225,
+     "text": "None."
+    }
+   ]
+  },
+  {
+   "name": "count",
+   "start": 75.137,
+   "end": 92.56,
+   "says": [
+    {
+     "at": 75.837,
+     "dur": 2.419,
+     "text": "No alert doesn't mean that nothing happened."
+    },
+    {
+     "at": 78.656,
+     "dur": 1.969,
+     "text": "It can mean that nobody looked."
+    },
+    {
+     "at": 81.625,
+     "dur": 1.45,
+     "text": "So we count all of it."
+    },
+    {
+     "at": 83.576,
+     "dur": 1.338,
+     "text": "Two threats happened."
+    },
+    {
+     "at": 85.464,
+     "dur": 2.979,
+     "text": "One walked past a rule that only existed on paper."
+    },
+    {
+     "at": 88.993,
+     "dur": 1.967,
+     "text": "And three, nobody had checked."
+    }
+   ]
+  },
+  {
+   "name": "block",
+   "start": 92.56,
+   "end": 105.103,
+   "says": [
+    {
+     "at": 92.86,
+     "dur": 2.924,
+     "text": "The same attack again. Same page. Same file."
+    },
+    {
+     "at": 96.284,
+     "dur": 1.757,
+     "text": "This time, blocking is on."
+    },
+    {
+     "at": 100.742,
+     "dur": 2.962,
+     "text": "The shop stays open. Their program never runs."
+    }
+   ]
+  },
+  {
+   "name": "limits",
+   "start": 105.103,
+   "end": 117.634,
+   "says": [
+    {
+     "at": 105.303,
+     "dur": 1.373,
+     "text": "We'll be straight with you."
+    },
+    {
+     "at": 107.126,
+     "dur": 6.239,
+     "text": "It can't read encrypted traffic. And blocking is new. It's proven on one machine, and not yet on a busy cluster."
+    },
+    {
+     "at": 113.916,
+     "dur": 2.418,
+     "text": "So keep what you have, and put this next to it."
+    }
+   ]
+  },
+  {
+   "name": "end",
+   "start": 117.634,
+   "end": 129.939,
+   "says": [
+    {
+     "at": 118.134,
+     "dur": 2.676,
+     "text": "Green only means that nobody found anything."
+    },
+    {
+     "at": 121.51,
+     "dur": 2.004,
+     "text": "Find out what nobody checked."
+    },
+    {
+     "at": 124.613,
+     "dur": 1.726,
+     "text": "kube-noob.com."
+    }
+   ]
+  }
+ ],
+ "cues": {
+  "title": 7.896,
+  "root": 22.533,
+  "pass": 51.792,
+  "none": 72.412,
+  "hit": 99.491,
+  "logo": 124.513
+ }
+}

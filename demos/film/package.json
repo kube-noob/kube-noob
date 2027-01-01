@@ -1,0 +1,12 @@
+{
+  "name": "kube-noob-film",
+  "private": true,
+  "license": "Apache-2.0",
+  "description": "The film Every light was green (render.sh)",
+  "dependencies": {
+    "@fontsource-variable/archivo": "^6.0.2",
+    "@fontsource/ibm-plex-mono": "^6.0.2",
+    "esbuild": "^0.28.2",
+    "three": "^0.188.0"
+  }
+}

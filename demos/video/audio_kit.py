@@ -63,7 +63,6 @@ RATE = 48_000
 DEFAULT_MUSIC_DB = -12.0
 MUSIC_RMS = 0.12  # music.wav is stored at this loudness; --music-db scales it against the voice
 VOICE_PEAK = 0.7
-BEAT_PAUSE = 0.38
 
 KOKORO_RELEASE = "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0"
 KOKORO_FILES = {
@@ -206,16 +205,8 @@ class Voice:
         engines = {"kokoro": self._kokoro, "piper": self._piper, "silent": self._silent}
         self._say: Callable[[str], np.ndarray] = engines[engine]()
 
-    def say(self, text: str, pace: float = 1.0) -> np.ndarray:
-        """``pace``: this scene against the voice's own speed. `` // `` in the text is a beat, as somebody who tells a
-        story waits before the word that matters; the parts are spoken apart, so each has a melody of its own."""
-        own, self.speed = self.speed, self.speed * pace
-        try:
-            parts = [self._say(speakable(p)) for p in text.split(" // ")]
-        finally:
-            self.speed = own
-        beat = np.zeros(int(BEAT_PAUSE * RATE))
-        audio = np.concatenate([x for p in parts for x in (p, beat)][:-1])
+    def say(self, text: str) -> np.ndarray:
+        audio = self._say(speakable(text))
         peak = float(np.max(np.abs(audio))) or 1.0
         return audio / peak * VOICE_PEAK
 
