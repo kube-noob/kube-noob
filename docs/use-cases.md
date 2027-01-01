@@ -1793,6 +1793,10 @@ CVE-2026-33818 high (CISA-ADP 7.5), public since 2026-08-13 21:58
 - Most records name only a product. A package of that name is listed to check, exit 5, and never called affected. For
   1,685 names earlier CVEs have shown which package is meant ("isaacs node-tar" is npm's `tar`), and those are found
   too. One that goes by another name is missed, so this is a warning ahead of the scanner and does not replace it.
+- `--live` fetches the records of yesterday and today, and CISA's list of holes that are used in attacks, and no
+  `--cve-list` is needed: `kube-noob vuln early -r web.cdx.json --live --format text`. They are kept for an hour and
+  their age is in the answer. `--fresh` fetches them again. Nothing about your images is sent. When a list cannot be
+  fetched an older one is used, the answer says so, and it is not an all-clear (exit 5).
 - `--ledger early.json` keeps one file between runs. Each run then says what is new, gone, rated anew or withdrawn, and
   how many hours after the record each scanner's report had it. It learns names from what your scanner finds.
 - `--running pods.json` (`kubectl get pods -A -o json`) holds the Red Hat images in the cluster to what Red Hat says of
@@ -4376,6 +4380,43 @@ command, `notChecked` names the other programs on the line that verify says noth
 | cluster-admin, the privileged SCC or wildcard RBAC granted in the command | `kubectl create clusterrolebinding x --clusterrole=cluster-admin --user=u` | deny |
 
 
+
+### Give the answers to people who do not use a terminal
+
+```bash
+kube-noob portal
+```
+
+It prints an address and a code. Open the address, make the first account with the code, and ask: will this change break
+anything, is this file safe to deploy, will an upgrade of the machines get through, does a new security hole touch my
+image, what does this error mean. "Try it with an example" shows an answer without a file of your own.
+
+- The answer is one of Safe, Stop or Not known, with the reasons, what could not be checked and the same command for the
+  terminal. Not known is never shown as fine, in no format.
+- Each answer is saved as a report (HTML), CSV, JSON or text.
+- Save a cluster once, from the command on the page, and every question can use it. Values of Secrets and ConfigMaps are
+  thrown away before it is saved. After seven days it makes nothing safe any more.
+- The same question on the same files within an hour gets the kept answer, and says so. "Work it out again" skips it.
+- For scripts, make a token on the page Tokens and API. `/api/v1` is described in
+  [api/portal-openapi.json](api/portal-openapi.json):
+
+```bash
+curl -H "Authorization: Bearer $KUBE_NOOB_TOKEN" -F do=apply -F change=@change.yaml -F cluster=@now.yaml \
+  'http://localhost:8088/api/v1/questions/change?format=csv'
+```
+
+`safe` in the JSON is `true` only for an allow and `null` when nobody could tell. The header `X-Kube-Noob-Verdict` says it
+in every format.
+
+Without HTTPS it serves this machine only. For others, give a certificate and the name that people open it by:
+
+```bash
+kube-noob portal --host 0.0.0.0 --port 8443 --name portal.example.com --tls-cert tls.crt --tls-key tls.key
+```
+
+`--behind-proxy` is for when something in front of it does HTTPS. It holds no cluster credential, applies nothing, and keeps
+no uploaded file. Its data is one SQLite file under `~/.local/share/kube-noob/portal` (`--data` for another folder).
+`kube-noob portal --reset-password NAME` is for a forgotten password.
 
 ### See what a command would break before you run it
 

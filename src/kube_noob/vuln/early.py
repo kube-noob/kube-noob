@@ -1075,6 +1075,29 @@ def _best(rows: list[Obj]) -> str:
     return _YES if any(r["answer"] == _YES for r in rows) else _OPEN
 
 
+def hold_to_kev(r: Obj, listed: Any, feeds: list[Obj]) -> None:
+    """Hold what was found to CISA's own list, which is ahead of the records, and say how old each list is (G720)."""
+    for e in r["early"]:
+        entry = listed.get(e["cve"])
+        if entry is not None:
+            e["exploited"] = True
+            e["exploitedSince"] = entry.date_added
+            e["fixDue"] = entry.due_date
+    r["early"].sort(key=lambda e: (e["answer"] != _YES, not e["exploited"], -SEVERITY_RANK[e["severity"]], e["cve"]))
+    r["summary"]["exploited"] = sum(e["exploited"] for e in r["early"])
+    r["lists"] = feeds
+    for f in feeds:
+        if f.get("problem"):
+            r["notDetermined"].append(
+                f"{f['name']} could not be fetched ({f['problem']}): one from {f['ageMinutes']} minutes ago was used, "
+                "and what is newer is not in it"
+            )
+    if not any(f["name"] == "cve-today" for f in feeds):
+        r["notDetermined"].append("today's records are not out yet: the newest here are yesterday's")
+    if not listed.entries:
+        r["notDetermined"].append("CISA's list of holes used in attacks was read and is empty")
+
+
 def exit_code(r: Obj) -> int:
     if r["summary"]["affected"]:
         return 1
@@ -1083,7 +1106,8 @@ def exit_code(r: Obj) -> int:
 
 def _entry(e: Obj, most: int) -> list[str]:
     by = ", ".join(f"{x['by']} {x['score'] or x['severity']}" for x in e["ratings"]) or "nobody has rated it yet"
-    use = ", used in attacks" if e["exploited"] else ", an exploit is public" if e["exploitPublic"] else ""
+    due = f" (fix due {e['fixDue']})" if e.get("fixDue") else ""
+    use = f", used in attacks{due}" if e["exploited"] else ", an exploit is public" if e["exploitPublic"] else ""
     ids = [i for i in e["ids"] if i.startswith("EUVD-")]
     also = f" ({', '.join(ids)})" if ids else ""
     public = e["published"][:16].replace("T", " ") or "?"
@@ -1145,6 +1169,9 @@ def text(r: Obj, most: int = 5) -> str:
     ]
     if "since" in r:
         out += [*_since(r), *_lead(r)]
+    if "lists" in r:
+        ages = ", ".join(f"{f['name']} {f['ageMinutes']} min{' (kept)' if f['fromCache'] else ''}" for f in r["lists"])
+        out.append(f"Lists and their age: {ages}. --fresh fetches them again")
     for answer, head in ((_YES, "Affected:"), (_OPEN, "To check:")):
         if some := [e for e in r["early"] if e["answer"] == answer]:
             out += [head, *(line for e in some for line in _entry(e, most))]

@@ -22,6 +22,8 @@ annotations:
     - name: website
       url: https://kube-noob.com
   artifacthub.io/changes: |
+    - "`kube-noob portal` gives the answers in a browser, with sign-in, tokens and a versioned API (G721)."
+    - "`kube-noob vuln early --live` fetches the newest CVE records and CISA's list of holes that are used in attacks (G720)."
     - "`kube-noob vuln scan` writes SARIF and CycloneDX, and what it did not see is in both (G709)."
     - "A new video shows a break-in from the first command to the answer (G710)."
     - "`kube-noob posture packets` says whether your NetworkPolicies held, from a packet capture (G705)."

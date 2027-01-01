@@ -4,6 +4,8 @@
 
 ## 0.19.0 - 2027-01-01
 
+- **`kube-noob portal` gives the answers in a browser, with sign-in, tokens and a versioned API (G721).** Somebody who does not use a terminal asks whether a change breaks anything, and gets Safe, Stop or Not known with the reasons. Answers are saved as a report, CSV, JSON or text. The same question within an hour gets the kept answer, and a tick skips it. It runs on your own machine, holds no cluster credential and keeps no uploaded file.
+- **`kube-noob vuln early --live` fetches the newest CVE records and CISA's list of holes that are used in attacks (G720).** They are kept for an hour, `--fresh` fetches them again, and a list that could not be fetched is no all-clear.
 - **`kube-noob vuln scan` writes SARIF and CycloneDX, and what it did not see is in both (G709).** `--sarif` is for code scanning and `--cyclonedx` is an SBOM with its holes. Where a distribution gives no severity, the highest that another advisory gives the same CVE is taken, and that advisory is named.
 - **A new video shows a break-in from the first command to the answer (G710).** The attack was done on a real container, and each scene runs the released commands on what was recorded.
 - **`kube-noob posture packets` says whether your NetworkPolicies held, from a packet capture (G705).** It names connections that the policies deny and that were made all the same. It also names passwords and tokens in clear without printing them, credentials that the cloud's metadata service gave out, databases without TLS, old TLS, scans and miners, and lists what left for the internet. It decrypts nothing and says what it could not see.

@@ -26,6 +26,17 @@ Treating these as interchangeable is the commonest way to over-read a clean repo
 
 A clean audit is evidence about the first row. It is not evidence about the fourth.
 
+## What the portal does not do
+
+- It answers from the files it is given. What changed in the cluster since is not in the answer, and a cluster saved more
+  than seven days ago makes nothing safe.
+- It keeps answers, names of files and what was found in them. Values of Secrets and of settings with a telling name are
+  taken out, so a password in a setting called `X` can still be in an answer if a command printed it.
+- Everybody who can sign in can use every saved cluster, and may save and remove them. Answers are for who asked only.
+- It has users of its own. There is no single sign-on and no second factor: put it behind something that has both when
+  more than a few people use it.
+- It is one process on one machine, and works out two questions at once.
+
 ## What the admission webhook does not look at
 
 `admission.enforce` denies what the webhook is sent and can judge. These are the requests it is not sent, or lets
