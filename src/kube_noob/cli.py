@@ -3274,7 +3274,7 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         "restart, drain, helm uninstall, create quota) and "
         "says what it does to what is running: the pods that stop, the Services left with no ready endpoint, the "
         "routes that then go nowhere, the volumes whose data is deleted, the disruption budgets that block a drain, "
-        "the new pods a ResourceQuota refuses. "
+        "the new pods a ResourceQuota refuses, no node takes or that name something which is not there. "
         "The command is never run, nothing is changed and Secrets are never read. With --cluster-enabled the objects "
         "come from the context the command itself names, read-only; with -f from files you exported. Exit codes: 0 "
         "allow (everything it needed was read and nothing running loses its last pod, endpoint or volume), 1 deny "
