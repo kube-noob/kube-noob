@@ -3777,6 +3777,26 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
     dr.add_argument(
         "--only", action="append", default=[], help="run only this drill (repeat); `--only list` names them"
     )
+    ab = sub.add_parser(
+        "agent-box",
+        help="A box for one AI agent: an account of its own, the rights it needs, and whether the box holds",
+        description="A short file says what the agent is for. This writes its account, its Roles, an admission policy "
+        "that lets it change the image, number of pods and resources of a workload and not whom it runs as, a lane of "
+        "its own at the API server and, for an agent inside the cluster, a closed network and its pod. Nothing is "
+        "applied. --check -f EXPORT says what of it is missing or different in your cluster, and what leads around it. "
+        "Exit codes of --check: 0 it holds, 1 it does not, 2 a usage error, 5 not determined. Example: kube-noob "
+        "agent-box --example > fixer.yaml && kube-noob agent-box fixer.yaml -o box.yaml",
+    )
+    ab.add_argument("box", nargs="?", metavar="FILE", help="the agent's file")
+    ab.add_argument("--example", action="store_true", help="print a file to begin with")
+    ab.add_argument(
+        "-o", "--output", default=None, help="write the objects here, and the next commands to the terminal"
+    )
+    ab.add_argument("--check", action="store_true", help="hold an export of the cluster to the agent's file")
+    ab.add_argument(
+        "-f", "--file", action="append", default=[], help="with --check: an export, a folder or '-'; repeat"
+    )
+    ab.add_argument("--accept", action="append", default=[], metavar="KEY", help="a finding that is meant to be so")
     hk = sub.add_parser(
         "hook",
         help="Make a coding agent pass `kube-noob verify` before a command that changes a cluster",
@@ -8723,6 +8743,8 @@ def _dispatch(a: argparse.Namespace, s: Settings) -> int:
         return _prove_cmd(a, s, fmt)
     if a.cmd == "drill":
         return _drill_cmd(a, fmt)
+    if a.cmd == "agent-box":
+        return _agent_box(a, fmt)
     if a.cmd == "hook":
         return _hook_unseen(a, fmt) if a.hook_cmd == "unseen" else _hook_install(a, fmt)
     if a.cmd == "decoy":
@@ -12039,6 +12061,47 @@ def _posture_lowered(a: argparse.Namespace, fmt: str) -> int:
     else:
         _emit(result, fmt)
     return lowered.exit_code(result)
+
+
+def _agent_box(a: argparse.Namespace, fmt: str) -> int:
+    """`kube-noob agent-box` (G769)."""
+    from kube_noob import agentbox
+    from kube_noob.attack_paths import refuse_if_no_objects
+    from kube_noob.yamlio import dump_yaml, load_documents
+
+    if a.example:
+        print(agentbox.example(), end="")
+        return 0
+    if not a.box:
+        raise ConfigError("give the agent's file, or --example for one to begin with")
+    if a.file and not a.check:
+        raise ConfigError("-f is the export of the cluster for --check")
+    given = load_documents(_read(a.box))
+    if len(given) != 1:
+        raise ConfigError(f"{a.box}: one agent in one file, and this has {len(given)} documents")
+    if given[0].duplicate_keys:
+        raise ConfigError(f"{a.box}: a key is there twice")
+    box = agentbox.read(given[0].data)
+    if a.check:
+        if not a.file:
+            raise ConfigError("--check needs an export of the cluster (-f)")
+        docs = [d for _, text in _yaml_files(a.file) for d in load_documents(text)]
+        refuse_if_no_objects(docs)
+        r = agentbox.check(box, [d.data for d in docs if isinstance(d.data, dict)], a.accept)
+        _tprint(agentbox.text(r)) if a.format == "text" else _emit(r, fmt)
+        return agentbox.exit_code(r)
+    made = agentbox.documents(box)
+    written = "".join("---\n" + dump_yaml(d) for d in made)
+    if a.format not in ("text", "yaml"):
+        _emit({"command": "agent-box", "agent": box.user, "documents": made, "applied": False,
+               "notes": agentbox.told(box)}, fmt)  # fmt: skip
+    elif a.output:
+        Path(a.output).write_text(written, encoding="utf-8")
+        _tprint("\n".join([*agentbox.told(box), f"written to {a.output}, and nothing is applied. Next:",
+                           *(f"  {x}" for x in agentbox.steps(box, a.output))]))  # fmt: skip
+    else:
+        _tprint(written.rstrip("\n"))
+    return 0
 
 
 def _posture_one_node(a: argparse.Namespace, fmt: str) -> int:

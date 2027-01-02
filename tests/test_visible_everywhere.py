@@ -745,6 +745,13 @@ def _hostile_inputs(tmp_path: Path) -> dict[str, str]:
     label = {"pod-security.kubernetes.io/enforce": "restricted"}
     items.append({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": HOSTILE, "labels": label}})
     lone.write_text(json.dumps({"apiVersion": "v1", "kind": "List", "items": items}))
+    boxed, around = tmp_path / "agent.yaml", tmp_path / "around.json"
+    boxed.write_text("name: fixer\nnamespace: agents\nmay:\n- {in: a, change: [deployments.apps]}\nimages: [r.io/a/]\n")
+    mine_too = [{**i, "kind": "Deployment"} if i["kind"] == "DaemonSet" else i for i in items]
+    sign = {"kubernetes.io/service-account.name": "fixer"}
+    old = {"apiVersion": "v1", "kind": "Secret", "type": "kubernetes.io/service-account-token",
+           "metadata": {"name": HOSTILE, "namespace": "agents", "annotations": sign}}  # fmt: skip
+    around.write_text(json.dumps({"apiVersion": "v1", "kind": "List", "items": [*mine_too, old]}))
     pool = tmp_path / "pool.json"
     mine = {"name": HOSTILE, "namespace": "a", "labels": {"app": HOSTILE}}
     held = {"nodeName": HOSTILE, "containers": [{"name": "c", "image": "x"}]}
@@ -862,6 +869,8 @@ def _hostile_inputs(tmp_path: Path) -> dict[str, str]:
         "AP": str(asked),
         "RN": str(pool),
         "ON": str(lone),
+        "AB": str(boxed),
+        "AX": str(around),
         "M": str(manifest),
         "A": str(anchored),
         "NP": str(reviewed),
@@ -895,6 +904,8 @@ DRIVEN: dict[str, list[list[str]]] = {
         ["-f", "KM", "--mutating-api", "v1beta1"],
         ["--format", "json", "-f", "KM"],
     ],
+    # A box whose namespace exists in the files, with a policy and a workload of a hostile name beside it.
+    "agent-box": [["AB"], ["AB", "--check", "-f", "AX"], ["AB", "--check", "-f", "AX", "--format", "json"]],
     "policy admit": [["-p", "KP", "-f", "M"], ["--format", "json", "-p", "KP", "-f", "M"]],
     "policy mutate": [
         ["-p", "KM", "-f", "M"],
