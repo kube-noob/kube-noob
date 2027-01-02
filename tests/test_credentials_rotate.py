@@ -161,6 +161,12 @@ def test_the_time_of_the_change_comes_from_who_wrote_the_values() -> None:
     assert r["verdict"] == "not-determined" and "--changed" in " ".join(r["notDetermined"])
 
 
+def test_the_secret_is_told_by_its_name() -> None:
+    s = spec(VARIABLE)
+    r = ask(deployment(s), pod(s, EARLY), secret())
+    assert r["name"] == "shop/db" and rotation.text(r).startswith("Secret shop/db")
+
+
 def test_no_value_is_in_the_answer() -> None:
     s = spec(VARIABLE)
     r = ask(deployment(s), pod(s, EARLY), secret())

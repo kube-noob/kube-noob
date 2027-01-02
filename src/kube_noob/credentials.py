@@ -2,7 +2,7 @@
 
 Each scanner has a list of its own, and one password that is in a ConfigMap, in a variable and in a layer of an image is
 three findings in three places. It is one thing to change, so here it is one entry with its places. That two are the
-same is known by a keyed digest whose key is made for the run and thrown away: no value, and nothing that could be
+same is known by a hash whose key is made for the run and thrown away: no value, and nothing that could be
 tried against one, is kept or shown.
 
 The values of Secrets are not read. That a file in a repository has them is told.

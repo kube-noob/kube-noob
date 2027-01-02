@@ -581,7 +581,7 @@ def study(objects: Iterable[Any], name: str, ns: str, *, now: datetime, changed:
     else:
         verdict = "yes"
     return {
-        "secret": f"{ns}/{name}", "before": before, "mayBeRevoked": None if before else verdict, "verdict": verdict,
+        "name": f"{ns}/{name}", "before": before, "mayBeRevoked": None if before else verdict, "verdict": verdict,
         "changed": changed.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ") if changed else None,
         "changedFrom": source if changed else None, "workloads": rows, "madeBy": w.makers, "servedBy": w.served,
         "immutable": w.immutable, "questions": questions, "sameNameElsewhere": sorted(set(w.others)),
@@ -632,7 +632,7 @@ _SAYS = {
 
 
 def text(r: Obj) -> str:
-    head = f"Secret {r['secret']}"
+    head = f"Secret {r['name']}"
     if r["before"]:
         out = [f"{head}, before it is changed: {_SAYS[r['verdict']]}"]
     else:

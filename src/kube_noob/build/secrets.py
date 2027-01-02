@@ -6,7 +6,6 @@ this module. Patterns are bounded so a hostile file cannot make matching slow.
 
 from __future__ import annotations
 
-import hashlib
 import os
 import re
 from dataclasses import dataclass, field
@@ -124,7 +123,9 @@ def _same(value: str, kind: str) -> str:
 
 
 def _digest(value: str) -> str:
-    return hashlib.sha256(_KEY + value.strip("\"',;").encode("utf-8", "replace")).hexdigest()
+    """Python's own hash, with a key of this run. It only has to tell two values apart while the program runs."""
+    alone = value.strip("\"',;")
+    return f"{hash((_KEY, alone)) & 0xFFFF_FFFF_FFFF_FFFF:016x}"
 
 
 def mask(value: str, kind: str = "") -> str:

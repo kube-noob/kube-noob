@@ -49,7 +49,7 @@ def test_one_password_in_three_places_is_one_entry(tmp_path: Path) -> None:
         assert part in where
     said = credentials.text(r) + json.dumps(r)
     assert PASSWORD not in said and "another-one" not in said
-    assert not re.search(r"\b[0-9a-f]{32}\b", said), "what tells two values to be the same is not shown"
+    assert not re.search(r"\b[0-9a-f]{16}\b", said), "what tells two values to be the same is not shown"
 
 
 def test_what_makes_two_the_same_is_another_one_in_each_run(monkeypatch: pytest.MonkeyPatch) -> None:
