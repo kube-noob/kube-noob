@@ -301,9 +301,10 @@ def compile_all(policies: Iterable[eng.Policy], *, action: str = "", partly: boo
         except (CannotCarry, eng.Unsettled) as exc:
             left.append({"policy": p.name, "why": str(exc)})
     if files:
-        body, gaps = rhacs_files.tracing_policy(files)
-        if body is not None:
-            done.append(Compiled(", ".join(p.name for p in files)[:400], body["metadata"]["name"], "Post", [body], [
+        bodies, gaps = rhacs_files.tracing_policies(files)
+        if bodies:
+            name = ", ".join(b["metadata"]["name"] for b in bodies)
+            done.append(Compiled(", ".join(p.name for p in files)[:400], name, "Post", bodies, [
                 "this makes Tetragon tell of the files, and stops nothing: `rhacs runtime --events` asks the policies",
                 "its filters let through what begins like the path of a policy, so more is told than is asked for",
                 *(f"not in it: {g}" for g in gaps),

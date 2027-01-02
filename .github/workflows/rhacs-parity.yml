@@ -61,7 +61,7 @@ jobs:
           cp scripts/rhacs_oracle/stackrox/*.go /tmp/stackrox/cmd_oracle/
           go version
           (cd /tmp/stackrox && GOTOOLCHAIN=auto go build -o /tmp/stackrox-oracle ./cmd_oracle) > /tmp/build.out 2>&1 \
-            || { echo "::error title=StackRox build::$(tail -c 1500 /tmp/build.out | tr '\n' ' ')"; exit 1; }
+            || { echo "::error title=StackRox build::$(grep -v '^go: downloading' /tmp/build.out | tail -c 1800 | tr '\n' ' ')"; exit 1; }
       - name: Workloads, processes and requests
         run: python scripts/rhacs_parity.py --stackrox /tmp/stackrox-oracle --seed "${GITHUB_RUN_NUMBER}" --cases 3000
       - name: Images, builds and files
@@ -78,7 +78,7 @@ jobs:
           cd /tmp/kn-cel
           (export GOTOOLCHAIN=auto; go mod init kn-cel && go get "k8s.io/apiserver@${APISERVER_VERSION}" && go mod tidy \
             && go build -o /tmp/kubernetes-oracle .) > /tmp/build.out 2>&1 \
-            || { echo "::error title=CEL build::$(tail -c 1500 /tmp/build.out | tr '\n' ' ')"; exit 1; }
+            || { echo "::error title=CEL build::$(grep -v '^go: downloading' /tmp/build.out | tail -c 1800 | tr '\n' ' ')"; exit 1; }
       - name: The admission policies
         run: |
           python scripts/rhacs_parity.py --kubernetes /tmp/kubernetes-oracle --seed "${GITHUB_RUN_NUMBER}" --cases 4000

@@ -132,13 +132,18 @@ def test_an_event_that_names_no_file_is_counted() -> None:
 
 
 def test_the_tracing_policy_lets_through_what_the_policies_ask_for() -> None:
-    made, gaps = rhacs_files.tracing_policy(
+    made, gaps = rhacs_files.tracing_policies(
         [eng.read_policy(policy("f", {"File Path": ["/etc/{passwd,shadow}", "/root/.ssh/**"]}))]
     )
-    assert made is not None
     assert gaps[0] == "f: XATTR_CHANGE: no hook of the kernel tells the whole path of such a file"
     assert any(g.startswith("OPEN: a file of the node") for g in gaps)
-    hooks = {h["call"]: h for h in made["spec"]["kprobes"]}
+    hooks = {h["call"]: h for m in made for h in m["spec"]["kprobes"]}
+    for m in made:  # More than eight filters of a kind, and Tetragon does not load it
+        kinds = [x["operator"] for h in m["spec"]["kprobes"] for s in h["selectors"] for x in s["matchArgs"]]
+        assert max(kinds.count(o) for o in ("Prefix", "Postfix")) <= 8
+    assert (
+        sum(len(m["spec"]["kprobes"]) for m in made) == len(hooks) and len({m["metadata"]["name"] for m in made}) == 2
+    )
     assert set(hooks) == {h.call for hooks_ in rhacs_files._HOOKS.values() for h in hooks_}
     wanted = [x["matchArgs"][0] for x in hooks["security_path_chmod"]["selectors"]]
     assert wanted == [

@@ -3,7 +3,7 @@
 StackRox's agent tells of a file that was opened to write, made, renamed, removed, or whose owner, rights or
 attributes changed, and asks a policy about four paths at once: where the file is for the container and where it is on
 the node, before a rename and after it. Here the events are Tetragon's, of a tracing policy on the kernel's own file
-hooks (:func:`tracing_policy` writes one for the paths of the policies). Such an event names the path that the process
+hooks (:func:`tracing_policies` writes one for the paths of the policies). Such an event names the path that the process
 saw. Where that is on the node is known from the workload's hostPath mounts.
 """
 
@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import posixpath
 import re
+from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -207,8 +208,32 @@ def asked(policies: Iterable[eng.Policy]) -> tuple[dict[str, set[str]], list[str
     return want, list(dict.fromkeys(gaps))
 
 
-def tracing_policy(policies: Sequence[eng.Policy], name: str = "kube-noob-rhacs-files") -> tuple[Obj | None, list[str]]:
-    """A TracingPolicy that exports an event for each file that the policies ask about, and what it leaves out.
+#: How many filters of one operator Tetragon loads for one policy (STRING_MAPS_OUTER_MAX_ENTRIES in bpf/process)
+_MAPS = 8
+
+
+def _filters(hook: Obj) -> Counter[str]:
+    return Counter(x["operator"] for s in hook["selectors"] for x in s["matchArgs"])
+
+
+def _packed(hooks: Sequence[Obj]) -> list[list[Obj]]:
+    """The hooks in as few policies as Tetragon can load them in."""
+    out: list[list[Obj]] = []
+    held: Counter[str] = Counter()
+    for hook in hooks:
+        mine = _filters(hook)
+        if not out or any(held[o] + n > _MAPS for o, n in mine.items() if o != "Mask"):
+            out.append([])
+            held = Counter()
+        out[-1].append(hook)
+        held += mine
+    return out
+
+
+def tracing_policies(
+    policies: Sequence[eng.Policy], name: str = "kube-noob-rhacs-files"
+) -> tuple[list[Obj], list[str]]:
+    """TracingPolicies that export an event for each file that the policies ask about, and what they leave out.
 
     A filter of the kernel knows equal and begins with, and no stars. So it is as wide as the letters before the first
     star, and the policies are asked about what comes through."""
@@ -244,10 +269,8 @@ def tracing_policy(policies: Sequence[eng.Policy], name: str = "kube-noob-rhacs-
             ]} for place in places for operator, values in chosen]  # fmt: skip
             hooks.append({"call": hook.call, "syscall": False,
                           "args": [{"index": i, "type": t} for i, t in hook.args], "selectors": selectors})  # fmt: skip
-    if not hooks:
-        return None, gaps
-    return {
+    return [{
         "apiVersion": "cilium.io/v1alpha1", "kind": "TracingPolicy",
-        "metadata": {"name": name, "labels": {"app.kubernetes.io/managed-by": "kube-noob"}},
-        "spec": {"kprobes": hooks},
-    }, gaps  # fmt: skip
+        "metadata": {"name": f"{name}-{i}", "labels": {"app.kubernetes.io/managed-by": "kube-noob"}},
+        "spec": {"kprobes": part},
+    } for i, part in enumerate(_packed(hooks), 1)], gaps  # fmt: skip

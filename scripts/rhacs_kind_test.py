@@ -102,6 +102,7 @@ def workload(n: int) -> Obj:
         for box in boxes:
             for port in box.get("ports", []):
                 port["hostPort"] = port["containerPort"]
+        del boxes[1:]  # Two containers of one pod cannot have the same port of the node
     meta = {"name": f"w{n}", "namespace": R.choice(["shop", "default", "kube-system"]),
             **some(labels=[{"owner": "me"}, {"app": "x"}], annotations=[{"old": "1"}, {"owner": "a@b.c"}])}  # fmt: skip
     kind = R.choice(["Deployment", "DaemonSet", "Job", "CronJob", "Pod"])
@@ -240,13 +241,12 @@ def loaded(names: set[str]) -> dict[str, str]:
             for x in said.get("policies", []) if x["name"] in names}  # fmt: skip
 
 
-def tracing(action: str, more: list[Obj]) -> tuple[list[Obj], list[str]]:
-    held = [
-        p for p in rhacs_run.read_policies([*rhacs_run.bundled(), *more], every=True).held if rhacs_kill.is_runtime(p)
-    ]
+def tracing(action: str, more: list[Obj], only: tuple[str, ...] = ()) -> tuple[list[Obj], list[str]]:
+    raw = [*rhacs_run.bundled(), *more]
+    held = [p for p in rhacs_run.read_policies(raw, only=only, every=True).held if rhacs_kill.is_runtime(p)]
     done, left = rhacs_kill.compile_all(held, action=action, partly=True)
     documents = [d for c in done for d in c.documents]
-    names = {c.name for c in done}
+    names = {d["metadata"]["name"] for d in documents}
     print(f"{len(done)} tracing policies, {len(left)} not carried", flush=True)
     apply(*documents)
     with contextlib.suppress(RuntimeError):
@@ -261,6 +261,10 @@ def tracing(action: str, more: list[Obj]) -> tuple[list[Obj], list[str]]:
 def kernel(home: Path) -> list[str]:
     problems = []
     documents, bad = tracing("Deny", [])
+    problems += bad
+    # One alone for what follows: others are about the same programs, and spare nobody
+    run(KUBECTL, "delete", "-f", "-", stdin=json.dumps({"apiVersion": "v1", "kind": "List", "items": documents}))
+    documents, bad = tracing("Deny", [], ("Linux User Add Execution",))
     problems += bad
     time.sleep(5)
     for how, command, killed in (
