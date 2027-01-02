@@ -11,6 +11,8 @@ on:
       - "scripts/agent_box_kind_test.py"
       - ".github/workflows/agent-box.yml"
   workflow_dispatch:
+  push:
+    branches: ["probe/agent-box"]
 
 permissions:
   contents: read
