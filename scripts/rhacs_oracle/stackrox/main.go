@@ -65,10 +65,6 @@ func pick(images []*storage.Image, k *storage.Container) *storage.Image {
 }
 
 func main() {
-	if len(os.Args) > 1 {
-		dump()
-		return
-	}
 	dec := json.NewDecoder(bufio.NewReader(os.Stdin))
 	enc := json.NewEncoder(os.Stdout)
 	ctx := context.Background()

@@ -81,6 +81,13 @@ def test_each_thing_done_to_a_file_is_told_by_its_name(event: Obj, operation: st
     assert [r["policy"] for r in touched(event, named, other)["results"]] == ["f"]
 
 
+def test_a_file_that_is_being_made_is_not_taken_for_one_that_is_gone() -> None:
+    """As Tetragon 1.7 wrote it on a cluster: the entry is not in its folder yet when the hook is asked."""
+    made = {"function_name": "security_path_mknod", "args": [path("/etc"), path("/etc/passwd (deleted)")]}
+    [row] = touched(made)["results"]
+    assert (row["did"], row["file"]) == ("CREATE", "/etc/passwd")
+
+
 def test_a_file_that_was_only_read_is_nothing_to_stackrox() -> None:
     got = touched(opened("/etc/passwd", 4))
     assert got["results"] == [] and got["summary"]["filesTouched"] == 0 and rhacs_run.exit_code(got) == 0

@@ -91,6 +91,10 @@ def touch(event: Obj) -> Touch | bool | None:
             entry = _entry(args[at + 1]) if len(args) > at + 1 else None
             if folder is None or entry is None:
                 return False
+            if (
+                hook == "path_mknod"
+            ):  # The file is not there yet, and the kernel writes that as it writes one that is gone
+                entry = entry.removesuffix(" (deleted)")
             found.append(posixpath.join(folder, posixpath.basename(entry)))
         return Touch(says, tuple(found))
     if hook in _ENTRY:
