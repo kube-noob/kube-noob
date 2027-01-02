@@ -423,6 +423,10 @@ class Setters:
         when, who = max(found)
         return f"{who[:80]}, last seen {when}" if re.fullmatch(r"\d{4}-\d\d-\d\d", when) else str(who[:80])
 
+    def others(self, path: Path, than: str) -> list[str]:
+        """Every other manager that holds the field."""
+        return sorted({str(m["manager"])[:80] for m in self._holding(path) if m["manager"] != than})
+
     def maker(self) -> Obj | None:
         """The manager that made the object, or None when that cannot be told. The time of a manager is that of the last
         thing it did, so it is known only when that was to make it, when nobody else is there, or by a field that nobody

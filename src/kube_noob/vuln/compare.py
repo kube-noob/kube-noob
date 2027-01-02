@@ -50,7 +50,7 @@ Key = tuple[str, str]  # ecosystem, name
 Place = tuple[Key, str]  # the package, and its version
 
 
-def _package(p: Package) -> tuple[Key, str]:
+def spelled(p: Package) -> tuple[Key, str]:
     """((ecosystem, name), version) in one spelling."""
     name, version = p.name, p.version
     purl = reports.parse_purl(p.purl) if p.purl else None
@@ -124,10 +124,10 @@ class _Side:
         analysed = Counter(tuple(held["key"]) for held in self.report.own_vex)
         ruled_out = {k for k, n in analysed.items() if n >= of_key[k]}
         for f in self.report.suppressed:
-            place = _package(f.package)
+            place = spelled(f.package)
             self.left_out |= {(place, i) for i in _holes(f)}
         for f in self.report.findings:
-            place = _package(f.package)
+            place = spelled(f.package)
             self.versions[place[0]].add(place[1])
             if f.key in ruled_out:
                 self.left_out |= {(place, i) for i in _holes(f)}
@@ -146,7 +146,7 @@ class _Side:
             at = (h.built_from, h.id)
             self.by_source[at] = self.by_source.get(at, False) or bool(h.source)
         for p in self.report.packages:
-            key, version = _package(p)
+            key, version = spelled(p)
             self.versions[key].add(version)
         self.kinds = {k[0] for k in self.versions}
         self.lists = self.report.format != "grype" and bool(self.report.packages) and not self.report.incomplete

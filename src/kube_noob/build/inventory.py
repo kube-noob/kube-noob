@@ -1,7 +1,7 @@
 """The packages of an image, with their versions and files, and which of two versions is newer (G657).
 
 `contents` asks whether the records are there and whole. This reads what they say: dpkg (``var/lib/dpkg/status`` with
-the lists beside it, or distroless's ``status.d``), apk (``lib/apk/db/installed``) and rpm's SQLite database.
+the lists beside it, or distroless's ``status.d``), apk (``lib/apk/db/installed``) and rpm's database.
 
 Three systems compare versions in three ways. rpm's is `vuln.rpmver`. dpkg's is written after deb-version(7), and
 apk's after the version format its manual gives, apk-package(5). The tests in CI ask ``dpkg`` and ``apk`` themselves.
@@ -25,6 +25,9 @@ class Package:
     version: str
     arch: str = ""
     source: str = ""
+    #: The version of the source, where the records say that it is another one: bsdutils 1:2.38.1-5 is made from
+    #: util-linux 2.38.1-5, and what is said of util-linux counts from there. With rpm it has no epoch.
+    built: str = ""
 
 
 @dataclass
@@ -65,6 +68,12 @@ def _fields(stanza: str) -> dict[str, str]:
     return held
 
 
+def _source(field_: str) -> tuple[str, str]:
+    """``util-linux (2.38.1-5)``: the source, and its version where it is not the package's own."""
+    name, _, rest = field_.partition(" ")
+    return name, rest.strip().removeprefix("(").removesuffix(")").strip()
+
+
 def _owners(
     fs: oci.ImageFiles, rows: Iterator[tuple[Package, list[str]]] | list[tuple[Package, list[str]]]
 ) -> dict[str, Package]:
@@ -100,9 +109,7 @@ def _dpkg(fs: oci.ImageFiles) -> Inventory | None:
     for stanza in (status or "").split("\n\n"):
         f = _fields(stanza)
         if f.get("package") and f.get("status", "").split()[-1:] == ["installed"]:
-            one = Package(
-                f["package"], f.get("version", ""), f.get("architecture", ""), f.get("source", "").split(" ")[0]
-            )
+            one = Package(f["package"], f.get("version", ""), f.get("architecture", ""), *_source(f.get("source", "")))
             names = (one.name, f"{one.name}:{one.arch}")
             held = [contents._read(fs, f"{contents._DPKG_LISTS}{n}.list") or "" for n in names]
             rows.append((one, "\n".join(held).split("\n")))
@@ -113,8 +120,8 @@ def _dpkg(fs: oci.ImageFiles) -> Inventory | None:
         if f.get("package"):
             sums = fs.kept.get(f"{p}.md5sums", b"") if f"{p}.md5sums" in fs.files else b""
             files = [line.partition("  ")[2] for line in sums.decode("utf-8", "replace").splitlines()]
-            source = f.get("source", "").split(" ")[0]
-            rows.append((Package(f["package"], f.get("version", ""), f.get("architecture", ""), source), files))
+            source = _source(f.get("source", ""))
+            rows.append((Package(f["package"], f.get("version", ""), f.get("architecture", ""), *source), files))
     # A diversion is three lines: the path, where the file of every other package goes in its place, and who asked.
     moved = (contents._read(fs, contents._DIVERSIONS) or "").splitlines()
     away = {a: (b, c) for a, b, c in zip(moved[::3], moved[1::3], moved[2::3], strict=False)}
@@ -149,16 +156,20 @@ def _apk(fs: oci.ImageFiles) -> Inventory | None:
 def _rpm(fs: oci.ImageFiles) -> Inventory | None:
     for p in contents._RPM:
         held = contents._bytes(fs, p)
-        if held is None or not held.startswith(b"SQLite format 3\x00") or contents._bytes_size(fs, f"{p}-wal"):
+        if held is None or not rpmdb.known(held) or contents._bytes_size(fs, f"{p}-wal"):
             continue
         headers = rpmdb.headers(held)
         if headers is None:
             return None
-        rows = [
-            (Package(h.name, f"{h.epoch}:{h.version}-{h.release}" if h.epoch else f"{h.version}-{h.release}", h.arch,
-                     re.sub(r"-[^-]+-[^-]+\.src\.rpm$", "", h.source)), h.files)
-            for h in headers if h.name != "gpg-pubkey"  # a key, which rpm keeps as if it were a package
-        ]  # fmt: skip
+        rows = []
+        for h in headers:
+            if h.name == "gpg-pubkey":  # a key, which rpm keeps as if it were a package
+                continue
+            version = f"{h.version}-{h.release}"
+            made = re.fullmatch(r"(.+)-([^-]+-[^-]+)\.(?:no)?src\.rpm", h.source)
+            source, built = (made[1], made[2]) if made else (h.source, "")
+            one = Package(h.name, f"{h.epoch}:{version}" if h.epoch else version, h.arch, source, built)
+            rows.append((one, h.files))
         return Inventory("rpm", [p for p, _ in rows], _owners(fs, rows), [], _recorded(rows))
     return None
 

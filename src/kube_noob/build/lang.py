@@ -60,11 +60,25 @@ class Found:
         return f"pkg:{self.ecosystem}/{name}@{quote(self.version, safe='+')}"
 
 
+@dataclass(frozen=True)
+class Clue:
+    """What a jar without Maven coordinates says of itself. Gradle writes none, and neither does Tomcat's build."""
+
+    inside: str
+    version: str
+    bundle: str  # the symbolic name of its OSGi bundle, which has the group in it
+    names: tuple[str, ...]  # what it is called: its file, its title
+    group: str
+    folders: tuple[str, ...]  # of its classes, two to four deep
+
+
 @dataclass
 class Languages:
     packages: list[Found] = field(default_factory=list)
     #: path -> what it is and why no package can be named for it
     unnamed: dict[str, str] = field(default_factory=dict)
+    #: A jar -> of each in it that has no Maven coordinates, itself among them, what it says of itself, if it does
+    clues: dict[str, list[Clue | None]] = field(default_factory=dict)
     #: Files that say what they are and could not be read
     broken: dict[str, str] = field(default_factory=dict)
     #: path -> the package of the operating system that its records say it is from. What is in there is the
@@ -87,8 +101,11 @@ def _answer(
     broken: str = "",
     go: tuple[list[str], list[str]] | None = None,
     own: Iterable[str] = (),
+    jars: list[list[Any] | None] | None = None,
 ) -> bytes:
     held: dict[str, Any] = {"p": list(rows)}
+    if jars:
+        held["j"] = jars
     if go is not None:
         held["g"], held["f"] = go
     if own:
@@ -176,6 +193,61 @@ def _properties(raw: bytes) -> dict[str, str]:
     return {k.strip(): v.strip() for k, eq, v in lines if eq}
 
 
+def _manifest(raw: bytes) -> dict[str, str]:
+    """The main part of a jar's manifest. A line that begins with a space goes on with the one before."""
+    text = raw.decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n").replace("\n ", "")
+    rows = (line.partition(":") for line in text.split("\n\n", 1)[0].split("\n"))
+    return {k.strip().lower(): v.strip()[:300] for k, colon, v in rows if colon}
+
+
+#: A version, and not the name of a part that follows it: 3.4.0-test is kafka's tests
+_VERSION = re.compile(
+    r"\d{1,9}(?:\.\d{1,9}){0,6}(?:[-.]?(?:alpha|beta|milestone|m|rc|cr|snapshot|ga|final|release|sp|jre|android|"
+    r"incubating|redhat|v)[-.]?\d{0,9}(?:[-.]\d{1,9}){0,2}){0,3}",
+    re.IGNORECASE,
+)
+_CLUES = 2 * 1_048_576  # characters of folders kept of all the jars in one file
+
+
+def _numbers(version: str) -> list[int]:
+    """What two ways to write a version have in common: 1.68 is the bundle 1.68.0, and 2.0-rc1 is 2.0.0.rc1."""
+    m = re.match(r"\d{1,9}(?:\.\d{1,9}){0,6}", version)
+    out = [int(x) for x in m[0].split(".")] if m else []
+    while out and not out[-1]:
+        out.pop()
+    return out
+
+
+def _clue(z: zipfile.ZipFile, members: list[zipfile.ZipInfo], name: str, inside: str) -> list[Any] | None:
+    """What a jar says of itself: nothing when its name and its manifest name two versions, or none.
+
+    The version of an OSGi bundle alone is none: Derby writes 10.14.2000000.1828579 there for 10.14.2.0.
+    """
+    if len(name) > 200 or any(m.filename.startswith("BOOT-INF/") for m in members):
+        return None  # the second is somebody's program, with Spring's loader in it
+    held = next((m for m in members if m.filename.upper() == "META-INF/MANIFEST.MF"), None)
+    said = _manifest(_unzip(z, held, 1_048_576) or b"") if held else {}
+    by_name = _BY_NAME.fullmatch(name)
+    # Lucene writes the commit and the day behind it.
+    told = [
+        v for v in (by_name["version"] if by_name else "", *said.get("implementation-version", "").split()[:1]) if v
+    ]
+    bundled = said.get("bundle-version", "")
+    if not told or len(set(told)) > 1 or not _VERSION.fullmatch(told[0]):
+        return None
+    if bundled and _numbers(bundled) != _numbers(told[0]):
+        return None
+    names = [by_name["name"] if by_name else _JAR.sub("", name), said.get("implementation-title", "")]
+    bundle = said.get("bundle-symbolicname", "").partition(";")[0].strip()
+    folders = set()
+    for m in members:
+        if m.filename.endswith(".class") and len(m.filename) <= 300:
+            parts = m.filename.split("/")[:-1]
+            folders |= {at for n in (2, 3, 4) if len(parts) >= n and len(at := "/".join(parts[:n])) <= 100}
+    return [inside, told[0], bundle, [n for n in dict.fromkeys(names) if n], said.get("implementation-vendor-id", ""),
+            sorted(folders)[:300]]  # fmt: skip
+
+
 def _unzip(z: zipfile.ZipFile, info: zipfile.ZipInfo, most: int) -> bytes | None:
     if info.file_size > most:
         return None
@@ -188,6 +260,9 @@ def _unzip(z: zipfile.ZipFile, info: zipfile.ZipInfo, most: int) -> bytes | None
 class _Jars:
     rows: list[Row] = field(default_factory=list)
     unnamed: list[str] = field(default_factory=list)
+    #: What each of them says of itself
+    clues: list[list[Any] | None] = field(default_factory=list)
+    left: int = _CLUES
     broken: list[str] = field(default_factory=list)
     opened: int = 0
     room: int = 1024 * 1_048_576
@@ -210,6 +285,9 @@ class _Jars:
                 classes = any(m.filename.endswith(".class") for m in members)
                 if not own and classes and (not nested or not inside):
                     self.unnamed.append(where)
+                    clue = _clue(z, members, name, inside) if self.left > 0 else None
+                    self.clues.append(clue)
+                    self.left -= sum(map(len, clue[5])) if clue else 0
                 for m in nested:
                     at = f"{inside}!{m.filename}" if inside else m.filename
                     if depth >= _DEPTH or self.opened >= MAX_JARS or m.file_size > self.room:
@@ -238,7 +316,7 @@ def _jar(name: str) -> Callable[[IO[bytes]], bytes]:
             return shown + (f" and {len(names) - 5} more" if len(names) > 5 else "")
 
         gone = f"a jar without Maven coordinates ({some(held.unnamed)})" if held.unnamed else ""
-        return _answer(held.rows, gone, some(held.broken) if held.broken else "")
+        return _answer(held.rows, gone, some(held.broken) if held.broken else "", jars=held.clues)
 
     return read
 
@@ -475,6 +553,8 @@ def collect(fs: Any, owner: Callable[[str], str]) -> Languages:
             continue
         if held.get("u"):
             out.unnamed[path] = held["u"]
+            if jars := held.get("j"):
+                out.clues[path] = [Clue(c[0], c[1], c[2], tuple(c[3]), c[4], tuple(c[5])) if c else None for c in jars]
         if held.get("b"):
             out.broken[path] = held["b"]
     return out

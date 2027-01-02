@@ -2025,6 +2025,65 @@ def _rhacs_report(a: argparse.Namespace, fmt: str) -> int:
     return rhacs_report.exit_code(report)
 
 
+def _findings(a: argparse.Namespace, fmt: str) -> int:
+    """`kube-noob findings` (G733)."""
+    import datetime as dt
+
+    from kube_noob import __version__, findings, findings_page, findings_read
+    from kube_noob.audit.exceptions import ExceptionsError
+
+    now = dt.datetime.now(dt.UTC)
+    within = findings.days(a.within)
+    place = Path(a.store)
+    given_files = [g.partition("=")[2] if "=" in g and not Path(g).exists() else g for g in a.report]
+    taken = {p.resolve() for p in (place, *map(Path, given_files), *([Path(a.accept)] if a.accept else []))}
+    for out in (x for x in (a.csv, a.html) if x):
+        if Path(out).resolve() in taken:
+            raise ConfigError(f"{out} is read by this command or written already: give another name for it")
+        taken.add(Path(out).resolve())
+    store = findings.Store.load(place)
+    if not a.report and not place.exists():
+        raise ConfigError(f"{a.store} is not there yet: give a report with -r to begin it")
+    looks = []
+    for given in a.report:
+        name, sep, file = given.partition("=")
+        # A file with a = in its own name is that file
+        if not sep or Path(given).exists():
+            name, file = "", given
+        elif not name or not file:
+            raise ConfigError(f"-r is a report or NAME=REPORT, and not {given!r}")
+        try:
+            looks += findings_read.read(_read(file), "stdin" if file == "-" else file, name)
+        except UnicodeDecodeError as exc:
+            raise ConfigError(f"{file}: no text in UTF-8") from exc
+    try:
+        entries = findings.accepted(_read(a.accept), now.date()) if a.accept else []
+    except ExceptionsError as exc:
+        raise ConfigError(f"{a.accept}: {exc}") from exc
+    run = findings.update(store, looks, now, a.complete, a.unfiltered) if looks else None
+    report = findings.report(
+        store, run, now, entries=entries, within=within, fail_on=a.fail_on, only_new=a.only_new
+    )  # fmt: skip
+    written = []
+    try:
+        for out, made in ((a.html, findings_page.html), (a.csv, findings_page.table)):
+            if out:
+                body = made(report, __version__) if made is findings_page.html else findings_page.table(report)
+                Path(out).write_bytes(body.encode("utf-8"))
+                written.append(out)
+        if run and not a.dry_run:
+            store.save(place)
+    except OSError as exc:
+        raise ConfigError(str(exc)) from exc
+    if a.format == "text":
+        _tprint(findings.text(report))
+        for out in written:
+            _tprint(f"wrote {out}")
+    else:
+        _emit({**report, "written": written}, fmt)
+    return findings.exit_code(report)
+
+
 def _vuln_layers(a: argparse.Namespace, fmt: str) -> int:
     """`kube-noob vuln layers` (G694)."""
     from kube_noob.vuln import layers
@@ -2049,7 +2108,7 @@ def _vuln_db(a: argparse.Namespace, fmt: str) -> int:
     from kube_noob.vuln import osv
 
     try:
-        told = osv.build([Path(p) for p in a.source], Path(a.output))
+        told = osv.build([Path(p) for p in a.source], Path(a.output), a.only)
     except (osv.OsvError, OSError) as exc:
         raise ConfigError(str(exc)) from exc
     if a.format == "text":
@@ -3230,6 +3289,41 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
     exc_chk = exc_sub.add_parser("check", help="Check every entry and say why one is refused or expired")
     exc_chk.add_argument("file", help="the exception list (YAML)")
     exc_chk.add_argument("--today", default=None, help="check as of this date (YYYY-MM-DD), for planning renewals")
+    fi = sub.add_parser(
+        "findings",
+        help="What is new, fixed, back or accepted, over all your scanners and from run to run, in one file",
+        description="Reads reports of Trivy, Grype and RHACS, SARIF of any tool, PolicyReports and RHACS alerts into "
+        "one file and says what changed since the last time. A finding is fixed only when the tool that told of it "
+        "looked again and could have listed it: an empty, cut or failed report closes nothing. Nothing is sent. Exit "
+        "1: something open at --fail-on, something late, or an acceptance that is expired or wrong; 5: a report that "
+        "was not whole or not read; 0 otherwise. Example: kube-noob findings -s findings.json -r trivy.json -r "
+        "prod=policyreports.json --accept accepted.yaml --csv findings.csv",
+    )
+    fi.add_argument(
+        "-s", "--store", required=True, help="the file that is kept between runs; made when it is not there"
+    )
+    fi.add_argument(
+        "-r", "--report", action="append", default=[], metavar="[NAME=]FILE",
+        help="a report, with the name of its image, cluster or run when it does not say; repeat. None: only show",
+    )  # fmt: skip
+    fi.add_argument("--accept", default=None, help="what you decided to live with (kind AcceptedFindings, YAML)")
+    fi.add_argument(
+        "--complete", action="store_true",
+        help="these are all the reports there are of each tool: what none is about is gone",
+    )  # fmt: skip
+    fi.add_argument(
+        "--unfiltered", action="store_true",
+        help="you ran the scanners without a filter: a report without a part for a class of packages found none of it",
+    )  # fmt: skip
+    fi.add_argument(
+        "--within", action="append", default=[], metavar="SEVERITY=DAYS",
+        help="how long one may stay open (critical=7); repeat",
+    )  # fmt: skip
+    fi.add_argument("--fail-on", choices=["low", "medium", "high", "critical", "never"], default="high")
+    fi.add_argument("--only-new", action="store_true", help="--fail-on goes by what is new or back, not by all")
+    fi.add_argument("--csv", default=None, metavar="FILE", help="write every finding here, one to a row")
+    fi.add_argument("--html", default=None, metavar="FILE", help="write one page to send around")
+    fi.add_argument("--dry-run", action="store_true", help="say what would change and leave the store as it is")
     gt = sub.add_parser(
         "gate",
         help="CI gate before deploy: audit, admission policy, reported issues and Containerfiles; SARIF and a summary",
@@ -3386,7 +3480,7 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         "plan",
         help="What a kubectl command would stop, cut off and destroy, before it runs",
         description="Reads one kubectl, oc or helm command (apply -f, patch, set image, scale, delete, rollout "
-        "restart, drain, helm uninstall, create quota) and "
+        "restart, drain, helm upgrade, helm uninstall, create quota) and "
         "says what it does to what is running: the pods that stop, the Services left with no ready endpoint, the "
         "routes that then go nowhere, the volumes whose data is deleted, the disruption budgets that block a drain, "
         "the new pods a ResourceQuota refuses, no node takes or that name something which is not there. "
@@ -3409,6 +3503,18 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         action="store_true",
         help="also ask whether the new pods start: an allow becomes `not determined` (exit 5) when nothing shows it, "
         "such as an image that no pod runs and no node has. For a pipeline that waits for the rollout",
+    )
+    pl.add_argument(
+        "--rendered",
+        default=None,
+        metavar="FILE",
+        help="for helm upgrade: what the chart makes (helm template RELEASE CHART --is-upgrade with your values)",
+    )
+    pl.add_argument(
+        "--current",
+        default=None,
+        metavar="FILE",
+        help="for helm upgrade: what the release has now (helm get manifest RELEASE)",
     )
     pl.add_argument(
         "--promise",
@@ -4255,6 +4361,10 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         "the GitHub Advisory Database, folders or single files, your own included. You fetch them. Exit 0, or 5 when "
         "files could not be read. Example: kube-noob vuln db Debian.zip Go.zip PyPI.zip -o advisories.db",
     )
+    vd.add_argument(
+        "--only", action="append", default=[], metavar="ECOSYSTEM",
+        help="keep only this one or this release of it (Ubuntu:22.04, npm); repeat. Ubuntu whole is some gigabytes",
+    )  # fmt: skip
     vd.add_argument("source", nargs="+", help="a .zip, a folder or a .json file with advisories")
     vd.add_argument("-o", "--output", required=True, help="the file to write")
     vs = vu_sub.add_parser(
@@ -8099,6 +8209,8 @@ def _dispatch(a: argparse.Namespace, s: Settings) -> int:
         return _receipt_cmd(a, s, fmt)
     if a.cmd == "compliance":
         return _compliance_cmd(a, fmt)
+    if a.cmd == "findings":
+        return _findings(a, fmt)
     if a.cmd == "exceptions":
         return _exceptions_cmd(a, fmt)
     if a.cmd == "rhacs":
@@ -10517,9 +10629,14 @@ def _plan_cmd(a: argparse.Namespace, s: Settings, fmt: str) -> int:
         raise ConfigError("--keep-undo keeps what is in a live cluster: pass --cluster-enabled, not -f")
     if a.promise and a.file:
         raise ConfigError("--promise is held to a live cluster afterwards: pass --cluster-enabled, not -f")
+    if bool(a.rendered) != bool(a.current):
+        raise ConfigError("--rendered and --current go together: what the chart makes, and what the release has now")
+    if a.rendered and (a.keep_undo or a.promise):
+        raise ConfigError("--promise and --keep-undo are not for a release: `helm rollback` takes an upgrade back")
+    release = (_read(a.rendered), _read(a.current)) if a.rendered else None
     try:
         with _whole_cluster("plan"):
-            result, model = impact.study(command, open_world, _files_of(Path.cwd()), a.strict)
+            result, model = impact.study(command, open_world, _files_of(Path.cwd()), a.strict, release)
     except impact.PlanError as exc:
         raise ConfigError(str(exc)) from exc
     made: dict[str, Any] | None = None

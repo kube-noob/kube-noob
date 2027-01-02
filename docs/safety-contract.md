@@ -381,6 +381,19 @@ Where it is applied (found in the code):
 - `kube_noob/evals/problems.py` `_looks_like_manifests` calls `sanitize.safe_load_all_bounded`
 - `kube_noob/evals/problems.py` `parse` calls `sanitize.json_nesting_ok`
 - `kube_noob/evals/problems.py` `parse` calls `sanitize.safe_load_bounded`
+- `kube_noob/findings.py` `Store.load` calls `sanitize.loads_bounded`
+- `kube_noob/findings.py` `Store.load` calls `sanitize.one_line`
+- `kube_noob/findings.py` `accepted` calls `sanitize.one_line`
+- `kube_noob/findings.py` `text` calls `sanitize.many`
+- `kube_noob/findings.py` `text` calls `sanitize.one_line`
+- `kube_noob/findings.py` `text.line` calls `sanitize.many`
+- `kube_noob/findings_page.py` `html` calls `sanitize.many`
+- `kube_noob/findings_read.py` `_alerts` calls `sanitize.many`
+- `kube_noob/findings_read.py` `_image` calls `sanitize.many`
+- `kube_noob/findings_read.py` `_line` calls `sanitize.one_line`
+- `kube_noob/findings_read.py` `read` calls `sanitize.loads_bounded`
+- `kube_noob/findings_read.py` `read` calls `sanitize.safe_load_all_bounded`
+- `kube_noob/findings_read.py` `read` calls `sanitize.yaml_problem`
 - `kube_noob/firstseen.py` `_load` calls `sanitize.loads_bounded`
 - `kube_noob/firstseen.py` `report` calls `sanitize.visible`
 - `kube_noob/follow.py` `text` calls `sanitize.defuse_service_messages`
@@ -531,6 +544,7 @@ Where it is applied (found in the code):
 - `kube_noob/vuln/osv.py` `Data.about` calls `sanitize.loads_bounded`
 - `kube_noob/vuln/osv.py` `Data.open` calls `sanitize.loads_bounded`
 - `kube_noob/vuln/osv.py` `Data.rated` calls `sanitize.loads_bounded`
+- `kube_noob/vuln/osv.py` `_unpacked` calls `sanitize.loads_bounded`
 - `kube_noob/vuln/osv.py` `build` calls `sanitize.loads_bounded`
 - `kube_noob/vuln/rebuild.py` `text` calls `sanitize.many`
 - `kube_noob/vuln/rebuild.py` `text` calls `sanitize.one_line`

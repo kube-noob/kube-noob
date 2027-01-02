@@ -248,6 +248,151 @@ def test_a_hostile_rpm_database_is_refused_and_ends() -> None:
         assert rpmdb.packages(db.serialize()) is None, blob
 
 
+def blobs(database: bytes) -> list[bytes]:
+    db = sqlite3.connect(":memory:")
+    plain = bytearray(database)
+    plain[18:20] = b"\x01\x01"
+    db.deserialize(bytes(plain))
+    return [b for (b,) in db.execute("SELECT blob FROM Packages")]
+
+
+def berkeley(values: list[bytes], order: str = "<", size: int = 512, kind: int = 13) -> bytes:
+    """A hash file as Berkeley DB writes it for rpm: three records to a page, and what is long on pages of its own."""
+    pages: list[bytearray] = [bytearray(size)]
+
+    def page(n: int, kind: int, entries: int, at: int, then: int = 0) -> bytearray:
+        out = bytearray(size)
+        struct.pack_into(f"{order}QIIIHHBB", out, 0, 0, n, 0, then, entries, at, 1, kind)
+        return out
+
+    records = [(0, struct.pack(f"{order}I", len(values) + 1)), *enumerate(values, 1)]
+    for first in range(0, len(records), 3):
+        pages.append(bytearray(size))
+        home, items = len(pages) - 1, []
+        for number, value in records[first : first + 3]:
+            items.append(b"\x01" + struct.pack(f"{order}I", number))
+            if len(value) < 40:
+                items.append(b"\x01" + value)
+                continue
+            items.append(struct.pack(f"{order}B3xII", 3, len(pages), len(value)))
+            parts = [value[i : i + size - 26] for i in range(0, len(value), size - 26)]
+            for i, part in enumerate(parts):
+                n = len(pages)
+                pages.append(page(n, 7, 1, len(part), n + 1 if i + 1 < len(parts) else 0))
+                pages[-1][26 : 26 + len(part)] = part
+        made, end = page(home, kind, len(items), 0), size
+        for i, item in enumerate(items):
+            end -= len(item)
+            made[end : end + len(item)] = item
+            struct.pack_into(f"{order}H", made, 26 + 2 * i, end)
+        pages[home] = made
+    struct.pack_into(f"{order}QIIIIBBBBII", pages[0], 0, 0, 0, 0x00061561, 9, size, 0, 8, 0, 0, 0, len(pages) - 1)
+    return b"".join(pages)
+
+
+def ndb(values: list[bytes]) -> bytes:
+    """A database as rpm's own format has it: the table of places in the first page, then each package."""
+    table, rest = bytearray(struct.pack("<4sIII16x", b"RpmP", 0, 7, 1)), b""
+    for n in range(4096 // 16 - 2):
+        if n % 2 or n // 2 >= len(values):  # a package that was taken away leaves its place behind
+            table += struct.pack("<4sIII", b"Slot", 0, 0, 0)
+            continue
+        value = values[n // 2]
+        blocks = (len(value) + 16 + 12 + 15) // 16
+        table += struct.pack("<4sIII", b"Slot", n + 1, (4096 + len(rest)) // 16, blocks)
+        held = struct.pack("<4sIII", b"BlbS", n + 1, 7, len(value)) + value
+        rest += held.ljust(blocks * 16 - 12, b"\0") + struct.pack("<II4s", 0, len(value), b"BlbE")
+    return bytes(table) + rest
+
+
+OLDER = [
+    ("Packages", berkeley(blobs(RPMDB))), ("Packages", berkeley(blobs(RPMDB), ">", 4096)),
+    ("Packages", berkeley(blobs(RPMDB), kind=2)), ("Packages.db", ndb(blobs(RPMDB))),
+]  # fmt: skip
+
+
+@pytest.mark.parametrize(("name", "held"), OLDER, ids=["bdb", "big endian", "unsorted", "ndb"])
+def test_the_older_rpm_databases_say_what_the_new_one_says(tmp_path: Path, name: str, held: bytes) -> None:
+    assert rpmdb.headers(held) == rpmdb.headers(RPMDB)
+    r = run(tmp_path, [RHEL, (f"var/lib/rpm/{name}", held.ljust(4096, b"\0"))])
+    assert r["images"][0]["packages"] == {"records": "rpm", "count": 2}
+
+
+@pytest.mark.parametrize("held", [h for _, h in OLDER], ids=["bdb", "big endian", "unsorted", "ndb"])
+def test_an_older_rpm_database_that_is_cut_or_changed_is_refused_or_read_and_ends(held: bytes) -> None:
+    import random
+
+    whole = rpmdb.headers(RPMDB) or []
+    for cut in range(0, len(held), 97):
+        assert rpmdb.headers(held[:cut]) is None
+    rng = random.Random(736)
+    for _ in range(3000):
+        raw = bytearray(held)
+        for _ in range(rng.choice([1, 1, 2, 8])):
+            raw[rng.randrange(len(raw))] = rng.choice([0, 1, 7, 255, rng.randrange(256)])
+        got = rpmdb.headers(bytes(raw))  # no other exception, and no chain without an end
+        assert got is None or len(got) == len(whole)
+
+
+def test_a_package_that_is_hidden_in_an_older_database_is_missed_by_nobody() -> None:
+    """A page that is taken for an empty one, or a place that is wiped, would leave its packages out without a word."""
+    many = rpm(*((f"p{n}", [f"/usr/share/p{n}/{'x' * 300}"]) for n in range(9)))
+    held = bytearray(berkeley(blobs(many)))
+    assert len(rpmdb.headers(bytes(held)) or []) == 9
+    for n in range(1, len(held) // 512):
+        for kind in (0, 2, 5, 7, 13):
+            was, held[n * 512 + 25] = held[n * 512 + 25], kind
+            got = rpmdb.headers(bytes(held))
+            assert got is None or len(got) == 9, (n, kind)
+            held[n * 512 + 25] = was
+    struct.pack_into("<I", held, 32, 2)  # the number of its last page
+    assert len(rpmdb.headers(bytes(held)) or []) == 9
+    place = bytearray(ndb(blobs(many)))
+    for n in range(9):
+        at = 32 + 2 * n * 16 + 4
+        was_at = bytes(place[at : at + 4])
+        place[at : at + 4] = b"\0" * 4
+        assert rpmdb.headers(bytes(place)) is None, n
+        place[at : at + 4] = was_at
+    assert len(rpmdb.headers(bytes(place)) or []) == 9
+
+
+def test_places_that_all_lead_to_one_package_are_refused() -> None:
+    held = bytearray(ndb([b"x" * 100_000]))
+    for n in range(1, 254):
+        held[32 + n * 16 : 48 + n * 16] = held[32:48]
+    assert rpmdb.headers(bytes(held)) is None
+
+
+def test_a_page_that_was_freed_and_one_that_was_never_written_are_no_damage() -> None:
+    held = bytearray(berkeley(blobs(RPMDB)))
+    last = len(held) // 512
+    free = bytearray(512)
+    struct.pack_into("<QIIIHHBB", free, 0, 7, last, 0, 0, 0, 0, 0, 0)
+    struct.pack_into("<I", held, 28, last)
+    assert rpmdb.headers(bytes(held + free) + bytes(512)) == rpmdb.headers(RPMDB)
+    struct.pack_into("<I", held, 28, 0)
+    assert rpmdb.headers(bytes(held + free)) is None
+
+
+def test_a_chain_of_pages_that_leads_back_to_itself_ends() -> None:
+    loop = bytearray(berkeley([b"x" * 2000]))
+    struct.pack_into("<I", loop, 2 * 512 + 16, 2)
+    assert rpmdb.headers(bytes(loop)) is None
+
+
+def test_each_layer_with_the_database_again_costs_it_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from kube_noob.build import oci
+
+    monkeypatch.setattr(oci, "MAX_KEPT", len(RPMDB) + 2000)
+    one: list[Entry] = [RHEL, ("var/lib/rpm/rpmdb.sqlite", RPMDB)]
+    r = run(tmp_path / "a", one, one[1:], one[1:])
+    assert r["images"][0]["packages"] == {"records": "rpm", "count": 2}
+    monkeypatch.setattr(oci, "MAX_KEPT", len(RPMDB) - 1)
+    r = run(tmp_path / "b", one)
+    assert contents.exit_code(r) == 5 and "too large" in open_(r)
+
+
 @pytest.mark.parametrize(
     "foreign",
     [

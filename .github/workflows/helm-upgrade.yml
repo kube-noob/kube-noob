@@ -1,0 +1,50 @@
+name: helm-upgrade
+
+# What `kube-noob plan 'helm upgrade …'` says, held to real releases by both of Helm's major versions (G735).
+on:
+  # When a pull request is opened, reopened or marked ready, and not on each commit that is pushed: a failed run is a
+  # mail to everybody who watches. After a push, mark the pull request as draft and then as ready to run it again.
+  pull_request:
+    types: [opened, reopened, ready_for_review]
+    paths:
+      - "src/kube_noob/releases.py"
+      - "src/kube_noob/impact.py"
+      - "src/kube_noob/edits.py"
+      - "src/kube_noob/change.py"
+      - "scripts/helm_upgrade_kind_test.py"
+      - ".github/workflows/helm-upgrade.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: helm-upgrade-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  helm-upgrade:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        helm: ["v3.19.0", "v4.0.0"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: ${{ matrix.helm }}
+      - uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
+        with:
+          cluster_name: kn
+          version: v0.33.0
+          node_image: "kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5"
+          kubectl_version: v1.37.1
+      - run: pip install -e .
+      - run: python scripts/helm_upgrade_kind_test.py --out helm-upgrade.json

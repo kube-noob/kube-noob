@@ -354,8 +354,8 @@ MAX_HOPS = 40
 MAX_LINK = 4096  # bytes of a link's target that Linux takes (PATH_MAX)
 MAX_FOLLOWED = 10_000_000  # parts of paths looked at to follow the links of one image
 MAX_UNPACK_HOPS = 255  # the same while a layer is unpacked (containerd/continuity, fs/path.go)
-#: Bytes of the files a reader asks for by name, for one image.
-MAX_KEPT = 64 * 1_048_576
+#: Bytes of the files a reader asks for by name, for one image. An rpm database of 500 packages has 60 MB.
+MAX_KEPT = 256 * 1_048_576
 #: Where a shell lives in an image that has one. An image with none of them is distroless for this purpose.
 SHELL_PATHS = ("bin/sh", "bin/bash", "bin/ash", "bin/dash", "bin/busybox", "usr/bin/sh", "usr/bin/bash")
 
@@ -820,6 +820,9 @@ def _apply_layer(
                         hashes[name] = _rest_of(body)
                     continue
                 size = member.size if wants is True else 0
+                # What a layer writes anew takes the place of what was kept of the file: each layer of an image that
+                # installs something has the whole database of packages again.
+                before = len(kept.get(name, out.kept.get(name, b"")))
                 if member.islnk():
                     source = place(_fs_name(member.linkname))
                     held = kept.get(source, out.kept.get(source))
@@ -827,12 +830,12 @@ def _apply_layer(
                         too_large.append(name)
                     else:
                         kept[name] = held
-                elif size > room:
+                elif size > room + before:
                     too_large.append(name)
                 else:
                     stream_of = io.BufferedReader(body) if body is not None else tar.extractfile(member)
                     kept[name] = b"" if stream_of is None else stream_of.read() if wants is True else wants(stream_of)
-                    room -= len(kept[name])
+                    room += before - len(kept[name])
                 if body is not None:
                     hashes[name] = _rest_of(body)
         while hashed and stream.read(1 << 20):  # and the one of the layer unpacked

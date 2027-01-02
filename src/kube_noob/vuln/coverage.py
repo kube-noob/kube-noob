@@ -52,6 +52,8 @@ _TRIVY_SYSTEMS = {
     "chainguard", "echo", "minimos", "coreos", "opensuse.leap", "opensuse.tumbleweed", "suse linux enterprise micro",
     "suse linux enterprise server",
 }  # fmt: skip
+#: How the lack of a part for the system's packages is told, by which others know it
+NO_SYSTEM_PART = "did not look at its packages"
 #: One without packages of its own: everything in it is a language's (OSType.HasOSPackages)
 _NO_PACKAGES = {"activestate"}
 
@@ -150,7 +152,7 @@ def _trivy_saw(system: object, classes: Iterable[str]) -> tuple[str, str]:
     if name not in _TRIVY_SYSTEMS:
         return f"the image's system is {name}, for which Trivy has no list of holes", ""
     if "os-pkgs" not in held:
-        return f"it knows the image's system, {name}, and did not look at its packages", ""
+        return f"it knows the image's system, {name}, and {NO_SYSTEM_PART}", ""
     return "", ""
 
 

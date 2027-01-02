@@ -1,0 +1,1743 @@
+{
+ "on": "2027-01-02",
+ "versions": {
+  "trivy": "0.76.1",
+  "grype": "0.121.0"
+ },
+ "images": [
+  {
+   "image": "public.ecr.aws/docker/library/debian@sha256:9404b05bd09b57c76eccc0c5505b3c88b5feccac808d9b193a4fbac87bb44745",
+   "asked": "public.ecr.aws/docker/library/debian:11.6-slim",
+   "system": "Debian GNU/Linux 11 (bullseye)",
+   "scanners": {},
+   "packages": {
+    "kube-noob": {
+     "missing": 0,
+     "extra": 0
+    },
+    "trivy": {
+     "missing": 0,
+     "extra": 0
+    }
+   },
+   "languages": {},
+   "goPrograms": {},
+   "notDetermined": [
+    "Debian GNU/Linux 11 (bullseye) gets no more security updates. They ended on 2026-08-31, so a hole found since is not fixed in it. Source: https://www.debian.org/releases/"
+   ]
+  },
+  {
+   "image": "public.ecr.aws/docker/library/debian@sha256:67f3931ad8cb1967beec602d8c0506af1e37e8d73c2a0b38b181ec5d8560d395",
+   "asked": "public.ecr.aws/docker/library/debian:12.5-slim",
+   "system": "Debian GNU/Linux 12 (bookworm)",
+   "scanners": {
+    "kube-noob": {
+     "affected": 297,
+     "found": 297,
+     "nWrong": 0,
+     "notJudged": 8,
+     "missed": [],
+     "wrong": [],
+     "kernelHeaders": {
+      "affected": 0,
+      "found": 0,
+      "nWrong": 0
+     }
+    },
+    "trivy": {
+     "affected": 297,
+     "found": 280,
+     "nWrong": 0,
+     "notJudged": 20,
+     "missed": [
+      "gcc-12-base CVE-2026-159686",
+      "libgcc-s1 CVE-2026-159686",
+      "libstdc++6 CVE-2026-159686",
+      "perl-base CVE-2026-118860",
+      "perl-base CVE-2026-118861",
+      "perl-base CVE-2026-118862",
+      "perl-base CVE-2026-118863",
+      "perl-base CVE-2026-118864",
+      "perl-base CVE-2026-140091",
+      "perl-base CVE-2026-160808",
+      "perl-base CVE-2026-160809",
+      "perl-base CVE-2026-160810",
+      "perl-base CVE-2026-160812",
+      "perl-base CVE-2026-160813",
+      "perl-base CVE-2026-161207",
+      "perl-base CVE-2026-162488",
+      "perl-base CVE-2026-93469"
+     ],
+     "wrong": [],
+     "kernelHeaders": {
+      "affected": 0,
+      "found": 0,
+      "nWrong": 0
+     }
+    },
+    "grype": {
+     "affected": 297,
+     "found": 296,
+     "nWrong": 0,
+     "notJudged": 0,
+     "missed": [
+      "zlib1g CVE-2023-45853"
+     ],
+     "wrong": [],
+     "kernelHeaders": {
+      "affected": 0,
+      "found": 0,
+      "nWrong": 0
+     }
+    }
+   },
+   "packages": {
+    "kube-noob": {
+     "missing": 0,
+     "extra": 0
+    },
+    "trivy": {
+     "missing": 0,
+     "extra": 0
+    }
+   },
+   "languages": {},
+   "goPrograms": {},
+   "notDetermined": []
+  },
+  {
+   "image": "public.ecr.aws/docker/library/nginx@sha256:c7a6ad68be85142c7fe1089e48faa1e7c7166a194caa9180ddea66345876b9d2",
+   "asked": "public.ecr.aws/docker/library/nginx:1.25.3",
+   "system": "Debian GNU/Linux 12 (bookworm)",
+   "scanners": {
+    "kube-noob": {
+     "affected": 853,
+     "found": 853,
+     "nWrong": 0,
+     "notJudged": 15,
+     "missed": [],
+     "wrong": [],
+     "kernelHeaders": {
+      "affected": 0,
+      "found": 0,
+      "nWrong": 0
+     }
+    },
+    "trivy": {
+     "affected": 853,
+     "found": 830,
+     "nWrong": 0,
+     "notJudged": 43,
+     "missed": [
+      "gcc-12-base CVE-2026-159686",
+      "libgcc-s1 CVE-2026-159686",
+      "libstdc++6 CVE-2026-159686",
+      "nginx CVE-2026-137663",
+      "nginx CVE-2026-141128",
+      "nginx CVE-2026-141132",
+      "nginx CVE-2026-141133",
+      "nginx CVE-2026-141135",
+      "nginx CVE-2026-141138",
+      "perl-base CVE-2026-118860",
+      "perl-base CVE-2026-118861",
+      "perl-base CVE-2026-118862",
+      "perl-base CVE-2026-118863",
+      "perl-base CVE-2026-118864",
+      "perl-base CVE-2026-140091",
+      "perl-base CVE-2026-160808",
+      "perl-base CVE-2026-160809",
+      "perl-base CVE-2026-160810",
+      "perl-base CVE-2026-160812",
+      "perl-base CVE-2026-160813"
+     ],
+     "wrong": [],
+     "kernelHeaders": {
+      "affected": 0,
+      "found": 0,
+      "nWrong": 0
+     }
+    },
+    "grype": {
+     "affected": 853,
+     "found": 852,
+     "nWrong": 0,
+     "notJudged": 0,
+     "missed": [
+      "zlib1g CVE-2023-45853"
+     ],
+     "wrong": [],
+     "kernelHeaders": {
+      "affected": 0,
+      "found": 0,
+      "nWrong": 0
+     }
+    }
+   },
+   "packages": {
+    "kube-noob": {
+     "missing": 0,
+     "extra": 0
+    },
+    "trivy": {
+     "missing": 0,
+     "extra": 0
+    }
+   },
+   "languages": {},
+   "goPrograms": {},
+   "notDetermined": []
+  },
+  {
+   "image": "public.ecr.aws/docker/library/redis@sha256:a7cee7c8178ff9b5297cb109e6240f5072cdaaafd775ce6b586c3c704b06458e",
+   "asked": "public.ecr.aws/docker/library/redis:7.2.3",
+   "system": "Debian GNU/Linux 12 (bookworm)",
+   "scanners": {
+    "kube-noob": {
+     "affected": 624,
+     "found": 624,
+     "nWrong": 0,
+     "notJudged": 8,
+     "missed": [],
+     "wrong": [],
+     "kernelHeaders": {
+      "affected": 11376,
+      "found": 11376,
+      "nWrong": 0
+     }
+    },
+    "trivy": {
+     "affected": 624,
+     "found": 607,
+     "nWrong": 0,
+     "notJudged": 20,
+     "missed": [
+      "gcc-12-base CVE-2026-159686",
+      "libgcc-s1 CVE-2026-159686",
+      "libstdc++6 CVE-2026-159686",
+      "perl-base CVE-2026-118860",
+      "perl-base CVE-2026-118861",
+      "perl-base CVE-2026-118862",
+      "perl-base CVE-2026-118863",
+      "perl-base CVE-2026-118864",
+      "perl-base CVE-2026-140091",
+      "perl-base CVE-2026-160808",
+      "perl-base CVE-2026-160809",
+      "perl-base CVE-2026-160810",
+      "perl-base CVE-2026-160812",
+      "perl-base CVE-2026-160813",
+      "perl-base CVE-2026-161207",
+      "perl-base CVE-2026-162488",
+      "perl-base CVE-2026-93469"
+     ],
+     "wrong": [],
+     "kernelHeaders": {
+      "affected": 11376,
+      "found": 11376,
+      "nWrong": 4
+     }
+    },
+    "grype": {
+     "affected": 624,
+     "found": 623,
+     "nWrong": 0,
+     "notJudged": 0,
+     "missed": [
+      "zlib1g CVE-2023-45853"
+     ],
+     "wrong": [],
+     "kernelHeaders": {
+      "affected": 11376,
+      "found": 0,
+      "nWrong": 0
+     }
+    }
+   },
+   "packages": {
+    "kube-noob": {
+     "missing": 0,
+     "extra": 0
+    },
+    "trivy": {
+     "missing": 0,
+     "extra": 0
+    }
+   },
+   "languages": {
+    "Go": {
+     "packages": 3,
+     "advisories": 133,
+     "listed": {
+      "both": 3,
+      "kube-noob": 0,
+      "trivy": 0
+     },
+     "kube-noob": 8,
+     "trivy": 133,
+     "grype": 2
+    }
+   },
+   "goPrograms": {
+    "/usr/local/bin/gosu": {
+     "called": 3,
+     "lostWithoutSymbols": [],
+     "moreWithoutSymbols": [],
+     "kube-noob": {
+      "found": 3,
+      "notInTheProgram": 0
+     },
+     "trivy": {
+      "found": 3,
+      "notInTheProgram": 118
+     },
+     "grype": {
+      "found": 3,
+      "notInTheProgram": 0
+     }
+    }
+   },
+   "notDetermined": [
+    "a program of no package, which does not say what it is made of: /usr/local/bin/redis-benchmark, /usr/local/bin/redis-cli, /usr/local/bin/redis-server"
+   ]
+  },
+  {
+   "image": "public.ecr.aws/docker/library/postgres@sha256:d1168ad5397bf9c94cc417c530469805a8767ed585481d93f174461ac8557e3a",
+   "asked": "public.ecr.aws/docker/library/postgres:15.4",
+   "system": "Debian GNU/Linux 12 (bookworm)",
+   "scanners": {
+    "kube-noob": {
+     "affected": 1162,
+     "found": 1162,
+     "nWrong": 0,
+     "notJudged": 13,
+     "missed": [],
+     "wrong": [],
+     "kernelHeaders": {
+      "affected": 0,
+      "found": 0,
+      "nWrong": 0
+     }
+    },
+    "trivy": {
+     "affected": 1162,
+     "found": 1103,
+     "nWrong": 0,
+     "notJudged": 29,
+     "missed": [
+      "gcc-12-base CVE-2026-159686",
+      "libgcc-s1 CVE-2026-159686",
+      "libperl5.36 CVE-2026-118860",
+      "libperl5.36 CVE-2026-118861",
+      "libperl5.36 CVE-2026-118862",
+      "libperl5.36 CVE-2026-118863",
+      "libperl5.36 CVE-2026-118864",
+      "libperl5.36 CVE-2026-140091",
+      "libperl5.36 CVE-2026-160808",
+      "libperl5.36 CVE-2026-160809",
+      "libperl5.36 CVE-2026-160810",
+      "libperl5.36 CVE-2026-160812",
+      "libperl5.36 CVE-2026-160813",
+      "libperl5.36 CVE-2026-161207",
+      "libperl5.36 CVE-2026-162488",
+      "libperl5.36 CVE-2026-93469",
+      "libstdc++6 CVE-2026-159686",
+      "perl CVE-2026-118860",
+      "perl CVE-2026-118861",
+      "perl CVE-2026-118862"
+     ],
+     "wrong": [],
+     "kernelHeaders": {
+      "affected": 0,
+      "found": 0,
+      "nWrong": 0
+     }
+    },
+    "grype": {
+     "affected": 1162,
+     "found": 1161,
+     "nWrong": 0,
+     "notJudged": 0,
+     "missed": [
+      "zlib1g CVE-2023-45853"
+     ],
+     "wrong": [],
+     "kernelHeaders": {
+      "affected": 0,
+      "found": 0,
+      "nWrong": 0
+     }
+    }
+   },
+   "packages": {
+    "kube-noob": {
+     "missing": 0,
+     "extra": 0
+    },
+    "trivy": {
+     "missing": 0,
+     "extra": 0
+    }
+   },
+   "languages": {
+    "Go": {
+     "packages": 3,
+     "advisories": 151,
+     "listed": {
+      "both": 3,
+      "kube-noob": 0,
+      "trivy": 0
+     },
+     "kube-noob": 26,
+     "trivy": 151,
+     "grype": 14
+    }
+   },
+   "goPrograms": {
+    "/usr/local/bin/gosu": {
+     "called": 9,
+     "lostWithoutSymbols": [],
+     "moreWithoutSymbols": [],
+     "kube-noob": {
+      "found": 9,
+      "notInTheProgram": 3
+     },
+     "trivy": {
+      "found": 9,
+      "notInTheProgram": 121
+     },
+     "grype": {
+      "found": 9,
+      "notInTheProgram": 0
+     }
+    }
+   },
+   "notDetermined": []
+  },
+  {
+   "image": "public.ecr.aws/docker/library/python@sha256:17d62d681d9ecef20aae6c6605e9cf83b0ba3dc247013e2f43e1b5a045ad4901",
+   "asked": "public.ecr.aws/docker/library/python:3.11.4-slim-bookworm",
+   "system": "Debian GNU/Linux 12 (bookworm)",
+   "scanners": {
+    "kube-noob": {
+     "affected": 818,
+     "found": 818,
+     "nWrong": 0,
+     "notJudged": 10,
+     "missed": [],
+     "wrong": [],
+     "kernelHeaders": {
+      "affected": 12001,
+      "found": 12001,
+      "nWrong": 0
+     }
+    },
+    "trivy": {
+     "affected": 818,
+     "found": 801,
+     "nWrong": 0,
+     "notJudged": 22,
+     "missed": [
+      "gcc-12-base CVE-2026-159686",
+      "libgcc-s1 CVE-2026-159686",
+      "libstdc++6 CVE-2026-159686",
+      "perl-base CVE-2026-118860",
+      "perl-base CVE-2026-118861",
+      "perl-base CVE-2026-118862",
+      "perl-base CVE-2026-118863",
+      "perl-base CVE-2026-118864",
+      "perl-base CVE-2026-140091",
+      "perl-base CVE-2026-160808",
+      "perl-base CVE-2026-160809",
+      "perl-base CVE-2026-160810",
+      "perl-base CVE-2026-160812",
+      "perl-base CVE-2026-160813",
+      "perl-base CVE-2026-161207",
+      "perl-base CVE-2026-162488",
+      "perl-base CVE-2026-93469"
+     ],
+     "wrong": [],
+     "kernelHeaders": {
+      "affected": 12001,
+      "found": 12001,
+      "nWrong": 4
+     }
+    },
+    "grype": {
+     "affected": 818,
+     "found": 817,
+     "nWrong": 0,
+     "notJudged": 0,
+     "missed": [
+      "zlib1g CVE-2023-45853"
+     ],
+     "wrong": [],
+     "kernelHeaders": {
+      "affected": 12001,
+      "found": 0,
+      "nWrong": 0
+     }
+    }
+   },
+   "packages": {
+    "kube-noob": {
+     "missing": 0,
+     "extra": 0
+    },
+    "trivy": {
+     "missing": 0,
+     "extra": 0
+    }
+   },
+   "languages": {
+    "PyPI": {
+     "packages": 3,
+     "advisories": 23,
+     "listed": {
+      "both": 3,
+      "kube-noob": 0,
+      "trivy": 0
+     },
+     "kube-noob": 23,
+     "trivy": 23,
+     "grype": 23
+    }
+   },
+   "goPrograms": {},
+   "notDetermined": [
+    "a library of no package, which does not say what it is made of: /usr/local/lib/libpython3.11.so.1.0, /usr/local/lib/libpython3.so, /usr/local/lib/python3.11/config-3.11-x86_64-linux-gnu/python.o, /usr",
+    "a program of no package, which does not say what it is made of: /usr/local/bin/python3.11"
+   ]
+  },
+  {
+   "image": "public.ecr.aws/docker/library/node@sha256:5c714c3e90f66a2cbfa266b90a4d7adcd63453cd730aa2d13cba84b260bea2e6",
+   "asked": "public.ecr.aws/docker/library/node:20.10-bookworm-slim",
+   "system": "Debian GNU/Linux 12 (bookworm)",
+   "scanners": {
+    "kube-noob": {
+     "affected": 327,
+     "found": 327,
+     "nWrong": 0,
+     "notJudged": 8,
+     "missed": [],
+     "wrong": [],
+     "kernelHeaders": {
+      "affected": 0,
+      "found": 0,
+      "nWrong": 0
+     }
+    },
+    "trivy": {
+     "affected": 327,
+     "found": 310,
+     "nWrong": 0,
+     "notJudged": 20,
+     "missed": [
+      "gcc-12-base CVE-2026-159686",
+      "libgcc-s1 CVE-2026-159686",
+      "libstdc++6 CVE-2026-159686",
+      "perl-base CVE-2026-118860",
+      "perl-base CVE-2026-118861",
+      "perl-base CVE-2026-118862",
+      "perl-base CVE-2026-118863",
+      "perl-base CVE-2026-118864",
+      "perl-base CVE-2026-140091",
+      "perl-base CVE-2026-160808",
+      "perl-base CVE-2026-160809",
+      "perl-base CVE-2026-160810",
+      "perl-base CVE-2026-160812",
+      "perl-base CVE-2026-160813",
+      "perl-base CVE-2026-161207",
+      "perl-base CVE-2026-162488",
+      "perl-base CVE-2026-93469"
+     ],
+     "wrong": [],
+     "kernelHeaders": {
+      "affected": 0,
+      "found": 0,
+      "nWrong": 0
+     }
+    },
+    "grype": {
+     "affected": 327,
+     "found": 326,
+     "nWrong": 0,
+     "notJudged": 0,
+     "missed": [
+      "zlib1g CVE-2023-45853"
+     ],
+     "wrong": [],
+     "kernelHeaders": {
+      "affected": 0,
+      "found": 0,
+      "nWrong": 0
+     }
+    }
+   },
+   "packages": {
+    "kube-noob": {
+     "missing": 0,
+     "extra": 0
+    },
+    "trivy": {
+     "missing": 0,
+     "extra": 0
+    }
+   },
+   "languages": {
+    "npm": {
+     "packages": 217,
+     "advisories": 65,
+     "listed": {
+      "both": 216,
+      "kube-noob": 0,
+      "trivy": 1
+     },
+     "kube-noob": 65,
+     "trivy": 65,
+     "grype": 65
+    }
+   },
+   "goPrograms": {},
+   "notDetermined": [
+    "a program of no package, which does not say what it is made of: /usr/local/bin/node"
+   ]
+  },
+  {
+   "image": "public.ecr.aws/docker/library/ruby@sha256:b1b1636eb4e9d3499fc6166f54f7bb96d792e005b887091346fd1ae01ad97229",
+   "asked": "public.ecr.aws/docker/library/ruby:3.2.2-slim",
+   "system": "Debian GNU/Linux 12 (bookworm)",
+   "scanners": {
+    "kube-noob": {
+     "affected": 756,
+     "found": 756,
+     "nWrong": 0,
+     "notJudged": 10,
+     "missed": [],
+     "wrong": [],
+     "kernelHeaders": {
+      "affected": 11361,
+      "found": 11361,
+      "nWrong": 0
+     }
+    },
+    "trivy": {
+     "affected": 756,
+     "found": 739,
+     "nWrong": 0,
+     "notJudged": 22,
+     "missed": [
+      "gcc-12-base CVE-2026-159686",
+      "libgcc-s1 CVE-2026-159686",
+      "libstdc++6 CVE-2026-159686",
+      "perl-base CVE-2026-118860",
+      "perl-base CVE-2026-118861",
+      "perl-base CVE-2026-118862",
+      "perl-base CVE-2026-118863",
+      "perl-base CVE-2026-118864",
+      "perl-base CVE-2026-140091",
+      "perl-base CVE-2026-160808",
+      "perl-base CVE-2026-160809",
+      "perl-base CVE-2026-160810",
+      "perl-base CVE-2026-160812",
+      "perl-base CVE-2026-160813",
+      "perl-base CVE-2026-161207",
+      "perl-base CVE-2026-162488",
+      "perl-base CVE-2026-93469"
+     ],
+     "wrong": [],
+     "kernelHeaders": {
+      "affected": 11361,
+      "found": 11361,
+      "nWrong": 4
+     }
+    },
+    "grype": {
+     "affected": 756,
+     "found": 755,
+     "nWrong": 0,
+     "notJudged": 0,
+     "missed": [
+      "zlib1g CVE-2023-45853"
+     ],
+     "wrong": [],
+     "kernelHeaders": {
+      "affected": 11361,
+      "found": 0,
+      "nWrong": 0
+     }
+    }
+   },
+   "packages": {
+    "kube-noob": {
+     "missing": 0,
+     "extra": 0
+    },
+    "trivy": {
+     "missing": 0,
+     "extra": 0
+    }
+   },
+   "languages": {
+    "RubyGems": {
+     "packages": 86,
+     "advisories": 26,
+     "listed": {
+      "both": 86,
+      "kube-noob": 0,
+      "trivy": 0
+     },
+     "kube-noob": 26,
+     "trivy": 25,
+     "grype": 26
+    }
+   },
+   "goPrograms": {},
+   "notDetermined": [
+    "a library of no package, which does not say what it is made of: /usr/local/lib/libruby.so.3.2.2, /usr/local/lib/ruby/3.2.0/x86_64-linux/bigdecimal.so, /usr/local/lib/ruby/3.2.0/x86_64-linux/cgi/escape",
+    "a program of no package, which does not say what it is made of: /usr/local/bin/ruby"
+   ]
+  },
+  {
+   "image": "public.ecr.aws/docker/library/php@sha256:edbf770968633f074953329f7be755d410ddf48de78c24fbf4472751380b7947",
+   "asked": "public.ecr.aws/docker/library/php:8.2.13-cli",
+   "system": "Debian GNU/Linux 12 (bookworm)",
+   "scanners": {
+    "kube-noob": {
+     "affected": 1149,
+     "found": 1149,
+     "nWrong": 0,
+     "notJudged": 14,
+     "missed": [],
+     "wrong": [],
+     "kernelHeaders": {
+      "affected": 11376,
+      "found": 11376,
+      "nWrong": 0
+     }
+    },
+    "trivy": {
+     "affected": 1149,
+     "found": 1076,
+     "nWrong": 0,
+     "notJudged": 28,
+     "missed": [
+      "cpp-12 CVE-2026-159686",
+      "g++-12 CVE-2026-159686",
+      "gcc-12 CVE-2026-159686",
+      "gcc-12-base CVE-2026-159686",
+      "libasan8 CVE-2026-159686",
+      "libatomic1 CVE-2026-159686",
+      "libcc1-0 CVE-2026-159686",
+      "libgcc-12-dev CVE-2026-159686",
+      "libgcc-s1 CVE-2026-159686",
+      "libgomp1 CVE-2026-159686",
+      "libitm1 CVE-2026-159686",
+      "liblsan0 CVE-2026-159686",
+      "libperl5.36 CVE-2026-118860",
+      "libperl5.36 CVE-2026-118861",
+      "libperl5.36 CVE-2026-118862",
+      "libperl5.36 CVE-2026-118863",
+      "libperl5.36 CVE-2026-118864",
+      "libperl5.36 CVE-2026-140091",
+      "libperl5.36 CVE-2026-160808",
+      "libperl5.36 CVE-2026-160809"
+     ],
+     "wrong": [],
+     "kernelHeaders": {
+      "affected": 11376,
+      "found": 11376,
+      "nWrong": 4
+     }
+    },
+    "grype": {
+     "affected": 1149,
+     "found": 1148,
+     "nWrong": 0,
+     "notJudged": 0,
+     "missed": [
+      "zlib1g CVE-2023-45853"
+     ],
+     "wrong": [],
+     "kernelHeaders": {
+      "affected": 11376,
+      "found": 0,
+      "nWrong": 0
+     }
+    }
+   },
+   "packages": {
+    "kube-noob": {
+     "missing": 0,
+     "extra": 0
+    },
+    "trivy": {
+     "missing": 0,
+     "extra": 0
+    }
+   },
+   "languages": {},
+   "goPrograms": {},
+   "notDetermined": [
+    "a library of no package, which does not say what it is made of: /usr/local/lib/libphp.so, /usr/local/lib/php/extensions/no-debug-non-zts-20220829/opcache.so, /usr/local/lib/php/extensions/no-debug-non",
+    "a program of no package, which does not say what it is made of: /usr/local/bin/php, /usr/local/bin/php-cgi, /usr/local/bin/phpdbg"
+   ]
+  },
+  {
+   "image": "public.ecr.aws/docker/library/alpine@sha256:eece025e432126ce23f223450a0326fbebde39cdf496a85d8c016293fc851978",
+   "asked": "public.ecr.aws/docker/library/alpine:3.18.4",
+   "system": "Alpine Linux v3.18",
+   "scanners": {
+    "kube-noob": {
+     "affected": 38,
+     "found": 38,
+     "nWrong": 0,
+     "notJudged": 0,
+     "missed": [],
+     "wrong": [],
+     "kernelHeaders": {
+      "affected": 0,
+      "found": 0,
+      "nWrong": 0
+     }
+    },
+    "trivy": {
+     "affected": 38,
+     "found": 38,
+     "nWrong": 0,
+     "notJudged": 0,
+     "missed": [],
+     "wrong": [],
+     "kernelHeaders": {
+      "affected": 0,
+      "found": 0,
+      "nWrong": 0
+     }
+    },
+    "grype": {
+     "affected": 38,
+     "found": 38,
+     "nWrong": 0,
+     "notJudged": 21,
+     "missed": [],
+     "wrong": [],
+     "kernelHeaders": {
+      "affected": 0,
+      "found": 0,
+      "nWrong": 0
+     }
+    }
+   },
+   "packages": {
+    "kube-noob": {
+     "missing": 0,
+     "extra": 0
+    },
+    "trivy": {
+     "missing": 0,
+     "extra": 0
+    }
+   },
+   "languages": {},
+   "goPrograms": {},
+   "notDetermined": [
+    "Alpine Linux v3.18 gets no more security updates. They ended on 2025-05-09, so a hole found since is not fixed in it. Source: https://endoflife.date/alpine-linux"
+   ]
+  },
+  {
+   "image": "public.ecr.aws/docker/library/nginx@sha256:f2802c2a9d09c7aa3ace27445dfc5656ff24355da28e7b958074a0111e3fc076",
+   "asked": "public.ecr.aws/docker/library/nginx:1.25.3-alpine",
+   "system": "Alpine Linux v3.18",
+   "scanners": {
+    "kube-noob": {
+     "affected": 74,
+     "found": 74,
+     "nWrong": 0,
+     "notJudged": 0,
+     "missed": [],
+     "wrong": [],
+     "kernelHeaders": {
+      "affected": 0,
+      "found": 0,
+      "nWrong": 0
+     }
+    },
+    "trivy": {
+     "affected": 74,
+     "found": 74,
+     "nWrong": 0,
+     "notJudged": 0,
+     "missed": [],
+     "wrong": [],
+     "kernelHeaders": {
+      "affected": 0,
+      "found": 0,
+      "nWrong": 0
+     }
+    },
+    "grype": {
+     "affected": 74,
+     "found": 74,
+     "nWrong": 0,
+     "notJudged": 150,
+     "missed": [],
+     "wrong": [],
+     "kernelHeaders": {
+      "affected": 0,
+      "found": 0,
+      "nWrong": 0
+     }
+    }
+   },
+   "packages": {
+    "kube-noob": {
+     "missing": 0,
+     "extra": 0
+    },
+    "trivy": {
+     "missing": 0,
+     "extra": 0
+    }
+   },
+   "languages": {},
+   "goPrograms": {},
+   "notDetermined": [
+    "Alpine Linux v3.18 gets no more security updates. They ended on 2025-05-09, so a hole found since is not fixed in it. Source: https://endoflife.date/alpine-linux",
+    "a program of no package, which does not say what it is made of: /usr/local/bin/envsubst"
+   ]
+  },
+  {
+   "image": "public.ecr.aws/docker/library/node@sha256:9e38d3d4117da74a643f67041c83914480b335c3bd44d37ccf5b5ad86cd715d1",
+   "asked": "public.ecr.aws/docker/library/node:20.10-alpine",
+   "system": "Alpine Linux v3.19",
+   "scanners": {
+    "kube-noob": {
+     "affected": 48,
+     "found": 48,
+     "nWrong": 0,
+     "notJudged": 0,
+     "missed": [],
+     "wrong": [],
+     "kernelHeaders": {
+      "affected": 0,
+      "found": 0,
+      "nWrong": 0
+     }
+    },
+    "trivy": {
+     "affected": 48,
+     "found": 48,
+     "nWrong": 0,
+     "notJudged": 0,
+     "missed": [],
+     "wrong": [],
+     "kernelHeaders": {
+      "affected": 0,
+      "found": 0,
+      "nWrong": 0
+     }
+    },
+    "grype": {
+     "affected": 48,
+     "found": 48,
+     "nWrong": 0,
+     "notJudged": 11,
+     "missed": [],
+     "wrong": [],
+     "kernelHeaders": {
+      "affected": 0,
+      "found": 0,
+      "nWrong": 0
+     }
+    }
+   },
+   "packages": {
+    "kube-noob": {
+     "missing": 0,
+     "extra": 0
+    },
+    "trivy": {
+     "missing": 0,
+     "extra": 0
+    }
+   },
+   "languages": {
+    "npm": {
+     "packages": 217,
+     "advisories": 65,
+     "listed": {
+      "both": 216,
+      "kube-noob": 0,
+      "trivy": 1
+     },
+     "kube-noob": 65,
+     "trivy": 65,
+     "grype": 65
+    }
+   },
+   "goPrograms": {},
+   "notDetermined": [
+    "Alpine Linux v3.19 gets no more security updates. They ended on 2025-11-01, so a hole found since is not fixed in it. Source: https://endoflife.date/alpine-linux",
+    "a program of no package, which does not say what it is made of: /usr/local/bin/node"
+   ]
+  },
+  {
+   "image": "public.ecr.aws/docker/library/python@sha256:14cfc61fc2404da8adc7b1cb1fcb299aefafab22ae571f652527184fbb21ce69",
+   "asked": "public.ecr.aws/docker/library/python:3.12.1-alpine3.19",
+   "system": "Alpine Linux v3.19",
+   "scanners": {
+    "kube-noob": {
+     "affected": 54,
+     "found": 54,
+     "nWrong": 0,
+     "notJudged": 0,
+     "missed": [],
+     "wrong": [],
+     "kernelHeaders": {
+      "affected": 0,
+      "found": 0,
+      "nWrong": 0
+     }
+    },
+    "trivy": {
+     "affected": 54,
+     "found": 54,
+     "nWrong": 0,
+     "notJudged": 0,
+     "missed": [],
+     "wrong": [],
+     "kernelHeaders": {
+      "affected": 0,
+      "found": 0,
+      "nWrong": 0
+     }
+    },
+    "grype": {
+     "affected": 54,
+     "found": 54,
+     "nWrong": 0,
+     "notJudged": 57,
+     "missed": [],
+     "wrong": [],
+     "kernelHeaders": {
+      "affected": 0,
+      "found": 0,
+      "nWrong": 0
+     }
+    }
+   },
+   "packages": {
+    "kube-noob": {
+     "missing": 0,
+     "extra": 1
+    },
+    "trivy": {
+     "missing": 0,
+     "extra": 1
+    }
+   },
+   "languages": {
+    "PyPI": {
+     "packages": 3,
+     "advisories": 23,
+     "listed": {
+      "both": 3,
+      "kube-noob": 0,
+      "trivy": 0
+     },
+     "kube-noob": 23,
+     "trivy": 23,
+     "grype": 23
+    }
+   },
+   "goPrograms": {},
+   "notDetermined": [
+    "Alpine Linux v3.19 gets no more security updates. They ended on 2025-11-01, so a hole found since is not fixed in it. Source: https://endoflife.date/alpine-linux",
+    "a library of no package, which does not say what it is made of: /usr/local/lib/libpython3.12.so.1.0, /usr/local/lib/libpython3.so, /usr/local/lib/python3.12/config-3.12-x86_64-linux-musl/python.o, /us",
+    "a program of no package, which does not say what it is made of: /usr/local/bin/python3.12"
+   ]
+  },
+  {
+   "image": "public.ecr.aws/docker/library/golang@sha256:4db4aac30880b978cae5445dd4a706215249ad4f43d28bd7cdf7906e9be8dd6b",
+   "asked": "public.ecr.aws/docker/library/golang:1.21.5-alpine3.19",
+   "system": "Alpine Linux v3.19",
+   "scanners": {
+    "kube-noob": {
+     "affected": 48,
+     "found": 48,
+     "nWrong": 0,
+     "notJudged": 0,
+     "missed": [],
+     "wrong": [],
+     "kernelHeaders": {
+      "affected": 0,
+      "found": 0,
+      "nWrong": 0
+     }
+    },
+    "trivy": {
+     "affected": 48,
+     "found": 48,
+     "nWrong": 0,
+     "notJudged": 0,
+     "missed": [],
+     "wrong": [],
+     "kernelHeaders": {
+      "affected": 0,
+      "found": 0,
+      "nWrong": 0
+     }
+    },
+    "grype": {
+     "affected": 48,
+     "found": 48,
+     "nWrong": 0,
+     "notJudged": 11,
+     "missed": [],
+     "wrong": [],
+     "kernelHeaders": {
+      "affected": 0,
+      "found": 0,
+      "nWrong": 0
+     }
+    }
+   },
+   "packages": {
+    "kube-noob": {
+     "missing": 0,
+     "extra": 0
+    },
+    "trivy": {
+     "missing": 0,
+     "extra": 0
+    }
+   },
+   "languages": {
+    "Go": {
+     "packages": 1,
+     "advisories": 87,
+     "listed": {
+      "both": 1,
+      "kube-noob": 0,
+      "trivy": 0
+     },
+     "kube-noob": 72,
+     "trivy": 87,
+     "grype": 0
+    },
+    "npm": {
+     "packages": 1,
+     "advisories": 0,
+     "listed": {
+      "both": 0,
+      "kube-noob": 0,
+      "trivy": 1
+     },
+     "kube-noob": 0,
+     "trivy": 0,
+     "grype": 0
+    }
+   },
+   "goPrograms": {
+    "/usr/local/go/bin/go": {
+     "called": 57,
+     "lostWithoutSymbols": [],
+     "moreWithoutSymbols": [],
+     "kube-noob": {
+      "found": 57,
+      "notInTheProgram": 13
+     },
+     "trivy": {
+      "found": 57,
+      "notInTheProgram": 27
+     },
+     "grype": {
+      "found": 57,
+      "notInTheProgram": 0
+     }
+    }
+   },
+   "notDetermined": [
+    "Alpine Linux v3.19 gets no more security updates. They ended on 2025-11-01, so a hole found since is not fixed in it. Source: https://endoflife.date/alpine-linux",
+    "a library of no package, which does not say what it is made of: /usr/local/go/src/crypto/internal/boring/syso/goboringcrypto_linux_amd64.syso, /usr/local/go/src/crypto/internal/boring/syso/goboringcry",
+    "a program of no package, which does not say what it is made of: /usr/local/go/src/debug/dwarf/testdata/line-clang-dwarf5.elf, /usr/local/go/src/debug/dwarf/testdata/line-clang.elf, /usr/local/go/src/d"
+   ]
+  },
+  {
+   "image": "public.ecr.aws/docker/library/traefik@sha256:6341b98aec5ec8969b99e9730f4c5b22cca3103d42b6bbe4b7a3c910758fe565",
+   "asked": "public.ecr.aws/docker/library/traefik:v2.10.7",
+   "system": "Alpine Linux v3.18",
+   "scanners": {
+    "kube-noob": {
+     "affected": 28,
+     "found": 28,
+     "nWrong": 0,
+     "notJudged": 0,
+     "missed": [],
+     "wrong": [],
+     "kernelHeaders": {
+      "affected": 0,
+      "found": 0,
+      "nWrong": 0
+     }
+    },
+    "trivy": {
+     "affected": 28,
+     "found": 28,
+     "nWrong": 0,
+     "notJudged": 0,
+     "missed": [],
+     "wrong": [],
+     "kernelHeaders": {
+      "affected": 0,
+      "found": 0,
+      "nWrong": 0
+     }
+    },
+    "grype": {
+     "affected": 28,
+     "found": 28,
+     "nWrong": 0,
+     "notJudged": 21,
+     "missed": [],
+     "wrong": [],
+     "kernelHeaders": {
+      "affected": 0,
+      "found": 0,
+      "nWrong": 0
+     }
+    }
+   },
+   "packages": {
+    "kube-noob": {
+     "missing": 0,
+     "extra": 0
+    },
+    "trivy": {
+     "missing": 0,
+     "extra": 0
+    }
+   },
+   "languages": {
+    "Go": {
+     "packages": 289,
+     "advisories": 251,
+     "listed": {
+      "both": 289,
+      "kube-noob": 0,
+      "trivy": 0
+     },
+     "kube-noob": 223,
+     "trivy": 245,
+     "grype": 74
+    }
+   },
+   "goPrograms": {
+    "/usr/local/bin/traefik": {
+     "notJudged": "it was shipped without its table of symbols, which govulncheck needs"
+    }
+   },
+   "notDetermined": [
+    "Alpine Linux v3.18 gets no more security updates. They ended on 2025-05-09, so a hole found since is not fixed in it. Source: https://endoflife.date/alpine-linux",
+    "/usr/local/bin/traefik was built from a folder, so github.com/traefik/traefik/v2 in it has no version, and there are advisories about it"
+   ]
+  },
+  {
+   "image": "public.ecr.aws/docker/library/ubuntu@sha256:f8094bc50f643efc04935a4bc01e4050c7e117cfaefc6653c8215aa876f7762f",
+   "asked": "public.ecr.aws/docker/library/ubuntu:22.04",
+   "system": "Ubuntu 22.04.5 LTS",
+   "scanners": {
+    "kube-noob": {
+     "affected": 94,
+     "found": 93,
+     "nWrong": 0,
+     "notJudged": 38,
+     "missed": [
+      "perl-base CVE-2026-40558"
+     ],
+     "wrong": [],
+     "kernelHeaders": {
+      "affected": 0,
+      "found": 0,
+      "nWrong": 0
+     }
+    },
+    "trivy": {
+     "affected": 94,
+     "found": 76,
+     "nWrong": 0,
+     "notJudged": 0,
+     "missed": [
+      "coreutils CVE-2016-2781",
+      "gpgv CVE-2022-3219",
+      "libacl1 CVE-2026-54369",
+      "libacl1 CVE-2026-54370",
+      "libc-bin CVE-2016-20013",
+      "libc6 CVE-2016-20013",
+      "libgnutls30 CVE-2026-95209",
+      "libgssapi-krb5-2 CVE-2018-5709",
+      "libk5crypto3 CVE-2018-5709",
+      "libkrb5-3 CVE-2018-5709",
+      "libkrb5support0 CVE-2018-5709",
+      "libpam-modules CVE-2024-10041",
+      "libpam-modules-bin CVE-2024-10041",
+      "libpam-runtime CVE-2024-10041",
+      "libpam0g CVE-2024-10041",
+      "libpcre3 CVE-2017-11164",
+      "perl-base CVE-2023-31486",
+      "perl-base CVE-2023-47039"
+     ],
+     "wrong": [],
+     "kernelHeaders": {
+      "affected": 0,
+      "found": 0,
+      "nWrong": 0
+     }
+    },
+    "grype": {
+     "affected": 94,
+     "found": 92,
+     "nWrong": 0,
+     "notJudged": 36,
+     "missed": [
+      "libgnutls30 CVE-2026-95209",
+      "perl-base CVE-2026-40558"
+     ],
+     "wrong": [],
+     "kernelHeaders": {
+      "affected": 0,
+      "found": 0,
+      "nWrong": 0
+     }
+    }
+   },
+   "packages": {
+    "kube-noob": {
+     "missing": 0,
+     "extra": 0
+    },
+    "trivy": {
+     "missing": 0,
+     "extra": 0
+    }
+   },
+   "languages": {},
+   "goPrograms": {},
+   "notDetermined": []
+  },
+  {
+   "image": "public.ecr.aws/docker/library/eclipse-temurin@sha256:6303ff873f75b00b224f1e0c5dbd9befd121288faad46d9c399a04a8cef628f3",
+   "asked": "public.ecr.aws/docker/library/eclipse-temurin:17.0.9_9-jre-jammy",
+   "system": "Ubuntu 22.04.3 LTS",
+   "scanners": {
+    "kube-noob": {
+     "affected": 1094,
+     "found": 1093,
+     "nWrong": 0,
+     "notJudged": 71,
+     "missed": [
+      "perl-base CVE-2026-40558"
+     ],
+     "wrong": [],
+     "kernelHeaders": {
+      "affected": 0,
+      "found": 0,
+      "nWrong": 0
+     }
+    },
+    "trivy": {
+     "affected": 1094,
+     "found": 1067,
+     "nWrong": 0,
+     "notJudged": 0,
+     "missed": [
+      "binutils CVE-2025-1149",
+      "binutils-common CVE-2025-1149",
+      "binutils-x86-64-linux-gnu CVE-2025-1149",
+      "coreutils CVE-2016-2781",
+      "gpgv CVE-2022-3219",
+      "libacl1 CVE-2026-54369",
+      "libacl1 CVE-2026-54370",
+      "libbinutils CVE-2025-1149",
+      "libc-bin CVE-2016-20013",
+      "libc6 CVE-2016-20013",
+      "libctf-nobfd0 CVE-2025-1149",
+      "libctf0 CVE-2025-1149",
+      "libexpat1 CVE-2025-59375",
+      "libexpat1 CVE-2026-45186",
+      "libgnutls30 CVE-2026-95209",
+      "libgssapi-krb5-2 CVE-2018-5709",
+      "libk5crypto3 CVE-2018-5709",
+      "libkrb5-3 CVE-2018-5709",
+      "libkrb5support0 CVE-2018-5709",
+      "libpam-modules CVE-2024-10041"
+     ],
+     "wrong": [],
+     "kernelHeaders": {
+      "affected": 0,
+      "found": 0,
+      "nWrong": 0
+     }
+    },
+    "grype": {
+     "affected": 1094,
+     "found": 1092,
+     "nWrong": 0,
+     "notJudged": 41,
+     "missed": [
+      "libgnutls30 CVE-2026-95209",
+      "perl-base CVE-2026-40558"
+     ],
+     "wrong": [],
+     "kernelHeaders": {
+      "affected": 0,
+      "found": 0,
+      "nWrong": 0
+     }
+    }
+   },
+   "packages": {
+    "kube-noob": {
+     "missing": 0,
+     "extra": 0
+    },
+    "trivy": {
+     "missing": 0,
+     "extra": 0
+    }
+   },
+   "languages": {},
+   "goPrograms": {},
+   "notDetermined": [
+    "a jar without Maven coordinates: /opt/java/openjdk/lib/jrt-fs.jar",
+    "a library of no package, which does not say what it is made of: /opt/java/openjdk/lib/libawt.so, /opt/java/openjdk/lib/libawt_headless.so, /opt/java/openjdk/lib/libawt_xawt.so, /opt/java/openjdk/lib/l",
+    "a program of no package, which does not say what it is made of: /opt/java/openjdk/bin/java, /opt/java/openjdk/bin/jfr, /opt/java/openjdk/bin/jrunscript, /opt/java/openjdk/bin/keytool, /opt/java/openjd"
+   ]
+  },
+  {
+   "image": "public.ecr.aws/docker/library/tomcat@sha256:9d764b96006c2e58b42db3600aa703c12f2846ecd9bea32b81842a62c2f1424b",
+   "asked": "public.ecr.aws/docker/library/tomcat:10.1.16-jre17",
+   "system": "Ubuntu 22.04.3 LTS",
+   "scanners": {
+    "kube-noob": {
+     "affected": 1156,
+     "found": 1155,
+     "nWrong": 0,
+     "notJudged": 74,
+     "missed": [
+      "perl-base CVE-2026-40558"
+     ],
+     "wrong": [],
+     "kernelHeaders": {
+      "affected": 0,
+      "found": 0,
+      "nWrong": 0
+     }
+    },
+    "trivy": {
+     "affected": 1156,
+     "found": 1129,
+     "nWrong": 0,
+     "notJudged": 0,
+     "missed": [
+      "binutils CVE-2025-1149",
+      "binutils-common CVE-2025-1149",
+      "binutils-x86-64-linux-gnu CVE-2025-1149",
+      "coreutils CVE-2016-2781",
+      "gpgv CVE-2022-3219",
+      "libacl1 CVE-2026-54369",
+      "libacl1 CVE-2026-54370",
+      "libbinutils CVE-2025-1149",
+      "libc-bin CVE-2016-20013",
+      "libc6 CVE-2016-20013",
+      "libctf-nobfd0 CVE-2025-1149",
+      "libctf0 CVE-2025-1149",
+      "libexpat1 CVE-2025-59375",
+      "libexpat1 CVE-2026-45186",
+      "libgnutls30 CVE-2026-95209",
+      "libgssapi-krb5-2 CVE-2018-5709",
+      "libk5crypto3 CVE-2018-5709",
+      "libkrb5-3 CVE-2018-5709",
+      "libkrb5support0 CVE-2018-5709",
+      "libpam-modules CVE-2024-10041"
+     ],
+     "wrong": [],
+     "kernelHeaders": {
+      "affected": 0,
+      "found": 0,
+      "nWrong": 0
+     }
+    },
+    "grype": {
+     "affected": 1156,
+     "found": 1154,
+     "nWrong": 0,
+     "notJudged": 41,
+     "missed": [
+      "libgnutls30 CVE-2026-95209",
+      "perl-base CVE-2026-40558"
+     ],
+     "wrong": [],
+     "kernelHeaders": {
+      "affected": 0,
+      "found": 0,
+      "nWrong": 0
+     }
+    }
+   },
+   "packages": {
+    "kube-noob": {
+     "missing": 0,
+     "extra": 0
+    },
+    "trivy": {
+     "missing": 0,
+     "extra": 0
+    }
+   },
+   "languages": {
+    "Maven": {
+     "packages": 38,
+     "advisories": 46,
+     "listed": {
+      "both": 11,
+      "kube-noob": 0,
+      "trivy": 27
+     },
+     "kube-noob": 46,
+     "trivy": 46,
+     "grype": 14
+    }
+   },
+   "goPrograms": {},
+   "notDetermined": [
+    "a jar without Maven coordinates: /opt/java/openjdk/lib/jrt-fs.jar, /usr/local/tomcat/bin/bootstrap.jar, /usr/local/tomcat/lib/annotations-api.jar, /usr/local/tomcat/lib/catalina-ant.jar, /usr/local/to",
+    "a library of no package, which does not say what it is made of: /opt/java/openjdk/lib/libawt.so, /opt/java/openjdk/lib/libawt_headless.so, /opt/java/openjdk/lib/libawt_xawt.so, /opt/java/openjdk/lib/l",
+    "a program of no package, which does not say what it is made of: /opt/java/openjdk/bin/java, /opt/java/openjdk/bin/jfr, /opt/java/openjdk/bin/jrunscript, /opt/java/openjdk/bin/keytool, /opt/java/openjd"
+   ]
+  },
+  {
+   "image": "public.ecr.aws/docker/library/solr@sha256:047c040ebadfc693ea378eda285cba320b84d623720969d08d2e60275b654a0e",
+   "asked": "public.ecr.aws/docker/library/solr:9.4.0-slim",
+   "system": "Ubuntu 22.04.3 LTS",
+   "scanners": {
+    "kube-noob": {
+     "affected": 1096,
+     "found": 1095,
+     "nWrong": 0,
+     "notJudged": 71,
+     "missed": [
+      "perl-base CVE-2026-40558"
+     ],
+     "wrong": [],
+     "kernelHeaders": {
+      "affected": 0,
+      "found": 0,
+      "nWrong": 0
+     }
+    },
+    "trivy": {
+     "affected": 1096,
+     "found": 1067,
+     "nWrong": 0,
+     "notJudged": 0,
+     "missed": [
+      "acl CVE-2026-54369",
+      "acl CVE-2026-54370",
+      "binutils CVE-2025-1149",
+      "binutils-common CVE-2025-1149",
+      "binutils-x86-64-linux-gnu CVE-2025-1149",
+      "coreutils CVE-2016-2781",
+      "gpgv CVE-2022-3219",
+      "libacl1 CVE-2026-54369",
+      "libacl1 CVE-2026-54370",
+      "libbinutils CVE-2025-1149",
+      "libc-bin CVE-2016-20013",
+      "libc6 CVE-2016-20013",
+      "libctf-nobfd0 CVE-2025-1149",
+      "libctf0 CVE-2025-1149",
+      "libexpat1 CVE-2025-59375",
+      "libexpat1 CVE-2026-45186",
+      "libgnutls30 CVE-2026-95209",
+      "libgssapi-krb5-2 CVE-2018-5709",
+      "libk5crypto3 CVE-2018-5709",
+      "libkrb5-3 CVE-2018-5709"
+     ],
+     "wrong": [],
+     "kernelHeaders": {
+      "affected": 0,
+      "found": 0,
+      "nWrong": 0
+     }
+    },
+    "grype": {
+     "affected": 1096,
+     "found": 1094,
+     "nWrong": 0,
+     "notJudged": 41,
+     "missed": [
+      "libgnutls30 CVE-2026-95209",
+      "perl-base CVE-2026-40558"
+     ],
+     "wrong": [],
+     "kernelHeaders": {
+      "affected": 0,
+      "found": 0,
+      "nWrong": 0
+     }
+    }
+   },
+   "packages": {
+    "kube-noob": {
+     "missing": 0,
+     "extra": 0
+    },
+    "trivy": {
+     "missing": 0,
+     "extra": 0
+    }
+   },
+   "languages": {
+    "Maven": {
+     "packages": 139,
+     "advisories": 65,
+     "listed": {
+      "both": 107,
+      "kube-noob": 0,
+      "trivy": 32
+     },
+     "kube-noob": 64,
+     "trivy": 65,
+     "grype": 64
+    }
+   },
+   "goPrograms": {},
+   "notDetermined": [
+    "a jar without Maven coordinates: /opt/java/openjdk/lib/jrt-fs.jar, /opt/solr-9.4.0-slim/example/exampledocs/post.jar, /opt/solr-9.4.0-slim/server/lib/ext/disruptor-3.4.4.jar, /opt/solr-9.4.0-slim/serv",
+    "a library of no package, which does not say what it is made of: /opt/java/openjdk/lib/libawt.so, /opt/java/openjdk/lib/libawt_headless.so, /opt/java/openjdk/lib/libawt_xawt.so, /opt/java/openjdk/lib/l",
+    "a program of no package, which does not say what it is made of: /opt/java/openjdk/bin/java, /opt/java/openjdk/bin/jfr, /opt/java/openjdk/bin/jrunscript, /opt/java/openjdk/bin/keytool, /opt/java/openjd",
+    "1 answers are open: com.google.guava:guava 32.1.2-jre: GHSA-5mg8-w23w-74h3 does not say it in a way this can compare"
+   ]
+  },
+  {
+   "image": "registry.access.redhat.com/ubi9/python-311@sha256:a0bdb55576fc5b8d6704279307817828ef027e1065533ceba133fe9516003a6c",
+   "asked": "registry.access.redhat.com/ubi9/python-311:latest",
+   "system": "Red Hat Enterprise Linux 9.8 (Plow)",
+   "scanners": {},
+   "packages": {
+    "kube-noob": {
+     "missing": 0,
+     "extra": 0
+    },
+    "trivy": {
+     "missing": 0,
+     "extra": 2
+    }
+   },
+   "languages": {
+    "PyPI": {
+     "packages": 4,
+     "advisories": 19,
+     "listed": {
+      "both": 2,
+      "kube-noob": 2,
+      "trivy": 0
+     },
+     "kube-noob": 19,
+     "trivy": 19,
+     "grype": 19
+    }
+   },
+   "goPrograms": {},
+   "notDetermined": [
+    "not read: layer 1: /usr/share/crypto-policies/back-ends/DEFAULT/bind.config was not read: too large, or a link to a file that was not",
+    "not read: layer 1: /usr/share/crypto-policies/back-ends/DEFAULT/gnutls.config was not read: too large, or a link to a file that was not",
+    "not read: layer 1: /usr/share/crypto-policies/back-ends/DEFAULT/java.config was not read: too large, or a link to a file that was not",
+    "not read: layer 1: /usr/share/crypto-policies/back-ends/DEFAULT/javasystem.config was not read: too large, or a link to a file that was not",
+    "not read: layer 1: /usr/share/crypto-policies/back-ends/DEFAULT/krb5.config was not read: too large, or a link to a file that was not",
+    "not read: layer 1: /usr/share/crypto-policies/back-ends/DEFAULT/libreswan.config was not read: too large, or a link to a file that was not",
+    "not read: layer 1: /usr/share/crypto-policies/back-ends/DEFAULT/libssh.config was not read: too large, or a link to a file that was not",
+    "not read: layer 1: /usr/share/crypto-policies/back-ends/DEFAULT/nss.config was not read: too large, or a link to a file that was not",
+    "not read: layer 1: /usr/share/crypto-policies/back-ends/DEFAULT/openssh.config was not read: too large, or a link to a file that was not",
+    "not read: layer 1: /usr/share/crypto-policies/back-ends/DEFAULT/opensshserver.config was not read: too large, or a link to a file that was not"
+   ]
+  },
+  {
+   "image": "registry.access.redhat.com/ubi8/nodejs-18@sha256:77d47e5c63e2a45a5d6a5546b145278f04a1a20fcf01b8a3ffaeb1f49056cf11",
+   "asked": "registry.access.redhat.com/ubi8/nodejs-18:latest",
+   "system": "Red Hat Enterprise Linux 8.10 (Ootpa)",
+   "scanners": {},
+   "packages": {
+    "kube-noob": {
+     "missing": 0,
+     "extra": 0
+    },
+    "trivy": {
+     "missing": 0,
+     "extra": 2
+    }
+   },
+   "languages": {
+    "PyPI": {
+     "packages": 3,
+     "advisories": 0,
+     "listed": {
+      "both": 0,
+      "kube-noob": 3,
+      "trivy": 0
+     },
+     "kube-noob": 0,
+     "trivy": 0,
+     "grype": 0
+    }
+   },
+   "goPrograms": {},
+   "notDetermined": []
+  },
+  {
+   "image": "registry.suse.com/bci/bci-base@sha256:c4bd6f1a43a3d80e9345e75a0e115e9a34daee55120ad4ba2f14d71bd29ba1eb",
+   "asked": "registry.suse.com/bci/bci-base:15.6",
+   "system": "SUSE Linux Enterprise Server 15 SP6",
+   "scanners": {},
+   "packages": {
+    "kube-noob": {
+     "missing": 0,
+     "extra": 0
+    },
+    "trivy": {
+     "missing": 0,
+     "extra": 6
+    }
+   },
+   "languages": {
+    "Go": {
+     "packages": 1,
+     "advisories": 53,
+     "listed": {
+      "both": 0,
+      "kube-noob": 1,
+      "trivy": 0
+     },
+     "kube-noob": 30,
+     "trivy": 0,
+     "grype": 0
+    }
+   },
+   "goPrograms": {
+    "/usr/bin/container-suseconnect": {
+     "notJudged": "it was shipped without its table of symbols, which govulncheck needs"
+    }
+   },
+   "notDetermined": [
+    "not read: layer 1: /usr/share/crypto-policies/back-ends/BSI/bind.config was not read: too large, or a link to a file that was not",
+    "not read: layer 1: /usr/share/crypto-policies/back-ends/BSI/gnutls.config was not read: too large, or a link to a file that was not",
+    "not read: layer 1: /usr/share/crypto-policies/back-ends/BSI/java.config was not read: too large, or a link to a file that was not",
+    "not read: layer 1: /usr/share/crypto-policies/back-ends/BSI/javasystem.config was not read: too large, or a link to a file that was not",
+    "not read: layer 1: /usr/share/crypto-policies/back-ends/BSI/krb5.config was not read: too large, or a link to a file that was not",
+    "not read: layer 1: /usr/share/crypto-policies/back-ends/BSI/libssh.config was not read: too large, or a link to a file that was not",
+    "not read: layer 1: /usr/share/crypto-policies/back-ends/BSI/nss.config was not read: too large, or a link to a file that was not",
+    "not read: layer 1: /usr/share/crypto-policies/back-ends/BSI/openssh.config was not read: too large, or a link to a file that was not",
+    "not read: layer 1: /usr/share/crypto-policies/back-ends/BSI/opensshserver.config was not read: too large, or a link to a file that was not",
+    "not read: layer 1: /usr/share/crypto-policies/back-ends/BSI/openssl.config was not read: too large, or a link to a file that was not"
+   ]
+  }
+ ]
+}

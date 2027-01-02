@@ -37,7 +37,7 @@ from urllib.parse import unquote
 from kube_noob import sanitize
 from kube_noob.vuln import rpmver
 
-MAX_BYTES = 64_000_000
+MAX_BYTES = 256_000_000  # Trivy's report of redis:7.2.3 is over 64 MB (G734)
 MAX_FINDINGS = 200_000
 MAX_PACKAGES = 200_000
 MAX_IDS = 400_000  # other ids of all findings: an advisory of a distribution can name hundreds of CVEs
@@ -564,6 +564,10 @@ def _trivy(doc: dict[str, Any], where: str) -> ScanReport:
     gaps = [_s(g, 500) for g in own[:200]]
     if isinstance(doc.get("KubeNoob"), dict):
         says["own"] = True
+        # Files that do not say what they are made of leave the system's packages as they are.
+        unnamed = _list(doc["KubeNoob"].get("unnamed"))
+        says["headers"] = [h for h in _list(doc["KubeNoob"].get("kernelHeaders")) if isinstance(h, str)][:200]
+        says["unnamed"] = bool(own) and not [g for g in own if g not in unnamed]
     return ScanReport("trivy", image, findings, packages, sbom=False, suppressed=suppressed, says=says, incomplete=gaps)
 
 

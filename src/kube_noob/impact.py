@@ -447,6 +447,13 @@ _FLAGS: dict[str, dict[str, bool]] = {
     "create": {"--hard": True, "--scopes": True, "--save-config": False},
     "label": {"--overwrite": False, "--selector": True, "--all": False, "--labels": True},
     "uninstall": {"--keep-history": False, "--description": True, "--debug": False, "--no-hooks": False},
+    # --force and --force-replace make the objects anew, and a post-renderer changes them: neither is modelled.
+    "upgrade": {**dict.fromkeys(("--values", "--set", "--set-string", "--set-file", "--set-json", "--set-literal",
+                                 "--version", "--repo", "--history-max", "--description", "--server-side"), True),
+                **dict.fromkeys(("--install", "--atomic", "--rollback-on-failure", "--wait-for-jobs", "--no-hooks",
+                                 "--create-namespace", "--cleanup-on-fail", "--take-ownership", "--reuse-values",
+                                 "--reset-values", "--reset-then-reuse-values", "--debug", "--devel", "--skip-crds",
+                                 "--dependency-update", "--force-conflicts"), False)},
 }  # fmt: skip
 _FALSE = {"false", "f", "0"}
 
@@ -458,8 +465,9 @@ class _NotRead(Exception):
 def _parse(verb: str, words: list[str]) -> _Args:
     out = _Args(verb)
     known = _COMMON | _FLAGS[verb]
-    short = _SHORT | {"patch": {"p": "--patch"}, "apply": {"f": "--filename"}}.get(verb, {})
-    if verb == "uninstall":
+    own = {"patch": {"p": "--patch"}, "apply": {"f": "--filename"}, "upgrade": {"f": "--values", "i": "--install"}}
+    short = _SHORT | own.get(verb, {})
+    if verb in {"uninstall", "upgrade"}:
         known = {**known, "--kube-context": True}
     i = 0
     while i < len(words):
@@ -526,10 +534,11 @@ def read_command(text: str) -> _Command:
         raise _NotRead(f"{shown[:40]!r} is only known when the line runs")
     words = [w.text for w in cmd.words[1:]]
     if tool == "helm":
-        at = next((i for i, w in enumerate(words) if w in {"uninstall", "delete", "un", "del"}), -1)
+        verbs = {**dict.fromkeys(("uninstall", "delete", "un", "del"), "uninstall"), "upgrade": "upgrade"}
+        at = next((i for i, w in enumerate(words) if w in verbs), -1)
         if at < 0:
-            raise _NotRead("of helm's commands only `helm uninstall` is modelled")
-        args = _parse("uninstall", words[:at] + words[at + 1 :])
+            raise _NotRead("of helm's commands only `helm upgrade` and `helm uninstall` are modelled")
+        args = _parse(verbs[words[at]], words[:at] + words[at + 1 :])
         return _Command(args, args.flags.get("--kube-context") or args.flags.get("--context"),
                         args.flags.get("--namespace"))  # fmt: skip
     sub, _, at, unknown = kube_root(words)
@@ -551,10 +560,10 @@ def read_command(text: str) -> _Command:
         if then < 0:
             raise _NotRead("of `set` only `set image` is modelled")
         sub, rest = "set_image", rest[:then] + rest[then + 1 :]
-    if sub not in _FLAGS or sub == "uninstall":
+    if sub not in _FLAGS or sub in {"uninstall", "upgrade"}:
         raise _NotRead(
             f"`{sub[:30]}` is not modelled (apply, patch, scale, set image, delete, rollout restart, drain, create "
-            "quota, label namespace and helm uninstall are)"
+            "quota, label namespace, helm upgrade and helm uninstall are)"
         )
     args = _parse(sub, rest)
     if sub == "label":
@@ -2251,7 +2260,11 @@ def _shown(command: str) -> str:
     line = shell.parse(command)
     if line.opaque or not line.commands:
         return "(a line this could not read)"
-    return " ; ".join(_redact(c) for c in line.commands)[:400]
+    # What a value of a chart is for is not known, so none of them is shown.
+    return " ; ".join(_VALUES.sub(r"\1***", _redact(c)) for c in line.commands)[:400]
+
+
+_VALUES = re.compile(r"(--(?:set(?:-string|-json|-literal|-file)?|description)(?:=|\s+))(?:'[^']*'|\"[^\"]*\"|\S+)")
 
 
 #: The text of the files a command names, or a ValueError that says why one cannot be read.
@@ -2265,20 +2278,9 @@ def plan(command: str, open_world: OpenWorld, files: Files | None = None) -> dic
     return study(command, open_world, files)[0]
 
 
-def _documents(cmd: _Command, files: Files | None) -> list[Obj]:
+def _parsed(texts: Iterable[str]) -> list[Obj]:
     from kube_noob.yamlio import load_documents
 
-    if not cmd.args.files:
-        raise _NotRead("it names no file")
-    if cmd.stdin is not None:
-        texts = [cmd.stdin]
-    elif files is None or "-" in cmd.args.files:
-        raise _NotRead("its files are not read here")
-    else:
-        try:
-            texts = files(cmd.args.files)
-        except ValueError as exc:
-            raise _NotRead(str(exc)) from None
     out = []
     for text in texts:
         try:
@@ -2291,11 +2293,29 @@ def _documents(cmd: _Command, files: Files | None) -> list[Obj]:
     return out
 
 
+def _documents(cmd: _Command, files: Files | None) -> list[Obj]:
+    if not cmd.args.files:
+        raise _NotRead("it names no file")
+    if cmd.stdin is not None:
+        texts = [cmd.stdin]
+    elif files is None or "-" in cmd.args.files:
+        raise _NotRead("its files are not read here")
+    else:
+        try:
+            texts = files(cmd.args.files)
+        except ValueError as exc:
+            raise _NotRead(str(exc)) from None
+    return _parsed(texts)
+
+
 def study(
-    command: str, open_world: OpenWorld, files: Files | None = None, strict: bool = False
+    command: str, open_world: OpenWorld, files: Files | None = None, strict: bool = False,
+    release: tuple[str, str] | None = None,
 ) -> tuple[dict[str, Any], _Model | None]:  # fmt: skip
     """``plan`` with the model behind the answer, or None when the command could not be modelled at all. ``strict``
-    also asks whether the new pods start: where nothing shows it, that is no allow."""
+    also asks whether the new pods start: where nothing shows it, that is no allow. ``release`` is, for `helm upgrade`,
+    what the chart makes and what the release has now."""
+    from kube_noob import releases
     from kube_noob.debug.cluster import keeping_applied
     from kube_noob.sanitize import visible
 
@@ -2307,6 +2327,8 @@ def study(
     model: _Model | None = None
     try:
         cmd = read_command(command)
+        if cmd.args.verb == "upgrade" and release is None:
+            raise _NotRead(releases.HOW)
         world, context, default = open_world(cmd.context)
         source, unread = world.source, world.unread
         kinds = {kind for _, kind, _ in _safe_targets(cmd.args)}
@@ -2319,10 +2341,14 @@ def study(
             raise _NotRead("it names no namespace and the current one is not known: add -n NAMESPACE")
         model = _Model(world, cmd.args, namespace or "default")
         out = model.out
-        with keeping_applied(managers=cmd.args.verb == "apply"):
+        with keeping_applied(managers=cmd.args.verb in {"apply", "upgrade"}):
             if cmd.args.verb == "apply":
                 model.documents = [model.mask(o) for o in documents]
-            getattr(model, cmd.args.verb)()
+            if cmd.args.verb == "upgrade" and release is not None:
+                new, old = ([model.mask(o) for o in _parsed([text])] for text in release)
+                releases.upgrade(model, new, old)
+            else:
+                getattr(model, cmd.args.verb)()
         model.follow()
     except _NotRead as exc:
         out.missing.insert(0, f"this command is not planned: {exc}")

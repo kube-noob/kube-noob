@@ -80,7 +80,6 @@ _MANY = 20
 _LIMITS = [
     "It names no vulnerability: run a scanner for that. This says whether one had anything to read.",
     "Programs without a package, such as a compiled application, are not judged, and neither are language packages.",
-    "An rpm database in an older format than SQLite (RHEL 8 and before) is found and not read.",
     "A repository is looked for by the name .git or NAME.git of its directory.",
     "Records that were cut together with every other trace of a package are not noticed.",
     "What the image says of itself in os-release is believed, except a support date later than the published one.",
@@ -101,14 +100,19 @@ class _Report:
         self.unsettled.append({"key": key, "what": what})
 
 
-def _wanted(path: str) -> bool | Callable[[IO[bytes]], bytes]:
-    from kube_noob.build.baked import reader
-
-    return reader(path) or (
+def records(path: str) -> bool:
+    """Whether a file says which packages or which system the image has."""
+    return (
         path in {_DPKG, _DIVERSIONS, "etc/passwd", *_APK, *_RPM, *_OS_RELEASE}
         or path.startswith(_DPKG_D)
         or (path.startswith(_DPKG_LISTS) and path.endswith(".list"))
     )
+
+
+def _wanted(path: str) -> bool | Callable[[IO[bytes]], bytes]:
+    from kube_noob.build.baked import reader
+
+    return reader(path) or records(path)
 
 
 def _bytes(fs: oci.ImageFiles, path: str) -> bytes | None:
@@ -204,16 +208,13 @@ def _rpm(fs: oci.ImageFiles) -> _Records | None:
         held = _bytes(fs, p)
         if held is None or len(held) < 4096:
             continue
-        if held.startswith(b"SQLite format 3\x00"):
+        if rpmdb.known(held):
             log = _bytes_size(fs, f"{p}-wal")
             read = None if log else rpmdb.packages(held)
             if read is None:
                 why = "has unwritten changes beside it" if log else "is damaged"
                 return _Records("rpm", None, unread=f"/{p} {why}")
             return _Records("rpm", len(read), _real(fs, [f for files in read for f in files]))
-        # Packages.db (NDB) starts with its name, Packages (Berkeley DB, hash) has its number at byte 12.
-        if held.startswith(b"RpmP") or held[12:16] in (b"\x61\x15\x06\x00", b"\x00\x06\x15\x61"):
-            return _Records("rpm", None, unread=f"/{p} is in rpm's older format, which this does not read")
     return None
 
 
@@ -265,7 +266,8 @@ def _judge_records(fs: oci.ImageFiles, system: dict[str, str], out: _Report) -> 
     held = there.get(family) if family else next(iter(there.values()), None)
     hidden = [p for p in (_DPKG, *_APK, *_RPM) if (at := fs.resolve(p)) in fs.files and at not in fs.kept]
     if held is None and hidden:
-        out.open(f"records-elsewhere:/{hidden[0]}", f"/{hidden[0]} is a link to a file this did not read")
+        why = "is too large to read" if fs.resolve(hidden[0]) == hidden[0] else "is a link to a file this did not read"
+        out.open(f"records-elsewhere:/{hidden[0]}", f"/{hidden[0]} {why}")
     elif held is None and family:
         was = sorted(p for p in fs.kept if p not in fs.files and p.startswith((_DPKG, *_APK, *_RPM)))
         other = f" What it holds is a record of {', '.join(there)}, which is another system's." if there else ""

@@ -50,7 +50,7 @@ def sarif(results: Sequence[Any], version: str, fail_on: str = "high") -> Obj:
         rules: dict[str, Obj] = {}
         rows: list[Obj] = []
         for h in r.hits:
-            level = "error" if over(h, fail_on) else _LEVEL.get(h.severity, "warning")
+            level = "error" if over(h, fail_on) else "note" if h.headers else _LEVEL.get(h.severity, "warning")
             props: Obj = {"tags": ["security", "vulnerability", h.row.kind]}
             if h.score or h.severity in _SCORE:
                 props["security-severity"] = f"{h.score:.1f}" if h.score else _SCORE[h.severity]

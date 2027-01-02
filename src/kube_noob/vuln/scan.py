@@ -36,7 +36,7 @@ from urllib.parse import quote
 
 from kube_noob import sanitize
 from kube_noob.build import contents, inventory, lang, oci
-from kube_noob.vuln import coverage, osv, rpmver, sbom_diff
+from kube_noob.vuln import coverage, jars, osv, rpmver, sbom_diff
 from kube_noob.vuln.kev import Kev
 from kube_noob.vuln.reports import SEVERITY_RANK
 
@@ -271,6 +271,8 @@ class Row:
     arch: str = ""
     layer: int = 0
     paths: list[str] = field(default_factory=list)
+    headers: bool = False  # it has the header files of a kernel and nothing else
+    built: str = ""  # the version of the source, which an advisory about the source counts by
 
 
 @dataclass
@@ -286,10 +288,7 @@ class Image:
 
 
 def _keep(path: str) -> Any:
-    held = contents._wanted(path)
-    if held is True:
-        return True
-    return lang.reader(path) or held
+    return contents.records(path) or lang.reader(path) or False
 
 
 def _since(fs: oci.ImageFiles, kind: str) -> dict[tuple[str, str], int]:
@@ -324,12 +323,43 @@ def _grouped(found: Iterable[lang.Found]) -> Iterable[Row]:
     return grouped.values()
 
 
+def _name_jars(image: Image, data: osv.Data) -> None:
+    """The jars without Maven coordinates that are known all the same, and are no longer told as unknown."""
+    held = image.languages
+    if not any(held.clues.values()):
+        return
+    libraries = jars.Libraries(data.java())
+    found: list[lang.Found] = []
+    for path, clues in sorted(held.clues.items()):
+        named = [(c, libraries.of(c)) for c in clues if c]
+        layer = image.fs.layer_of.get(path, 0)
+        found += [lang.Found("maven", n, c.version, path, layer, c.inside) for c, n in named if n]
+        if sum(bool(n) for _, n in named) == len(clues):  # every one in it
+            held.unnamed.pop(path, None)
+    if not found:
+        return
+    for row in _grouped(found):
+        same = next((r for r in image.rows if (r.kind, r.name, r.version) == (row.kind, row.name, row.version)), None)
+        if same is None:
+            image.rows.append(row)
+        else:
+            same.paths += row.paths
+            same.layer = min(same.layer, row.layer)
+    image.notes.append(
+        f"{len(found)} jars have no Maven coordinates, and are known by what they say of themselves: "
+        + _brief(sorted({f.name for f in found}))
+    )
+
+
 def _of_others(image: Image, data: osv.Data) -> set[str]:
     """The files of packages that no advisory of the distribution speaks of. A vendor's own package looks like the
     distribution's in the records, and nobody there looks after the jars and modules that it brings."""
     owned = image.languages.owned
     known = {by: data.speaks_of(image.kind, by) for by in set(owned.values())}
     return {path for path, by in owned.items() if not known[by]}
+
+
+_SCRIPT = re.compile(r"var/lib/dpkg/info/([a-z0-9][a-z0-9+.-]+?)(?::[a-z0-9-]+)?\.(?:pre|post)(?:inst|rm)\Z")
 
 
 def read(fs: oci.ImageFiles, label: str) -> Image:
@@ -347,24 +377,38 @@ def read(fs: oci.ImageFiles, label: str) -> Image:
         last = max((fs.layer_of.get(at, 0) for p in where if (at := fs.resolve(p))), default=0)
         spaces = {"apk": system.get("ID", "alpine"), "deb": system.get("ID", "debian")}
         space = spaces.get(out.kind, {"rhel": "redhat"}.get(system.get("ID", ""), system.get("ID", "")))
+        files_of: dict[inventory.Package, list[str]] = {}
+        for path, whose in held.recorded.items():
+            for p in whose:
+                if _HEADERS.fullmatch(p.name):
+                    files_of.setdefault(p, []).append(path)
         for p in held.packages:
             version = rpmver.normalise(p.version) if out.kind == "rpm" else p.version
             epoch, colon, rest = version.partition(":") if out.kind == "rpm" else ("", "", version)
             query = [f"arch={quote(p.arch)}"] if p.arch else []
             query += [f"distro={quote(system.get('ID', ''))}-{quote(system.get('VERSION_ID', ''))}"] if system else []
             query += [f"epoch={epoch}"] if colon else []
-            query += [f"upstream={quote(p.source)}"] if p.source and p.source != p.name else []
+            made = f"{p.source}@{p.built}" if p.built and out.kind == "deb" else p.source
+            query += [f"upstream={quote(made)}"] if p.source and made != p.name else []
             purl = f"pkg:{out.kind}/{quote(space)}/{quote(p.name)}@{quote(rest if colon else version, safe='+~')}"
             at_layer = first.get((p.name, p.version), last)
             row = Row(
                 out.kind, p.name, version, "?".join([purl, "&".join(query)] if query else [purl]), p.source or p.name
             )
-            row.arch, row.layer = p.arch, at_layer
+            row.arch, row.layer, row.built = p.arch, at_layer, p.built
+            row.headers = _HEADERS.fullmatch(p.name) is not None and _only_headers(
+                p.name, row.source, files_of.get(p, ())
+            )
             out.rows.append(row)
     owners = held.owner if held else None
+    by_name = {p.name: p for p in held.packages} if held is not None and held.kind == "dpkg" else {}
 
     def owner(path: str) -> str:
         by = owners.get(path) if owners else None
+        if by is None and (m := _SCRIPT.fullmatch(path)):
+            # dpkg keeps what a package runs when it is installed beside its records, and Debian 11's bash has a
+            # compiled one. No package lists it, and it is that package's all the same (G734).
+            by = by_name.get(m[1])
         return (by.source or by.name) if by else ""
 
     out.languages = lang.collect(fs, owner)
@@ -380,7 +424,8 @@ def read(fs: oci.ImageFiles, label: str) -> Image:
     out.gaps += [f"not read: {x}" for x in fs.not_read]
     support = contents._Report()
     contents._judge_support(system, None, support, datetime.now(UTC).date())
-    out.notes += [f"{f['title']}. {f['detail']}" for f in support.findings]
+    # What is found in it since then is in no list, so what is listed is not all there is.
+    out.gaps += [f"{f['title']}. {f['detail']}" for f in support.findings]
     return out
 
 
@@ -402,6 +447,32 @@ class Hit:
     def id(self) -> str:
         return self.cve or self.advisories[0].id
 
+    @property
+    def headers(self) -> bool:
+        """Of the Linux kernel, and told for a package that has only its header files. The kernel that runs is the
+        node's, and nothing of it is in the image."""
+        return self.row.headers
+
+
+_HEADERS = re.compile(
+    r"linux-libc-dev(?:-[a-z0-9]+-cross)?|linux-headers(?:-[\w.+-]+)?|kernel(?:-uek|-rt|-64k)?-headers"
+)
+_KERNELS = {"linux", "kernel", "linux-headers", "kernel-headers", "linux-glibc-devel", "linux-kernel-headers"}
+_ONLY = ("usr/include/", "usr/src/", "usr/share/doc/", "usr/share/man/", "usr/share/lintian/", "lib/modules/",
+         "usr/lib/modules/", "usr/lib/linux/")  # fmt: skip
+
+
+def _only_headers(name: str, source: str, files: Iterable[str]) -> bool:
+    """By its name, by who made it, and by every file it has: a program in it is a program."""
+    held = [f.strip("/") for f in files]
+    return (
+        _HEADERS.fullmatch(name) is not None
+        and source in _KERNELS
+        and any(f.startswith(_ONLY) for f in held)
+        and not [f for f in held if f and not f.startswith(_ONLY) and not any(o.startswith(f"{f}/") for o in _ONLY)]
+        and not [f for f in held if f.endswith((".ko", ".ko.xz", ".ko.zst", ".so")) or "/vmlinu" in f]
+    )
+
 
 _EL = re.compile(r"\.el(\d+)(?:_(\d+))?")
 
@@ -416,28 +487,57 @@ def _applies(row: Row, adv: osv.Advisory) -> bool:
     return not adv.binaries or row.name in adv.binaries or row.name == row.source
 
 
+def _counted(row: Row, adv: osv.Advisory, own: bool) -> str:
+    """The version of ours that an advisory counts by: the package's where it names the package, else the source's.
+
+    An rpm does not say the epoch of its source: it is taken for the one that the advisory has, as httpd has none and
+    its mod_ssl has 1. A fix without an epoch says nothing of it, and does not say that ours is newer.
+    """
+    if row.kind != "rpm":
+        return row.version if own or not row.built else row.built
+    told = [v for r in adv.ranges for e in r["events"] for v in e.values() if isinstance(v, str) and ":" in v]
+    epoch = told[0].partition(":")[0] if told else ""
+    if own or not row.built:
+        return row.version if told else row.version.rpartition(":")[2]
+    return rpmver.normalise(f"{epoch or 0}:{row.built}")
+
+
 def ask(row: Row, data: osv.Data, ecos: Sequence[str], longer: Sequence[str] = ()) -> tuple[list[Hit], list[str]]:
-    names = [row.name, row.source]
     found: dict[str, list[tuple[osv.Advisory, str]]] = {}
     unsure: list[str] = []
-    advs = [a for a in data.about(row.kind, names, ecos) if _applies(row, a)]
+
+    def about(where: Sequence[str]) -> Iterator[tuple[osv.Advisory, str]]:
+        other = bool(row.source) and osv.plain(row.kind, row.source) != osv.plain(row.kind, row.name)
+        if row.kind == "deb":
+            # Debian and Ubuntu name sources. One that is called as our package and is not its source is another one.
+            for a in data.about(row.kind, [row.source or row.name], where):
+                yield a, row.built or row.version
+            return
+        named = list(data.about(row.kind, [row.name], where))
+        yield from ((a, _counted(row, a, True)) for a in named)
+        if other:
+            # One that names both says of each what it has to say.
+            mine = {(a.id, a.ecosystem) for a in named}
+            others = (a for a in data.about(row.kind, [row.source], where) if (a.id, a.ecosystem) not in mine)
+            yield from ((a, _counted(row, a, False)) for a in others)
+
     modular = ".module" in row.version
     held_by: set[str] = set()
     if longer:  # a release that is supported for longer has builds of its own with the same fixes
-        for a in data.about(row.kind, names, longer):
+        for a, ours in about(longer):
             fixes = [e["fixed"] for r in a.ranges for e in r["events"] if isinstance(e.get("fixed"), str)]
-            if any(_same_minor(row.version, f) and (order("rpm", row.version, f) or 0) >= 0 for f in fixes):
+            if any(_same_minor(ours, f) and (order("rpm", ours, f) or 0) >= 0 for f in fixes):
                 held_by |= {a.id, *a.cves}
     clean: set[str] = set()
-    for a in advs:
+    for a, ours in about(ecos):
+        if not _applies(row, a):
+            continue
         fixes = [e["fixed"] for r in a.ranges for e in r["events"] if isinstance(e.get("fixed"), str)]
         if row.kind == "rpm" and fixes and all((".module" in f) != modular for f in fixes):
             continue  # a build of a module and one outside of it count apart
-        inside, fix = speaks(row.kind, row.version, a)
+        inside, fix = speaks(row.kind, ours, a)
         keys = a.cves or (a.id,)
-        if row.kind == "rpm" and any(
-            _same_minor(row.version, f) and (order("rpm", row.version, f) or 0) >= 0 for f in fixes
-        ):
+        if row.kind == "rpm" and any(_same_minor(ours, f) and (order("rpm", ours, f) or 0) >= 0 for f in fixes):
             clean |= set(keys)
         if inside is None:
             unsure.append(f"{row.name} {row.version}: {a.id} does not say it in a way this can compare")
@@ -595,6 +695,8 @@ class Result:
     accepted: list[str]
     config: Obj
     manifest: Obj
+    #: Of the gaps, those about files that do not say what they are made of. The system's packages are all known.
+    unnamed: list[str] = field(default_factory=list)
 
 
 def _brief(rows: list[str], most: int = 5) -> str:
@@ -628,6 +730,7 @@ def judge(
                 f"the advisories of {b} come with a fix, so a hole that {b} has not fixed is in none of them"
                 for b in sorted(asked & osv.FIXED_ONLY)
             ]
+    _name_jars(image, data)
     others = _of_others(image, data)
     if others:
         image.rows += _grouped(f for f in image.languages.packages if f.path in others)
@@ -696,6 +799,7 @@ def judge(
             accepted.append(path)
         return ok
 
+    before = len(gaps)
     by_what: dict[str, list[str]] = {}
     for path, what in sorted(image.languages.unnamed.items()):
         if not taken(path):
@@ -712,13 +816,14 @@ def judge(
                 f"/{path} was built from a folder, so {_brief(spoken, 3)} in it has no version, and there are "
                 "advisories about it"
             )
+    unnamed = gaps[before:]
     broken = [f"/{p} ({what})" for p, what in sorted(image.languages.broken.items()) if not taken(p)]
     if broken:
         gaps.append(f"could not be read: {_brief(broken)}")
     if unsure:
         gaps.append(f"{len(unsure)} answers are open: {'; '.join(unsure[:5])}" + ("; ..." if len(unsure) > 5 else ""))
     hits.sort(key=lambda h: (not h.exploited, -SEVERITY_RANK[h.severity], h.row.name, h.id))
-    return Result(image, hits, list(dict.fromkeys(gaps)), accepted, {}, {})
+    return Result(image, hits, list(dict.fromkeys(gaps)), accepted, {}, {}, unnamed)
 
 
 def scan(
@@ -799,6 +904,7 @@ def trivy(result: Result, made: datetime) -> Obj:
                 "Version": r.version,
                 **({"Arch": r.arch} if r.arch else {}),
                 **({"SrcName": r.source} if r.source else {}),
+                **({"SrcVersion": r.built} if r.built else {}),
                 **({"FilePath": r.paths[0]} if r.paths else {}),
                 "Layer": _layer(result, r.layer),
             }
@@ -813,7 +919,13 @@ def trivy(result: Result, made: datetime) -> Obj:
         "ArtifactType": "container_image",
         "Metadata": meta,
         "Results": results,
-        "KubeNoob": {"scanner": "kube-noob vuln scan", "notDetermined": result.gaps, "accepted": result.accepted},
+        "KubeNoob": {
+            "scanner": "kube-noob vuln scan",
+            "notDetermined": result.gaps,
+            "unnamed": result.unnamed,
+            "kernelHeaders": sorted({r.name for r in image.rows if r.headers}),
+            "accepted": result.accepted,
+        },
     }
 
 
@@ -838,8 +950,10 @@ def _hit(result: Result, h: Hit) -> Obj:
 
 def over(h: Hit, fail_on: str) -> bool:
     """Whether a hole makes the scan exit 1. One that nobody rated is not a low one."""
-    return fail_on != "never" and (
-        h.exploited or SEVERITY_RANK[h.severity] >= SEVERITY_RANK[fail_on] or h.severity == "unknown"
+    return (
+        fail_on != "never"
+        and not h.headers
+        and (h.exploited or SEVERITY_RANK[h.severity] >= SEVERITY_RANK[fail_on] or h.severity == "unknown")
     )
 
 
@@ -847,7 +961,8 @@ def report(results: Sequence[Result], data: osv.Data, fail_on: str = "high") -> 
 
     images = []
     for r in results:
-        count = {s: sum(h.severity == s for h in r.hits) for s in SEVERITY_RANK}
+        live = [h for h in r.hits if not h.headers]
+        count = {s: sum(h.severity == s for h in live) for s in SEVERITY_RANK}
         images.append(
             {
                 "image": r.image.label,
@@ -857,8 +972,9 @@ def report(results: Sequence[Result], data: osv.Data, fail_on: str = "high") -> 
                 "packages": len(r.image.rows),
                 "bySystem": sum(x.kind == r.image.kind for x in r.image.rows),
                 "count": {k: v for k, v in count.items() if v},
-                "exploited": sum(h.exploited for h in r.hits),
-                "fixable": sum(bool(h.fix) for h in r.hits),
+                "exploited": sum(h.exploited for h in live),
+                "fixable": sum(bool(h.fix) for h in live),
+                "kernelHeaders": len(r.hits) - len(live),
                 "over": sum(over(h, fail_on) for h in r.hits),
                 "findings": [_said(h) for h in r.hits],
                 "notDetermined": r.gaps,
@@ -890,6 +1006,7 @@ def _said(h: Hit) -> Obj:
         "layer": h.row.layer,
         "where": h.row.paths[:10],
         "title": h.advisories[0].title,
+        "kernelHeaders": h.headers,
     }
 
 
@@ -904,17 +1021,22 @@ def text(r: Obj, most: int = 20) -> str:
     for i in r["images"]:
         count = ", ".join(f"{n} {s}" for s, n in i["count"].items()) or "none known"
         place = f" ({i['platform']})" if i["platform"] else ""
-        out.append(f"{i['image']}{place}: {len(i['findings'])} vulnerabilities in {i['packages']} packages: {count}")
-        if i["findings"]:
+        rows = [f for f in i["findings"] if not f["kernelHeaders"]]
+        out.append(f"{i['image']}{place}: {len(rows)} vulnerabilities in {i['packages']} packages: {count}")
+        if aside := i["kernelHeaders"]:
+            what = ", ".join(sorted({f["package"] for f in i["findings"] if f["kernelHeaders"]}))
+            out.append(f"  and {aside} of the Linux kernel, told for {what}, which has only its header files. No "
+                       "kernel runs from an image, so they do not count for --fail-on")  # fmt: skip
+        if rows:
             out.append(f"  {i['fixable']} have a fix, {i['exploited']} are used in attacks")
-        for f in i["findings"][:most]:
+        for f in rows[:most]:
             fix = f"fixed in {f['fixedIn']}" if f["fixedIn"] else "no fix"
             use = ", used in attacks" if f["exploited"] else ""
             at = f", /{f['where'][0]}" if f["where"] else ""
             rated = f"{f['severity']} by {f['severityFrom']}" if f["severityFrom"] else f["severity"]
             out.append(f"  {rated}: {f['id']} {f['package']} {f['installed']}, {fix}{use} (layer {f['layer']}{at})")
-        if len(i["findings"]) > most:
-            out.append(f"  and {len(i['findings']) - most} more, which -o or --format json has")
+        if len(rows) > most:
+            out.append(f"  and {len(rows) - most} more, which -o or --format json has")
         out += [f"  not determined: {g}" for g in i["notDetermined"]]
         out += [f"  note: {n}" for n in i["notes"]]
         if i["accepted"]:
