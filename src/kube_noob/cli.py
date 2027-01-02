@@ -2025,6 +2025,77 @@ def _rhacs_report(a: argparse.Namespace, fmt: str) -> int:
     return rhacs_report.exit_code(report)
 
 
+def _exported(files: list[tuple[str, str]]) -> tuple[list[Any], list[str], Any]:
+    """The objects of an export, what it lacks, and when the oldest file with a pod in it was written. A bare list, as
+    `jq .items` writes it, is opened."""
+    from datetime import UTC, datetime
+
+    from kube_noob.yamlio import load_documents
+
+    objects: list[Any] = []
+    gaps: list[str] = []
+    seen = None
+    for name, text in files:
+        pods = False
+        for d in load_documents(text, as_kubectl=True):
+            if d.continues:
+                gaps.append(f"{name}: the list is one page of a longer one ({d.continues})")
+            for o in d.data if isinstance(d.data, list) else [d.data]:
+                if isinstance(o, dict):
+                    objects.append(o)
+                    pods = pods or (o.get("kind") == "Pod" and "status" in o)
+                else:
+                    gaps.append(f"{name}: a part of it is no object and was not looked at")
+        if pods and name != "-":
+            at = datetime.fromtimestamp(Path(name).stat().st_mtime, UTC)
+            seen = at if seen is None or at < seen else seen
+    return objects, list(dict.fromkeys(gaps)), seen
+
+
+def _credentials(a: argparse.Namespace, fmt: str) -> int:
+    """`kube-noob credentials` (G739, G740)."""
+    from datetime import UTC, datetime
+
+    from kube_noob import credentials, rotation
+    from kube_noob.build.oci import LayoutError
+    from kube_noob.containment import runtime
+    from kube_noob.vuln.layers import LayerError
+
+    if a.credentials_cmd == "rotate":
+        space, slash, name = a.name.rpartition("/")
+        if slash and a.namespace and space != a.namespace:
+            raise ConfigError(f"{a.name} names another namespace than -n {a.namespace}")
+        objects, gaps, seen = _exported(_yaml_or_json_files(a.file))
+        r = rotation.study(
+            objects, name, space or a.namespace or "default", now=datetime.now(UTC), seen=seen, gaps=gaps,
+            changed=runtime.parse_time(a.changed) if a.changed else None, before=a.before, rereads=a.rereads,
+        )  # fmt: skip
+        _tprint(rotation.text(r)) if a.format == "text" else _emit(r, fmt)
+        return rotation.exit_code(r)
+    if not (a.file or a.image or a.report):
+        raise ConfigError("give something to look at: manifests (-f), an image (--image) or a scanner's report (-r)")
+    found = credentials.Found()
+    try:
+        for f in a.file:
+            if f != "-" and Path(f).is_dir():
+                credentials.folder(Path(f), found)
+            elif f == "-":
+                credentials.text_or_objects("stdin", sys.stdin.read(), found)
+            elif not Path(f).is_file():
+                raise ConfigError(f"{f}: there is no such file")
+            else:
+                credentials.one_file(Path(f), found)
+        for path in a.image:
+            credentials.image(Path(path), path, found, a.platform)
+        for file in a.report:
+            credentials.scanned(_read(file), "stdin" if file == "-" else file, found)
+    except (LayoutError, LayerError) as exc:
+        raise ConfigError(str(exc)) from exc
+    r = credentials.report(found, a.accept)
+    _tprint(credentials.text(r)) if a.format == "text" else _emit(r, fmt)
+    return credentials.exit_code(r)
+
+
 def _findings(a: argparse.Namespace, fmt: str) -> int:
     """`kube-noob findings` (G733)."""
     import datetime as dt
@@ -2423,6 +2494,25 @@ def _rhacs_enforce(a: argparse.Namespace, fmt: str) -> int:
     return 5 if left or not done else 0
 
 
+def _rhacs_break_glass(a: argparse.Namespace, fmt: str) -> int:
+    """`kube-noob rhacs break-glass` (G742)."""
+    from kube_noob import breakglass, re2
+    from kube_noob.yamlio import dump_yaml
+
+    try:
+        re2.compiled(a.ticket)
+    except (re2.Re2Error, re2.Re2Unsupported) as exc:
+        raise ConfigError(f"--ticket is a regular expression: {exc}") from exc
+    made = breakglass.documents(a.ticket, a.hours, a.group, a.action)
+    if a.format not in ("text", "yaml"):
+        _emit({"command": "rhacs break-glass", "documents": made, "applied": False}, fmt)
+    elif a.output:
+        Path(a.output).write_text("".join("---\n" + dump_yaml(d) for d in made), encoding="utf-8")
+    else:
+        _tprint("".join("---\n" + dump_yaml(d) for d in made).rstrip("\n"))
+    return 0
+
+
 def _rhacs_cmd(a: argparse.Namespace, s: Settings, fmt: str) -> int:
     from kube_noob import rhacs
 
@@ -2430,6 +2520,8 @@ def _rhacs_cmd(a: argparse.Namespace, s: Settings, fmt: str) -> int:
         return _rhacs_report(a, fmt)
     if a.rhacs_cmd == "bypasses":
         return _rhacs_bypasses(a, fmt)
+    if a.rhacs_cmd == "break-glass":
+        return _rhacs_break_glass(a, fmt)
     if a.rhacs_cmd == "enforce":
         return _rhacs_enforce(a, fmt)
     if a.rhacs_cmd == "risk":
@@ -3289,6 +3381,49 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
     exc_chk = exc_sub.add_parser("check", help="Check every entry and say why one is refused or expired")
     exc_chk.add_argument("file", help="the exception list (YAML)")
     exc_chk.add_argument("--today", default=None, help="check as of this date (YYYY-MM-DD), for planning renewals")
+    cre = sub.add_parser(
+        "credentials",
+        help="Every credential that lies open, and who still has the old one after you changed a Secret",
+    )
+    cre_sub = cre.add_subparsers(dest="credentials_cmd", required=True)
+    _patch(cre_sub, common)
+    crl = cre_sub.add_parser(
+        "list",
+        help="One list of what lies open in manifests, ConfigMaps, images and scanner reports",
+        description="Looks for passwords, tokens and keys in variables, arguments, ConfigMaps and annotations, in "
+        "every layer and the configuration of an image, and in the secrets that Trivy found. One value in "
+        "several places is one entry. No value is shown or kept, and the values of Secrets are not read. "
+        "Exit 0 nothing found, 1 something lies open, 5 not determined. "
+        "Example: kube-noob credentials list -f k8s/ --image web.tar",
+    )
+    crl.add_argument("-f", "--file", action="append", default=[],
+                     help="a manifest, any other text, a folder with all that is below it, or -; repeat")  # fmt: skip
+    crl.add_argument("--image", action="append", default=[], metavar="PATH",
+                     help="an image as an OCI layout, or an archive of docker save or skopeo copy; repeat")  # fmt: skip
+    crl.add_argument("--platform", default=None, metavar="OS/ARCH", help="which image, where the layout has several")
+    crl.add_argument("-r", "--report", action="append", default=[],
+                     help="a report of trivy image --scanners secret -f json; repeat")  # fmt: skip
+    crl.add_argument("--accept", action="append", default=[], metavar="ID",
+                     help="one that is no credential or is meant to be there, by its id; repeat")  # fmt: skip
+    crr = cre_sub.add_parser(
+        "rotate",
+        help="Who has a Secret and how, who still runs with its old value, and whether that may be revoked",
+        description="A changed Secret breaks nothing until the old value is revoked: then every program stops that "
+        "started before the change. This reads how each container has it (a variable, a file, subPath, a pull) and "
+        "when it started, and says who still has the old one and what to start again. Before the change, --before says "
+        "what it takes. The values are not read. Exit 0 the old value may be revoked (--before: the plan is known), 1 "
+        "it may not, 5 not determined. Example: kubectl get deploy,sts,ds,rs,cronjob,job,pod,sa,ingress -n shop -o "
+        "yaml > shop.yaml; kube-noob credentials rotate shop/db -f shop.yaml --changed 2027-01-02T09:00:00Z",
+    )
+    crr.add_argument("name", help="the Secret, as NAME or NAMESPACE/NAME")
+    crr.add_argument("-n", "--namespace", default=None)
+    crr.add_argument("-f", "--file", action="append", required=True,
+                     help="workloads and pods of the namespace (kubectl get ... -o yaml); repeat")  # fmt: skip
+    crr.add_argument("--changed", default=None, metavar="TIME",
+                     help="when it was changed (default: from the Secret's managedFields, if given)")  # fmt: skip
+    crr.add_argument("--before", action="store_true", help="it is not changed yet: say what it takes")
+    crr.add_argument("--rereads", action="append", default=[], metavar="KIND/NAME",
+                     help="a workload whose program reads the mounted file again when it changes; repeat")  # fmt: skip
     fi = sub.add_parser(
         "findings",
         help="What is new, fixed, back or accepted, over all your scanners and from run to run, in one file",
@@ -3955,6 +4090,21 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
     )
     rhb.add_argument("--audit-log", action="append", default=[], help="the API server's audit log (JSON lines); repeat")
     rhb.add_argument("--ticket", default="", help="a pattern that the annotation's text has to match")
+    rhg = rh_sub.add_parser(
+        "break-glass",
+        help="An admission policy that lets break-glass through only with a ticket, a time and the right group",
+        description="Writes a ValidatingAdmissionPolicy and its binding (Kubernetes 1.30, nothing to install). "
+        "Whoever sets admission.stackrox.io/break-glass then has to name a ticket and, in kube-noob.com/"
+        "break-glass-until, a time that is at most --hours ahead. When it is over, the workload can only be changed "
+        "without the annotation, and then RHACS is asked again. Applies nothing. Example: kube-noob rhacs break-glass "
+        "--ticket '^(INC|CHG)-[0-9]+$' --hours 8 --group sre -o break-glass.yaml",
+    )
+    rhg.add_argument("--ticket", required=True, metavar="PATTERN", help="a pattern that the annotation has to match")
+    rhg.add_argument("--hours", type=int, default=8, help="how long it may last (8)")
+    rhg.add_argument("--group", action="append", default=[], help="who may set it; repeat (default: whoever may change "
+                     "the workload)")  # fmt: skip
+    rhg.add_argument("--action", choices=["Deny", "Warn", "Audit"], default="Deny", help="what the binding does (Deny)")
+    rhg.add_argument("-o", "--output", default=None, help="the file to write (default: standard output)")
     rhp = rh_sub.add_parser(
         "report",
         help="One page to send around and tables to work through: policies, break-glass, images by layer, secrets",
@@ -6068,8 +6218,9 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
         "kept in --state) and tells of what is new, asks RHACS's policies and kube-noob's own rules, keeps the lines "
         "of an incident before the pod is gone (--keep), and says when a log is silent, was cut or was not watched. "
         "It kills nothing. --manifest prints what runs it on each node, where each reads one log: put the two together "
-        "with posture investigate. Exit codes when it ends: 0 nothing, 1 an "
-        "incident, 5 not determined. Example: kube-noob posture lookout --events /var/run/cilium/tetragon/tetragon.log "
+        "with posture investigate. --alertmanager sends what is told to people. Exit codes when it ends: 0 nothing, "
+        "1 an incident, 5 not determined. Example: kube-noob posture lookout "
+        "--events /var/run/cilium/tetragon/tetragon.log "
         "--state state.json --keep evidence/",
     )
     plo.add_argument("--events", default=None, metavar="FILE", help="Tetragon's export on this node, or '-'")
@@ -6083,6 +6234,14 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
     plo.add_argument("--silence", type=int, default=300, metavar="SECONDS", help="tell of a log that is silent so long")
     plo.add_argument("--manifest", action="store_true", help="print the DaemonSets that run this, and do nothing else")
     plo.add_argument("--image", default="ghcr.io/kube-noob/kube-noob:latest", help="the image in --manifest")
+    plo.add_argument("--alertmanager", default=None, metavar="URL", help="send what is told to this Alertmanager, such "
+                     "as http://alertmanager.monitoring.svc:9093 (default: send nothing)")  # fmt: skip
+    plo.add_argument("--alertmanager-token", default=None, metavar="FILE", help="a file with its bearer token")
+    plo.add_argument(
+        "--alertmanager-ca", default=None, metavar="FILE", help="a PEM file with the CA of its certificate"
+    )
+    plo.add_argument("--alert-label", action="append", default=[], metavar="NAME=VALUE",
+                     help="a label on each alert, such as cluster=prod; repeat")  # fmt: skip
     piv = posub.add_parser(
         "investigate",
         help="What happened in a pod, from logs that were kept: who came in, what ran, what the token did",
@@ -8209,6 +8368,8 @@ def _dispatch(a: argparse.Namespace, s: Settings) -> int:
         return _receipt_cmd(a, s, fmt)
     if a.cmd == "compliance":
         return _compliance_cmd(a, fmt)
+    if a.cmd == "credentials":
+        return _credentials(a, fmt)
     if a.cmd == "findings":
         return _findings(a, fmt)
     if a.cmd == "exceptions":
@@ -12174,24 +12335,49 @@ def _lookout_engine(a: argparse.Namespace, say: Any, learn: Any) -> Any:
 
 def _posture_lookout(a: argparse.Namespace) -> int:
     """`kube-noob posture lookout` (G703)."""
+    import threading
     from datetime import UTC, datetime, timedelta
 
-    from kube_noob import follow, lookout
+    from kube_noob import follow, lookout, pager
     from kube_noob.yamlio import dump_documents
 
     if not (a.events or a.audit_log):
         raise ConfigError("give a log: Tetragon's export (--events), the API server's audit log (--audit-log), or both")
+    if not a.alertmanager and (a.alertmanager_token or a.alertmanager_ca or a.alert_label):
+        raise ConfigError("--alertmanager says where to, and the others are for it")
+    more = pager.labels(a.alert_label)
+    if a.alertmanager:
+        pager.address(a.alertmanager)
     if a.manifest:
-        _write_document(dump_documents(lookout.manifests(a.image, a.events or "", a.audit_log or "")))
+        if a.alertmanager_token or a.alertmanager_ca:
+            raise ConfigError("--manifest writes no token and no CA into the cluster: print it without them, and add "
+                              "both with the volumes they come from")  # fmt: skip
+        sends = [a.alertmanager, *(f"{k}={v}" for k, v in more.items())] if a.alertmanager else []
+        _write_document(dump_documents(lookout.manifests(a.image, a.events or "", a.audit_log or "", pager=sends)))
         return 0
     if not 0 <= a.learn <= 10_000 or not 0 <= a.silence <= 86_400:
         raise ConfigError("--learn is a number of hours, and --silence one of seconds")
     if a.events == a.audit_log == "-":
         raise ConfigError("only one input can come from stdin")
 
+    one = threading.Lock()  # a line of the delivery does not get into one of an incident
+
+    def write(x: dict[str, Any]) -> None:
+        with one:
+            _write_document((json_document(x) if a.format == "json" else lookout.said(x)) + "\n")
+            sys.stdout.flush()
+
+    out: pager.Pager | None = None
+    if a.alertmanager:
+        board = pager.Board(more, "+".join(n for n, v in (("events", a.events), ("audit", a.audit_log)) if v))
+        token, ca = (Path(x) if x else None for x in (a.alertmanager_token, a.alertmanager_ca))
+        out = pager.Pager(a.alertmanager, board, lambda t: write({"kind": "delivery", "what": t}),
+                            token=token, ca=ca)  # fmt: skip
+
     def say(x: dict[str, Any]) -> None:
-        _write_document((json_document(x) if a.format == "json" else lookout.said(x)) + "\n")
-        sys.stdout.flush()
+        write(x)
+        if out is not None:
+            out.take(x)
 
     try:
         engine = _lookout_engine(a, say, timedelta(hours=a.learn))
@@ -12204,7 +12390,11 @@ def _posture_lookout(a: argparse.Namespace) -> int:
         say({"kind": "begin", "logs": ", ".join(logs.values()), "rules": len(engine.rules),
              "policies": len(engine.policies), "usual": len(engine.usual.held) - learning,
              "learning": learning})  # fmt: skip
-        return lookout.run(engine, sources, ending, silence=a.silence, state=Path(a.state) if a.state else None)
+        if out is not None:
+            board.goes_on = lambda: {i.id for i in list(engine.open.values())}
+            out.start()
+        code = lookout.run(engine, sources, ending, silence=a.silence, state=Path(a.state) if a.state else None)
+        return code if out is None or out.stop() else code or 5
     except (lookout.WatchError, OSError) as exc:
         raise ConfigError(str(exc)) from exc
 

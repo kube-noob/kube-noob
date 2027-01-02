@@ -13,6 +13,9 @@
 * ``Purpose.RHACS``   - RHACS Central's policy API. Requires ``rhacs.enabled``; GET only, https only, to the configured
                         endpoint's host and port only, no redirects. Under the offline lock only a loopback or
                         in-cluster ``*.svc`` Central, with no proxy from the environment.
+* ``Purpose.ALERTS``  - the one Alertmanager that the operator named on the command line of ``posture lookout``. POST
+                        only, to that address and path only, no redirects. https, or plain http to loopback or an
+                        in-cluster ``*.svc`` host, which is also all that the offline lock lets through.
 
 No other module may construct an ``httpx`` client directly, except the in-cluster API client in
 ``kube_noob.debug.backends`` (ServiceAccount token, cluster CA, no redirects, no proxy), which is used only when cluster
@@ -23,6 +26,7 @@ from __future__ import annotations
 
 import enum
 import ssl
+from pathlib import Path
 from urllib.parse import urlsplit
 
 import httpx
@@ -40,6 +44,7 @@ class Purpose(enum.Enum):
     LLM = "llm"
     RHACS = "rhacs"
     CI = "ci"
+    ALERTS = "alerts"
 
 
 def host_allowed(host: str, allowed: list[str]) -> bool:
@@ -55,6 +60,8 @@ def http_client(
     timeout: float | None = None,
     extra_headers: dict[str, str] | None = None,
     transport: httpx.BaseTransport | None = None,
+    endpoint: str = "",
+    ca_file: Path | None = None,
 ) -> httpx.Client:
     if settings.offline and purpose in (Purpose.WEB, Purpose.SOURCES):
         raise WebDisabledError(
@@ -139,9 +146,34 @@ def http_client(
 
         hooks["request"].append(_api_only)
 
+    if purpose is Purpose.ALERTS:
+        local = is_local_url(endpoint)
+        if not endpoint or (settings.offline and not local):
+            raise WebDisabledError(
+                "alerts",
+                "Alerts are sent only to the address that you name, and under the offline lock only to a loopback or "
+                "in-cluster (*.svc) Alertmanager.",
+            )
+        if ca_file is not None:
+            try:
+                verify = ssl.create_default_context(cafile=str(ca_file))
+            except (OSError, ssl.SSLError) as exc:
+                raise ConfigError(f"{ca_file} is not a readable PEM bundle: {exc}") from exc
+        there = httpx.URL(endpoint)
+
+        def _named_only(request: httpx.Request) -> None:
+            if request.method != "POST":
+                raise WebDisabledError("alerts", f"Alerts are sent and nothing is read: {request.method} is not POST.")
+            if request.url != there or not (request.url.scheme == "https" or local):
+                raise DomainNotAllowedError(f"{request.url.host} (only the Alertmanager you named is allowed)")
+
+        hooks["request"].append(_named_only)
+
     locked_llm = settings.offline and purpose is Purpose.LLM
-    no_redirects = locked_llm or purpose in (Purpose.RHACS, Purpose.CI)
+    no_redirects = locked_llm or purpose in (Purpose.RHACS, Purpose.CI, Purpose.ALERTS)
     no_env_proxy = settings.offline and purpose in (Purpose.LLM, Purpose.RHACS, Purpose.CI)
+    # A Service is not reached through a proxy, and a proxy has no business with who was attacked.
+    no_env_proxy = no_env_proxy or (purpose is Purpose.ALERTS and is_local_url(endpoint))
     if locked_llm:
 
         def _local_only(request: httpx.Request) -> None:

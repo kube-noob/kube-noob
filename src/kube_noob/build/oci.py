@@ -53,8 +53,16 @@ class ImageScan:
     hits: list[dict[str, Any]] = field(default_factory=list)
     config_hits: list[dict[str, Any]] = field(default_factory=list)
     not_read: list[str] = field(default_factory=list)
+    #: Files that were looked at in part, or not because of their size. Who asks for every credential has to know
+    cut: list[str] = field(default_factory=list)
     files: int = 0
     scanned_bytes: int = 0
+    #: Where a credential is -> what is the same for the same value in this run. For `credentials`, and never shown
+    same: dict[tuple[str, int, int, str], str] = field(default_factory=dict, repr=False)
+
+    def keep(self, hit: secrets.Hit) -> None:
+        self.config_hits.append(hit.as_dict())
+        self.same[hit.where, 0, hit.line or 0, hit.kind] = hit.same
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -228,15 +236,15 @@ def scan(layout: Path, platform: str | None = None) -> ImageScan:
     for e in env:
         name, _, value = e.partition("=")
         for hit in secrets.scan_text(f"{name}={value}", f"config Env {name}"):
-            out.config_hits.append(hit.as_dict())
+            out.keep(hit)
     for k, v in labels.items():
         for hit in secrets.scan_text(f"{k}={v}", f"config Labels {k}"):
-            out.config_hits.append(hit.as_dict())
+            out.keep(hit)
     history = [h for h in config.get("history") or [] if isinstance(h, dict)]
     for n, h in enumerate(history[:500], 1):
         created = str(h.get("created_by") or "")[:20_000]
         for hit in secrets.scan_text(created, f"history #{n}"):
-            out.config_hits.append(hit.as_dict())
+            out.keep(hit)
 
     layers = [x for x in manifest.get("layers") or [] if isinstance(x, dict)]
     out.not_read += sorted({why for x in layers for why in _odd(x, "descriptor")})
@@ -268,6 +276,16 @@ def scan(layout: Path, platform: str | None = None) -> ImageScan:
     out.hits.sort(key=lambda h: (h["layer"], h["where"]))
     out.scanned_bytes = MAX_SCANNED - scanned[0]
     return out
+
+
+def _settings(name: str, size: int) -> bool:
+    """A small file without an ending and not where programs are: `/app/settings` is often one of settings."""
+    top, _, _ = name.partition("/")
+    return "." not in name.rpartition("/")[2] and 0 < size <= 65_536 and top not in _PROGRAMS
+
+
+#: Folders of an image where a file without an ending is a program, or belongs to a package
+_PROGRAMS = {"bin", "sbin", "lib", "lib64", "usr", "proc", "sys", "dev", "boot", "var"}
 
 
 def _scan_layer(
@@ -307,7 +325,9 @@ def _scan_layer(
                     continue
                 out.files += 1
                 kind = secrets.name_kind(name)
-                texty = kind is not None or bool(_TEXT_SUFFIX.search(name))
+                texty = kind is not None or bool(_TEXT_SUFFIX.search(name)) or _settings(name, member.size)
+                if texty and (member.size > MAX_FILE_READ or scanned[0] <= 0):
+                    out.cut.append(f"layer {li}: /{name}, after its first {MAX_FILE_READ:,} bytes")
                 if not texty or member.size > 16 * MAX_FILE_READ or scanned[0] <= 0:
                     if kind:
                         found.setdefault(name, []).append(
@@ -319,16 +339,21 @@ def _scan_layer(
                     continue
                 data = f.read(min(MAX_FILE_READ, scanned[0]))
                 scanned[0] -= len(data)
+                if data[:2] in (b"\xff\xfe", b"\xfe\xff"):  # as Windows writes text
+                    data = data.decode("utf-16", "replace").encode()
                 if b"\x00" in data[:8192]:
                     if kind:
                         found.setdefault(name, []).append(
                             {"kind": kind, "where": f"/{name}", "layer": li, "preview": "****"}
                         )
                     continue
-                hits = secrets.scan_text(data.decode("utf-8", "replace"), f"/{name}", assignments=True, limit=5)
+                hits = secrets.scan_text(data.decode("utf-8", "replace"), f"/{name}", assignments=True, limit=51)
+                if len(hits) > 50:
+                    out.cut.append(f"layer {li}: /{name}, after 50 credentials")
                 if hits:
-                    for h in hits:
+                    for h in hits[:50]:
                         found.setdefault(name, []).append({**h.as_dict(), "layer": li})
+                        out.same[h.where, li, h.line or 0, h.kind] = h.same
                 elif kind:
                     found.setdefault(name, []).append(
                         {"kind": kind, "where": f"/{name}", "layer": li, "preview": "****"}

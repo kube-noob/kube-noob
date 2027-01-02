@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- **`kube-noob credentials rotate` says who still has the old value of a Secret, and whether you can revoke it (G739).**
+  Changing a Secret breaks nothing; revoking the old value does, when a program that started before still has it. It
+  holds the start of each container against the time of the change, knows that variables and `subPath` mounts never
+  refresh, and gives the restarts in order. Values are never read. `--before` gives the same as a plan.
+- **`kube-noob credentials list` makes one list of every credential that lies open (G740).** It looks in manifests,
+  `.env` files and everything else below a folder, in every layer and the configuration of an image, and in what Trivy
+  found. One password in three places is one entry with three places, and no value is shown or kept.
+- **`kube-noob posture lookout --alertmanager` sends what it finds to people (G741).** An incident, a log that went
+  silent and the word that somebody still watches are alerts in your Alertmanager, which knows who is on call. It is off
+  until you name the address. What could not be delivered is in the log and is tried again.
+- **`kube-noob rhacs break-glass` makes break-glass end by itself (G742).** RHACS lets a workload past every policy for
+  as long as an annotation is there, whatever it says. This writes an admission policy that wants a ticket, an end and
+  the right group, and when it is over the workload can only be changed without the annotation. `rhacs bypasses` tells
+  which ones are over.
+- **Passwords in images and Containerfiles are found in more spellings (G740).** `"Password": "…"` in JSON, `DB_PASS`,
+  `MYSQL_PWD`, and a second one in the same line were missed. `max_tokens`, `tokenizer` and `secretName` no longer
+  count as passwords.
 - **[examples/nightly](examples/nightly) scans your images each night and tells you what changed (G738).** It is one
   script for cron or any pipeline, and a workflow that opens an issue, which GitHub mails to whoever watches. It needs no
   Docker and no cluster, keeps one file, and tells of a hole once. What it could not look at is told too.

@@ -1316,6 +1316,22 @@ Each vulnerability and secret stands at the build step that brought it, marked a
 to do about it. It reads RHACS's own report of an image too (`roxctl image scan -o json`). Without `--base` the end of
 the base image is guessed as Trivy guesses it, and the report says so. Build arguments in a step are never printed.
 
+### Let break-glass end by itself, and only with a ticket
+
+```bash
+kube-noob rhacs break-glass --ticket '^(INC|CHG)-[0-9]+$' --hours 8 --group sre -o break-glass.yaml
+kubectl apply --dry-run=server -f break-glass.yaml
+kubectl annotate deployment/web -n shop admission.stackrox.io/break-glass=INC-4711 kube-noob.com/break-glass-until=2027-01-02T18:00:00Z
+```
+
+RHACS lets a workload past every policy as long as the annotation is there, and nobody takes it away. This writes an
+admission policy of Kubernetes itself (1.30 and later), with nothing to install. It wants a ticket, an end that is at
+most `--hours` ahead, and one of the groups. Others may work on the workload while it lasts and cannot make it longer.
+
+When it is over, every change of the workload is refused until the annotation is gone, and then RHACS is asked again.
+What runs goes on running, and scaling, the controllers and a deletion are not held up. Begin with `--action Warn` to
+see who would be stopped. In Git, give the end beside the annotation, so that Argo CD or Flux stops at the same time.
+
 ### One report to send around, and tables to work through
 
 ```bash
@@ -1325,6 +1341,48 @@ kube-noob rhacs report -f export.yaml -r app.json --base base.json --audit-log a
 One HTML page that loads nothing: what is wrong in one sentence, what to do first and who does it, then the evidence.
 It works on a phone, in the dark and on paper. `--csv` writes a table for each kind (policies, break-glass,
 vulnerabilities, secrets, what was not checked) with one row for each finding.
+
+### May I revoke the old password yet?
+
+```bash
+kubectl get deploy,sts,ds,rs,cronjob,job,pod,sa,ingress -n shop -o yaml > shop.yaml
+kubectl get secret db -n shop --show-managed-fields -o json > db.json
+kube-noob credentials rotate shop/db -f shop.yaml -f db.json
+```
+
+Changing a Secret breaks nothing. The outage comes later, when the old password is revoked and a program that started
+before the change still has it. The answer is **no** with the pods that have the old one, **yes** as far as the cluster
+shows, or **not determined** with what is missing, and then the commands in the order to run them. The exit code is 1, 0 or 5, so a pipeline can wait
+for it.
+
+- A variable, `envFrom` and a file mounted with `subPath` are what they were when the container started. Only a start
+  after the change gives them the new value.
+- A file in a mounted folder is new within two minutes. Whether the program reads it again only its people know: say
+  `--rereads deployment/web` when it does.
+- It says yes only when all pods are in the files that the controllers say there are, and when the files were written
+  after the change. Export again after each restart.
+- Other objects that name the Secret, such as a PersistentVolume, a ServiceMonitor or an operator's own kind, are asked
+  about. `--rereads persistentvolume/share` is the answer. Add their kinds to the export, and `secretproviderclass` when
+  you have the secrets-store driver.
+- `db.json` has the values in it. They are not read, and you can leave them out: only `metadata` is needed, or give the
+  time yourself with `--changed 2027-01-02T10:00:00Z` and no Secret at all.
+- Before you change it, `--before` says who has it, what has to be restarted and which workload would not start because
+  the key it wants is not there.
+- A Secret that is made by External Secrets, cert-manager, Vault or Sealed Secrets is changed at its source, and the
+  answer says so.
+
+### Where do passwords lie open?
+
+```bash
+skopeo copy docker://registry.example.com/shop/web:1.4 docker-archive:web.tar:web:1.4
+trivy image -f json --scanners vuln,secret -o api.json registry.example.com/shop/api:2.0
+kube-noob credentials list -f k8s/ --image web.tar -r api.json
+```
+
+One list over manifests, `.env` files and everything else below a folder, the layers and the configuration of images,
+and what Trivy found. What was edited away and is still in the last-applied annotation is in it too. A
+password that is in a ConfigMap, a variable and a layer is one entry with three places, since it is one thing to change.
+No value is shown. `--accept CR-2f2a3e5b9c` takes one place off the count, and it stays in the list.
 
 ### What is new, what was fixed, and what came back, over all scanners?
 
@@ -2670,8 +2728,15 @@ kube-noob posture lookout --events /var/run/cilium/tetragon/tetragon.log --audit
 - For `--learn` hours (24) it learns what each container runs. After that a program that never ran there is told. What
   ran in an incident is not learned. `--accept shop/web/web=/bin/sh` says that a program is as it should be.
 - "SILENT", "LOST" and "NOT WATCHED" say that nothing is known of that time. That is no quiet night.
+- `--alertmanager http://alertmanager.monitoring.svc:9093 --alert-label cluster=prod` sends what it tells to your
+  Alertmanager. `KubeNoobIncident` has severity `critical` or `warning` and the command to go on with. `KubeNoobBlind`
+  says that a log is silent or was cut. `KubeNoobWatching` always fires: route it to a service that calls you when it
+  stops, such as a dead man's switch, since a watcher that is gone tells nothing. With a token or a CA of its own, give
+  `--alertmanager-token` and `--alertmanager-ca`. Without the option nothing is sent anywhere. Kube-prometheus
+  ships a NetworkPolicy for its Alertmanager: let the namespace `kube-noob` in there.
 - `kube-noob posture lookout --events ... --audit-log ... --manifest > lookout.yaml` prints two DaemonSets, one for each
-  node and one for the control plane. They read one log each, hold no token and can reach nothing. Your log collector
+  node and one for the control plane. They read one log each, hold no token and can reach nothing, or only the
+  Alertmanager when you name one. Your log collector
   takes what they print. Each sees one log: the one on the nodes does not know who came in, and the one on the control
   plane tells of a pod's token that does what it never did. `posture investigate` puts both together.
 

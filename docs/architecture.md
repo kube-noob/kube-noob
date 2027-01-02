@@ -253,12 +253,20 @@ predicate, so a gap can neither hide in a format nor read as a pass (G272, seven
 - `rhacs bypasses`, `rhacs report` and `vuln layers` (CLI) read files only. `kube_noob.rhacs_bypass` follows the
   break-glass annotation, `kube_noob.vuln.layers` puts what a scanner found at the build step that brought it, and
   `kube_noob.rhacs_report` writes both and the policies as one HTML page and as CSV files.
+- `rhacs break-glass` (CLI) writes an admission policy and applies nothing. `kube_noob.breakglass` reads the time from
+  what the API server writes into the object. Trust boundary: whoever may change the policy or its binding, and whoever
+  forges `managedFields` in a change that only takes fields away, which the audit log shows.
 - `plan 'helm upgrade …'` (CLI): `kube_noob.releases` takes the two manifests that Helm gives, puts the old one in the
   place of what `kubectl apply` keeps, and hands the rest to `kube_noob.edits`. It runs no chart and reads no Secret.
 - `findings` (CLI) reads reports of other tools and keeps one file. `kube_noob.findings_read` turns a report into looks
   (what a tool saw, where, when, and whether its silence means anything), `kube_noob.findings` holds them to the file
   and decides, and `kube_noob.findings_page` writes the page and the table. Trust boundary: whoever wrote the reports
   and the file; a report that says it was made tomorrow is refused, since each later one would be older than it.
+- `credentials rotate` and `credentials list` (CLI) read files only. `kube_noob.rotation` holds the start of each
+  container against the time a Secret was changed; of the Secret it keeps the names of its keys and the times.
+  `kube_noob.credentials` gathers what `kube_noob.build.secrets` finds in objects and images, and what `vuln.layers`
+  reads from a scanner's report. Trust boundary: whoever wrote the objects, the image or the report; no value of a
+  credential reaches an answer.
 - `vuln scan` and `vuln db` (CLI) read files only and run nothing of the image. `kube_noob.build.lang` finds the packages
   of a language in the image's files, `kube_noob.vuln.osv` keeps advisories in one SQLite file, and `kube_noob.vuln.scan`
   holds one to the other. Trust boundary: whoever built the image, whose files are bounded in size and depth, and whoever
@@ -267,7 +275,8 @@ predicate, so a gap can neither hide in a format nor read as a pass (G272, seven
   writes the answers down, and the policy in the API server only looks them up, by digest. Trust boundary: whoever may
   change the ConfigMap or the policy in the cluster.
 - `posture lookout` and `posture investigate` (CLI) share one engine, `kube_noob.lookout`, that reads Tetragon's export
-  and the audit log and calls nothing. Trust boundary: whoever can write into a pod chooses the names and arguments of
+  and the audit log and calls nothing. With `--alertmanager`, `kube_noob.pager` sends what it tells to that one address
+  through `net.Purpose.ALERTS` (POST to one path, no redirects, http only to loopback or a Service). Trust boundary: whoever can write into a pod chooses the names and arguments of
   his programs, and what a client says of itself in a request is not believed. `kube_noob.follow` reads the files.
 - `posture packets` (CLI) reads captures as a stream, with a bound on each packet and on the connections it remembers. Trust
   boundary: every byte is a stranger's, and what is secret in them is never put into the answer. `posture threads` (CLI)

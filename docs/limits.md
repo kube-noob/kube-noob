@@ -278,6 +278,15 @@ name the field; it will not print the credential.
 `kube-noob plan` and `vuln patch` look whether a Secret that a template names is there, in files you exported and never in
 a cluster. They keep the names of Secrets and of their keys, and no value.
 
+`kube-noob credentials rotate` does the same and keeps the times of a Secret too. It cannot see a program that asks the
+API for the Secret and is not told its name in a manifest, a program that took the value from another program, or a copy outside of the cluster. It does
+not know whether a program reads a mounted file again: it asks, and you answer with `--rereads`.
+`kube-noob credentials list` says that a file holds the values of a Secret and does not look at them, so the same
+password in a Secret and in a ConfigMap is two entries. It knows a password by the name of its setting or by its shape.
+One that stands alone in a text, such as in a note, is not found. In source code a password is found where it stands in
+quotes behind a name that says so. A chart is read as text until `helm template` has made manifests of it, and a packed
+one is named and not opened.
+
 ## What `plan` and `vuln patch` cannot say of new pods
 
 They say when a new pod cannot start for want of a node or of something it names. That it starts is not said:
