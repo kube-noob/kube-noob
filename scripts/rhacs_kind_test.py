@@ -320,9 +320,11 @@ def kernel(home: Path) -> list[str]:
         ("files", about, "UNLINK", "/root/a/moved"), ("files", about, "OPEN", "/node/passwd"),
         ("Linux User Add Execution", about, "", ""),
     }  # fmt: skip
+    # The policy spares one workload of that namespace, and this is another: the kernel let it run, and it is told
+    want.add(("Linux User Add Execution", f"Deployment/box in {SPARED}", "", ""))
     problems += [f"`rhacs runtime` does not tell of {x}" for x in sorted(want - seen)]
     problems += [
-        f"`rhacs runtime` tells of {x}" for x in sorted(seen) if x[1] != about or x[0].startswith("Linux Group")
+        f"`rhacs runtime` tells of {x}" for x in sorted(seen - want) if x[1] != about or x[0].startswith("Linux Group")
     ]
     if problems:
         print("\n".join(x for x in lines if '"process_kprobe"' in x)[:60_000], flush=True)

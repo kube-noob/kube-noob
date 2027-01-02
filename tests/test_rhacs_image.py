@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 
-from kube_noob import cli, doublestar, rhacs_image, rhacs_run
+from kube_noob import cli, doublestar, rhacs_enforce, rhacs_image, rhacs_run
 from kube_noob import rhacs_engine as eng
 from tests.test_rhacs_run import policy, workload
 
@@ -228,6 +228,19 @@ def test_a_signature_is_only_known_from_central() -> None:
     assert word(p, central(signatureVerificationData=bad)) == "violated"
 
 
+def test_a_signed_image_passes_in_a_build_and_is_not_kept_out_by_its_digest() -> None:
+    who = "io.stackrox.signatureintegration." + "-".join("a" * n for n in (8, 4, 4, 4, 12))
+    name = "docker.io/library/nginx:1.27"
+    signed = {"results": [{"verifierId": who, "status": "VERIFIED", "verifiedImageReferences": [name]}]}
+    for data, violated in ((signed, 0), ({"results": []}, 1)):
+        f = facts(central(signatureVerificationData=data))
+        held = rhacs_run.read_policies([policy("p", {"Image Signature Verified By": who}, stage="BUILD")])
+        assert rhacs_run.images(held, [f], NOW)["summary"]["violated"] == violated
+        raw = policy("p", {"Image Signature Verified By": who}, stage="DEPLOY")
+        done, left = rhacs_enforce.compile_all([eng.read_policy(raw)], facts=[f])
+        assert (len(done), "none of the images" in str(left)) == ((1, False) if violated else (0, True))
+
+
 def test_a_hole_that_central_deferred_is_none_for_its_policies() -> None:
     def central(**vuln: Any) -> Obj:
         return {
@@ -253,6 +266,16 @@ def test_a_hole_that_central_deferred_is_none_for_its_policies() -> None:
 
     assert word(FIXABLE, central()) == "violated"
     assert word(FIXABLE, central(state="DEFERRED")) == word(FIXABLE, central(suppressed=True)) == "passed"
+
+
+@pytest.mark.parametrize("aside", [{"state": "DEFERRED"}, {"suppressed": True}])
+def test_the_days_of_a_hole_are_counted_also_when_it_was_put_aside(aside: Obj) -> None:
+    """StackRox's engine says so (``ForDays`` has no ``wrapForVulnMgmt``), whatever one would expect."""
+    old = central({"cve": "CVE-2026-1", "cvss": 9.8, "publishedOn": "2026-01-01T00:00:00Z", **aside})
+    days = policy("p", {"Days Since CVE Was Published": "30"}, stage="DEPLOY")
+    assert word(days, old) == "violated"
+    both = policy("p", {"Days Since CVE Was Published": "30", "CVSS": ">= 7"}, stage="DEPLOY")
+    assert word(both, old) == "passed"
 
 
 def test_grype_gives_epss_known_exploits_and_the_configuration() -> None:

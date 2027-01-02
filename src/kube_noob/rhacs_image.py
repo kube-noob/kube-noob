@@ -475,11 +475,15 @@ def _full(image: Mapping[str, Any]) -> tuple[str, str, str, str]:
     return n["Registry"], n["Remote"], n["Tag"], image["Id"]
 
 
-def of(facts: Facts, named: Obj) -> Obj:
-    """The image of a container that is given by this name."""
+def of(facts: Facts, named: Obj, *, any_name: bool = False) -> Obj:
+    """The image of a container that is given by this name.
+
+    A signature is for a name. ``any_name`` is for who knows the image by its digest alone: what is signed under one
+    name is the same under another."""
     image = facts.image
     if facts.signed is not None:
-        mine = [who for who, names in facts.signed if _full(named) in [_full(obj.image(n)) for n in names]]
+        mine = [who for who, names in facts.signed if (any_name and names)
+                or _full(named) in [_full(obj.image(n)) for n in names]]  # fmt: skip
         image = {**image, "SignatureVerificationData": {"ImageSignatureVerified": {"VerifierIDs": mine}}}
     return {**named, **image}
 

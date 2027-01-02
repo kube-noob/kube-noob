@@ -853,8 +853,10 @@ def compare_images(case_number, case, res, cnt, bad, now):
             if a != "none":
                 held = {**by[e["Deployment"]].held, "FileAccess": touched(e)}
                 rows.append(("file", a, eng.decide(q, held, complete=True, kind=eng.FILE).word))
-        for kind, a, m in rows:
-            cnt[f"{kind} {a}/{m}"] += 1
+        for kind, said, m in rows:
+            # It matched, and then StackRox could not put it into words: no alert, and no answer of its engine either
+            a = "yes" if said.startswith("error: violation printer") else said
+            cnt[f"{kind} {said[:30]}/{m}"] += 1
             if m not in (a, "undetermined"):
                 bad.append((kind, case_number, a, m, (p, case["Images"] if kind != "file" else case["Events"])))
 
@@ -1072,8 +1074,11 @@ def main() -> int:
     for k, v in sorted(cnt.items()):
         print(f"{v:8} {k}")
     print(f"{len(bad)} differ")
-    for b in bad[:4]:
-        print(*map(str, b[:4]), json.dumps(b[4])[:900])
+    seen = Counter()
+    for b in sorted(bad, key=lambda b: len(json.dumps(b[4]))):  # The smallest of each kind says the most
+        seen[b[0], str(b[2])[:40], str(b[3])[:40]] += 1
+        if seen[b[0], str(b[2])[:40], str(b[3])[:40]] <= 3:
+            print(*map(str, b[:4]), json.dumps(b[4])[:6000])
     return 1 if bad or not cnt else 0
 
 

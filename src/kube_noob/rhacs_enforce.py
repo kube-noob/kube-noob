@@ -446,7 +446,8 @@ def _scanned(s: eng.Section, facts: Sequence[rhacs_image.Facts], notes: list[str
     nobody = {"Registry": "", "Remote": "", "Tag": ""}
     for digest, name in rhacs_image.named(facts):  # Each as `rhacs check` has it, with every report that is about it
         f = rhacs_image.about(facts, digest, name)
-        held = rhacs_image.of(f, {"Id": digest or next(iter(sorted(f.digests)), ""), "Name": name or nobody})
+        held = rhacs_image.of(f, {"Id": "", "Name": name or nobody}, any_name=bool(digest))
+        held["Id"] = digest or next(iter(sorted(f.digests)), "")
         a = eng._ask(asked, {"Containers": [{"Name": "", "Image": held}]}, eng.PATHS, True, [])
         if a.word == eng.UNKNOWN:
             unsure.append(digest[:19] if digest and name is None else f.label)

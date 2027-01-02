@@ -214,8 +214,9 @@ class Criterion:
 def _image(how: str, label: str, valid: str = _TEXT, negate: bool = True, several: bool = True) -> Criterion:
     """A criterion that asks the image's metadata, its scan or its signature, which no manifest holds."""
     vuln = PATHS[label][0].startswith(_VULNS)
-    return Criterion(f"vuln {how}" if vuln else how, label, valid, _VULN if vuln else _IMAGE, negate=negate,
-                     several=several, image=True)  # fmt: skip
+    # A hole that was put aside is none, but for the criteria on days: StackRox builds those without that
+    how = f"vuln {how}" if vuln and how != "days" else how
+    return Criterion(how, label, valid, _VULN if vuln else _IMAGE, negate=negate, several=several, image=True)
 
 
 def _flag(label: str, context: tuple[str, ...] = (), negate: bool = False) -> Criterion:

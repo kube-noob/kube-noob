@@ -368,7 +368,7 @@ def images(ps: Policies, facts: Sequence[rhacs_image.Facts], now: dt.datetime | 
     count = {"violated": 0, "undetermined": 0, "passed": 0, "excluded": 0}
     for f in facts:
         name = f.names[0] if f.names else {"Registry": "", "Remote": "", "Tag": ""}
-        held = rhacs_image.of(f, {"Id": next(iter(sorted(f.digests)), ""), "Name": name})
+        held = {**rhacs_image.of(f, {"Id": "", "Name": name}), "Id": next(iter(sorted(f.digests)), "")}
         o = {"Containers": [{"Name": "", "Image": held}]}
         full = f"{name['Registry']}/{name['Remote']}" + (f":{name['Tag']}" if name["Tag"] else "")
         for p in asked:
