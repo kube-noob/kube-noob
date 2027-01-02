@@ -211,6 +211,8 @@ def _may(given: Any, box: Box) -> Iterator[tuple[str, str, str, str]]:
                 if what != "read" and ns == box.space:
                     raise _bad(f"{what} {r} in {ns}: that is where its box is, and it could open it")
                 yield ns, what, resource, group
+                if what == "change" and group == "apps" and resource in ("deployments", "replicasets", "statefulsets"):
+                    yield ns, what, f"{resource}/scale", group  # `kubectl scale` asks for this one
 
 
 def _reaches(given: Any) -> Iterator[Obj]:
@@ -438,7 +440,7 @@ def told(box: Box) -> list[str]:
     out = [f"{box.user} may, and nothing else:"]
     for ns in sorted({m[0] for m in box.may}):
         for what in _VERBS:
-            held = [f"{r}.{g}" if g else r for s, w, r, g in box.may if s == ns and w == what]
+            held = [f"{r}.{g}" if g else r for s, w, r, g in box.may if s == ns and w == what and "/scale" not in r]
             if held:
                 out.append(f"  {what} {', '.join(held)} in {ns}")
     if box.runs_pods:

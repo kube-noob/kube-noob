@@ -337,3 +337,8 @@ def test_the_example_makes_a_box(tmp_path: Path, capsys: pytest.CaptureFixture[s
     assert kinds[:2] == ["Namespace", "ServiceAccount"] and "ValidatingAdmissionPolicy" in kinds
     assert main(["agent-box", str(tmp_path / "e.yaml"), "-o", str(tmp_path / "b.yaml")]) == 0
     assert "kubectl create token fixer -n agent-fixer --duration=8h" in capsys.readouterr().out
+
+
+def test_an_agent_that_may_change_a_deployment_may_scale_it() -> None:
+    role = next(o for o in made(FIXER) if o["kind"] == "Role")
+    assert any("deployments/scale" in r["resources"] and "patch" in r["verbs"] for r in role["rules"])

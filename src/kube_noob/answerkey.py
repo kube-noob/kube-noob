@@ -94,8 +94,8 @@ def score(lines: Iterable[str], tapes: list[detections.Recording] | None = None,
     if unread:
         left.append(f"{unread} lines are no JSON object, or are beyond {MOST_ALERTS} alerts, and were not counted")
     if not alerts:
-        left.append("there is no alert in the files. Whether the tool read the recordings and told of nothing, or never "
-                    "read them, the files do not say")  # fmt: skip
+        left.append("there is no alert in the files. Whether the tool read the recordings and told of nothing, or never"
+                    " read them, the files do not say")  # fmt: skip
     verdict = "not-determined" if left else "missed" if missed else "all-seen"
     return {"command": "posture detections", "verdict": verdict, "recordedOn": {"kubernetes": index["kubernetes"],
             "date": index["recorded"]}, "alerts": alerts, "attacks": attacks, "seen": len(attacks) - len(missed),
