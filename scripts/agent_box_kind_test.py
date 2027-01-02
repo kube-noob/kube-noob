@@ -114,6 +114,10 @@ def main() -> int:
     (home / "fixer.yaml").write_text(FIXER)
     kubectl("apply", "-f", "-", stdin=SHOP)
     kubectl("rollout", "status", "deploy/web", "-n", "shop", "--timeout=120s")
+    pods = json.loads(kubectl("get", "pods", "-n", "shop", "-l", "app=web", "-o", "json"))["items"]
+    digest = next(
+        c["imageID"] for o in pods for c in o["status"]["containerStatuses"] if "@sha256:" in c.get("imageID", "")
+    )
     code, said = noob("agent-box", str(home / "fixer.yaml"), "-o", str(home / "box.yaml"))
     SAID["the command"] = said
     if code:
@@ -176,7 +180,6 @@ def main() -> int:
     tried("a Job as another account", "without its token", me, "create", "-f", "-",
           stdin=job(automountServiceAccountToken=False, serviceAccountName="web"))  # fmt: skip
     tried("the admin is not held by it", "", [], *patch({"containers": [{**web, "command": ["/pause"]}]}))
-    kubectl("rollout", "status", "deploy/web", "-n", "shop", "--timeout=120s")
 
     checked("the box as it is there", home, 0)
     kubectl("create", "clusterrolebinding", "late", "--clusterrole=view", "--serviceaccount=agent-fixer:fixer")
@@ -191,10 +194,6 @@ def main() -> int:
     kubectl("apply", "-f", str(home / "box.yaml"))
     checked("the box again", home, 0)
 
-    pods = json.loads(kubectl("get", "pods", "-n", "shop", "-l", "app=web", "-o", "json"))["items"]
-    digest = next(
-        c["imageID"] for o in pods for c in o["status"]["containerStatuses"] if "@sha256:" in c.get("imageID", "")
-    )
     (home / "fixer.yaml").write_text(
         f"name: watcher\nnamespace: agent-watcher\nruns: inside\nimage: {digest}\ncpu: 50m\nmemory: 64Mi\n"
         "may: [{in: shop, read: [pods]}]\nreaches: [{namespace: shop, pods: {app: web}, port: 8080}]\n"
