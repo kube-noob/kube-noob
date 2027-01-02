@@ -20,9 +20,10 @@ from dataclasses import dataclass, field
 from importlib import resources
 from typing import Any
 
-from kube_noob import rhacs, sanitize
+from kube_noob import image_gate, rhacs, rhacs_files, rhacs_flow, rhacs_image, sanitize
 from kube_noob import rhacs_engine as eng
 from kube_noob import rhacs_objects as obj
+from kube_noob.vuln import layers
 
 Obj = dict[str, Any]
 Owner = tuple[str, str, str]
@@ -175,10 +176,20 @@ def _blind(p: eng.Policy) -> list[str]:
 
 
 def _said(label: str, kind: str, value: Any) -> str:
+    if isinstance(value, eng.Unseen):
+        return value.said or "not known"
+    if label == "Process Arguments":
+        return "(in the command)"  # Which program they are of says what in them is a password
     if label == "Environment Variable" and isinstance(value, str):
         return "\t".join(value.split("\t")[:2]).replace("\t", " ")  # never what it holds
+    if label in ("Component And Version", "Dockerfile Line"):
+        # An instruction can hold a secret, which vuln.layers knows how to leave out
+        return layers.instruction(str(value).replace("\t", " "))[0][:200] if label == "Dockerfile Line" else str(
+            value).replace("\t", " ")[:200]  # fmt: skip
     if kind in eng.ENUMS and isinstance(value, int):
-        return eng.ENUMS[kind][value]
+        return eng.ENUMS[kind][value].removesuffix("_VULNERABILITY_SEVERITY")
+    if kind == "days" and isinstance(value, int | float):
+        return f"{int(value // 86400)} days ago"
     if isinstance(value, bool):
         return "true" if value else "false"
     if isinstance(value, float):
@@ -188,15 +199,30 @@ def _said(label: str, kind: str, value: Any) -> str:
     return str(value)[:200]
 
 
+#: Asked of each vulnerability by StackRox itself and not by the policy.
+_QUIET = frozenset({"CVE Snoozed", "Vulnerability State", "Image Scan"})
+
+
+def _weight(row: Mapping[str, Sequence[Any]]) -> tuple[Any, ...]:
+    """The worst vulnerability first."""
+    worst = max((v for v in row.get("Severity", []) if isinstance(v, int)), default=0)
+    score = max((v for v in row.get("CVSS", []) if isinstance(v, int | float)), default=0)
+    return -worst, -score, str(row.get("CVE"))
+
+
 def because(p: eng.Policy, a: eng.Answer) -> list[str]:
     """One line for each part of the object that matched."""
     out = []
-    for row in a.rows[:8]:
+    rows = sorted(a.rows, key=_weight) if any("CVE" in row for row in a.rows) else a.rows
+    if a.word != eng.YES:  # Which container it is about is no reason
+        rows = [row for row in rows if set(row) - {"Container Name", "Image Sha"}]
+    for held in rows[:8]:
+        row = {k: [v for v in values if v != ""] for k, values in held.items()}
         words = [f"{label}={'|'.join(_said(label, p.paths[label][1], v) for v in values[:4])}"
-                 for label, values in sorted(row.items()) if values]  # fmt: skip
+                 for label, values in sorted(row.items()) if values and label not in _QUIET]  # fmt: skip
         out.append(", ".join(words))
-    if len(a.rows) > 8:
-        out.append(f"and {len(a.rows) - 8} more")
+    if len(rows) > 8:
+        out.append(f"and {len(rows) - 8} more")
     return list(dict.fromkeys(x for x in out if x))
 
 
@@ -253,11 +279,39 @@ def _head(ps: Policies, asked: Sequence[eng.Policy]) -> Obj:
 # -- manifests ---------------------------------------------------------------------------------------------------------
 
 
+def _misses(p: eng.Policy, w: obj.Workload, older: Mapping[str, list[Obj]], complete: bool) -> Obj | None:
+    """A policy about the lines of an image's history that matches what was done and not how BuildKit writes it."""
+    if not any("Dockerfile Line" in s.image for s in p.sections):
+        return None
+    other = rhacs_image.with_older(w.held, older)
+    if other is None:
+        return None
+    a = eng.decide(p, other, complete=complete)
+    if a.word != eng.YES:
+        return None
+    return {"policy": p.name, "severity": _severity(p), "about": f"{w.kind}/{w.name} in {w.namespace}",
+            "matched": because(p, a),
+            "why": "BuildKit made the image and writes this line in another way than the policy expects"}  # fmt: skip
+
+
+def _joined(j: rhacs_image.Joined, facts: Sequence[rhacs_image.Facts]) -> Obj:
+    return {"used": j.used, "byTagAlone": j.by_tag, "withoutReport": j.without, "reportsOfOtherImages": j.idle,
+            "notes": list(dict.fromkeys([*(f"{f.label}: {n}" for f in facts for n in f.notes), *j.notes]))}  # fmt: skip
+
+
+_GRADED = ("how severe a vulnerability is, its score and its fix are the report's word: Central's own scanner can "
+           "grade one otherwise, or know one more")  # fmt: skip
+_FILTERED = "a report that was made with --severity or --ignore-unfixed holds fewer, and does not say so"
+
+
 def check(ps: Policies, objects: Sequence[Any], *, complete: bool = False, cluster: str = "", image: bool = True,
-          now: dt.datetime | None = None) -> Obj:  # fmt: skip
-    """The deploy-time policies on every workload. ``image`` False leaves out what only a scan of the image answers."""
+          facts: Sequence[rhacs_image.Facts] = (), now: dt.datetime | None = None) -> Obj:  # fmt: skip
+    """The deploy-time policies on every workload. ``image`` False leaves out what only a scan of the image answers,
+    and ``facts`` is what the reports say of the images."""
     now = now or dt.datetime.now(dt.UTC)
     world = obj.world(objects)
+    joined = rhacs_image.attach(world, facts) if facts else None
+    misses: list[Obj] = []
     asked = [p for p in ps.held if "DEPLOY" in p.stages]
     left = []
     if not image:
@@ -275,7 +329,10 @@ def check(ps: Policies, objects: Sequence[Any], *, complete: bool = False, clust
             if a is not None and a.word != eng.NO:
                 a, _ = _outside(p, at, a, now)
             if a is None or a.word == eng.NO:
-                count["passed"] += 1
+                missed = _misses(p, w, joined.older, complete) if joined and a is not None else None
+                if missed:
+                    misses.append(missed)
+                count["passed"] += not missed
                 continue
             row = _row(p, a, f"{w.kind}/{w.name} in {w.namespace}")
             count[row["result"]] += 1
@@ -285,16 +342,61 @@ def check(ps: Policies, objects: Sequence[Any], *, complete: bool = False, clust
     if not complete:
         limits.append("another object of the cluster can expose, connect or empower a workload: --complete says that "
                       "the files hold all there are")  # fmt: skip
+    if joined:
+        limits += [_GRADED, _FILTERED]
+        count["centralMisses"] = len(misses)
     return {
         "command": "rhacs check",
         "summary": {"workloads": len(world.workloads), "policies": len(asked), **count},
         "results": _sorted(rows),
         **_head(ps, asked),
+        **({"centralMisses": misses, "images": _joined(joined, facts)} if joined else {}),
         "notRead": [{"object": o, "why": why} for o, why in world.unread],
         "leftOut": {"disabled": len(ps.disabled), "needOnlyTheImage": left,
                     "otherStage": [p.name for p in ps.held if "DEPLOY" not in p.stages]},
         "notes": [f"{b} names a role that is not in the files" for b in world.dangling],
         "limits": limits,
+    }  # fmt: skip
+
+
+def images(ps: Policies, facts: Sequence[rhacs_image.Facts], now: dt.datetime | None = None) -> Obj:
+    """The build-time policies on each image by itself, as ``roxctl image check`` asks Central for them."""
+    now = now or dt.datetime.now(dt.UTC)
+    asked = [p for p in ps.held if "BUILD" in p.stages]
+    rows: list[Obj] = []
+    misses: list[Obj] = []
+    count = {"violated": 0, "undetermined": 0, "passed": 0, "excluded": 0}
+    for f in facts:
+        name = f.names[0] if f.names else {"Registry": "", "Remote": "", "Tag": ""}
+        held = rhacs_image.of(f, {"Id": next(iter(sorted(f.digests)), ""), "Name": name})
+        o = {"Containers": [{"Name": "", "Image": held}]}
+        full = f"{name['Registry']}/{name['Remote']}" + (f":{name['Tag']}" if name["Tag"] else "")
+        for p in asked:
+            if f.names and any(full.startswith(x) and not (until and until < now) for x, until in p.images):
+                count["excluded"] += 1
+                continue
+            a = eng.decide(p, o)
+            if a.word == eng.NO:
+                w = obj.Workload("Image", "", f.label, {}, {}, o)
+                missed = _misses(p, w, {rhacs_image._named(held): f.older} if f.older else {}, False)
+                if missed:
+                    misses.append({**missed, "about": f.label})
+                count["passed"] += not missed
+                continue
+            row = _row(p, a, f.label)
+            if "centralWould" in row:
+                stops = "FAIL_BUILD_ENFORCEMENT" in p.actions
+                row["centralWould"] = [_BLOCKS["FAIL_BUILD_ENFORCEMENT"] if stops else "only alert"]
+            count[row["result"]] += 1
+            rows.append(row)
+    return {
+        "command": "rhacs image",
+        "summary": {"images": len(facts), "policies": len(asked), **count, "centralMisses": len(misses)},
+        "results": _sorted(rows), **_head(ps, asked), "centralMisses": misses, "notRead": [],
+        "leftOut": {"disabled": len(ps.disabled), "otherStage": [p.name for p in ps.held if "BUILD" not in p.stages]},
+        "notes": [f"{f.label}: {n}" for f in facts for n in f.notes],
+        "limits": [_GRADED, _FILTERED,
+                   "a scope and an exclusion of a workload are about workloads: no build is held to them"],
     }  # fmt: skip
 
 
@@ -315,6 +417,8 @@ class _Process:
     owner: tuple[str, str]
     #: What of it the sensor cut or could not read
     cut: tuple[str, ...] = ()
+    #: When its container began
+    began: str = ""
 
 
 @dataclass
@@ -327,6 +431,14 @@ class Processes:
     outside: int = 0
     #: Those of a container whose pod the sensor did not know
     homeless: int = 0
+    #: What was done to which file by which process: how often, and when first and last
+    touches: dict[tuple[str, rhacs_files.Touch], tuple[int, str, str]] = field(default_factory=dict)
+    #: Events of a hook on files that name none
+    unread_files: int = 0
+    #: Events of a hook on files of which a policy of Tetragon kept the call from being made
+    stopped: int = 0
+    #: Events of a hook on files, those of a read among them
+    file_events: int = 0
 
 
 _FLAGS = {"truncArgs": "args", "errorArgs": "args", "truncFilename": "name", "errorFilename": "name"}
@@ -352,7 +464,7 @@ def _process(p: Obj) -> _Process:
         _text(p.get("start_time")), _text(_at(p, "pod", "namespace")), _text(_at(p, "pod", "name")),
         _text(_at(p, "pod", "container", "name")), number.rpartition("://")[2][:31],
         (_text(_at(p, "pod", "workload_kind")), _text(_at(p, "pod", "workload"))),
-        tuple(sorted({_FLAGS[f] for f in flags if f in _FLAGS})),
+        tuple(sorted({_FLAGS[f] for f in flags if f in _FLAGS})), _text(_at(p, "pod", "container", "start_time")),
     )  # fmt: skip
 
 
@@ -382,6 +494,7 @@ def read_processes(lines: Iterable[str]) -> Processes:
         if not isinstance(event, dict) or not isinstance(event.get("process"), dict):
             out.unread += "test" not in body
             continue
+        _touched(out, event, _text(body.get("time")))
         for x in (event.get("parent"), event["process"]):
             number = _text(_at(x, "exec_id"))
             if not isinstance(x, dict) or not number:
@@ -399,6 +512,26 @@ def read_processes(lines: Iterable[str]) -> Processes:
                 continue
             out.known[number] = made
     return out
+
+
+def _touched(out: Processes, event: Obj, at: str) -> None:
+    if not rhacs_files.hook_of(event):
+        return
+    out.file_events += 1
+    if event.get("action") == "KPROBE_ACTION_OVERRIDE":
+        out.stopped += 1  # The kernel answered with an error, and nothing was done to the file
+        return
+    done = rhacs_files.touch(event)
+    number = _text(_at(event, "process", "exec_id"))
+    if done is False or (done and not number):
+        out.unread_files += 1
+    elif isinstance(done, rhacs_files.Touch):
+        old = out.touches.get((number, done))
+        if old is None and len(out.touches) >= MAX_PROCESSES:
+            out.more += 1
+            return
+        n, first, last = old or (0, at, at)
+        out.touches[number, done] = (n + 1, min(first, at), max(last, at))
 
 
 def _runs_init(p: _Process) -> bool:
@@ -467,17 +600,17 @@ class _Tally:
     rows: dict[tuple[Any, ...], Obj] = field(default_factory=dict)
     more: int = 0
 
-    def add(self, row: Obj, when: str, **told: Any) -> None:
+    def add(self, row: Obj, when: str, *, count: int = 1, last: str = "", **told: Any) -> None:
         key = (row["policy"], row["about"], row["result"], row.get("section"), *map(str, told.values()))
         old = self.rows.get(key)
         if old is None:
             if len(self.rows) >= MAX_ROWS:
                 self.more += 1
                 return
-            self.rows[key] = {**row, **told, "count": 1, "first": when, "last": when}
+            self.rows[key] = {**row, **told, "count": count, "first": when, "last": last or when}
             return
-        old["count"] += 1
-        old["first"], old["last"] = min(old["first"], when), max(old["last"], when)
+        old["count"] += count
+        old["first"], old["last"] = min(old["first"], when), max(old["last"], last or when)
 
 
 @dataclass
@@ -497,6 +630,9 @@ class _Known:
             return self.world.place(w, self.cluster), w.held
         space = self.world.spaces.get(namespace)
         return eng.Place(kind, namespace, name or None, None, space, self.cluster), None
+
+    def owner(self, namespace: str, pod: str) -> tuple[str, str]:
+        return self.pods.get((namespace, pod), ("", ""))
 
 
 def _owners(objects: Sequence[Any]) -> dict[tuple[str, str], tuple[str, str]]:
@@ -524,12 +660,18 @@ def _owners(objects: Sequence[Any]) -> dict[tuple[str, str], tuple[str, str]]:
     return pods
 
 
-def _on_processes(ps: Sequence[eng.Policy], seen: Processes, learned: Processes | None, known: _Known,
-                  complete: bool, now: dt.datetime, tally: _Tally) -> int:  # fmt: skip
+def _baseline(learned: Processes | None, known: _Known) -> dict[tuple[Any, ...], set[str]]:
+    """What each container ran in the earlier export."""
     base: dict[tuple[Any, ...], set[str]] = {}
     for x in learned.known.values() if learned else ():
         if x.pod and x.binary:
             base.setdefault((x.namespace, _who(x, known), x.container), set()).add(x.binary)
+    return base
+
+
+def _on_processes(ps: Sequence[eng.Policy], seen: Processes, learned: Processes | None, known: _Known,
+                  complete: bool, now: dt.datetime, tally: _Tally) -> int:  # fmt: skip
+    base = _baseline(learned, known)
     asked = 0
     cache: dict[tuple[Any, ...], list[tuple[Obj, Obj]]] = {}
     for p in seen.known.values():
@@ -557,10 +699,8 @@ def _who(p: _Process, known: _Known) -> tuple[str, str]:
     return p.owner if all(p.owner) else known.pods.get((p.namespace, p.pod), ("", ""))
 
 
-def _one_process(ps: Sequence[eng.Policy], p: _Process, above: list[str], whole: bool, who: tuple[str, str],
-                 base: Mapping[tuple[Any, ...], set[str]] | None, known: _Known, complete: bool, now: dt.datetime
-                 ) -> list[tuple[Obj, Obj]]:  # fmt: skip
-    at, held = known.find(p.namespace, p.pod, who)
+def _lacks(p: _Process, whole: bool) -> dict[str, str]:
+    """What the sensor does not tell of a process, by the criterion that asks for it."""
     lacks: dict[str, str] = {}
     if "name" in p.cut or not p.binary:
         lacks["Process Name"] = lacks["Unexpected Process Executed"] = "the sensor could not read the program's path"
@@ -570,6 +710,32 @@ def _one_process(ps: Sequence[eng.Policy], p: _Process, above: list[str], whole:
         lacks["Process UID"] = "the event names no user"
     if not whole:
         lacks["Process Ancestor"] = "the events do not hold every process above this one"
+    return lacks
+
+
+def _ran(p: _Process) -> str:
+    """The command as it is shown: without a password that was given to it."""
+    return layers.masked(f"{p.binary} {p.args}".strip())[:300]
+
+
+def _signal(p: _Process, above: Sequence[str], words: str) -> Obj:
+    return {"Signal": {"Name": posixpath.basename(p.binary)[:15], "Args": words, "Uid": p.uid or 0,
+                       "LineageInfo": [{"ParentExecFilePath": x} for x in above]}}  # fmt: skip
+
+
+def _agreed(answers: Sequence[eng.Answer]) -> eng.Answer:
+    """One answer for each way to read the arguments, or none where they differ."""
+    if len({x.word for x in answers}) > 1:
+        return eng.Answer(eng.UNKNOWN, [], answers[0].section,
+                          ["Process Arguments: the sensor's quotes can be read in two ways"])  # fmt: skip
+    return answers[0]
+
+
+def _one_process(ps: Sequence[eng.Policy], p: _Process, above: list[str], whole: bool, who: tuple[str, str],
+                 base: Mapping[tuple[Any, ...], set[str]] | None, known: _Known, complete: bool, now: dt.datetime
+                 ) -> list[tuple[Obj, Obj]]:  # fmt: skip
+    at, held = known.find(p.namespace, p.pod, who)
+    lacks = _lacks(p, whole)
     odd = False
     if base is None:
         lacks["Unexpected Process Executed"] = "what the container used to run (--learned, an earlier export)"
@@ -593,23 +759,133 @@ def _one_process(ps: Sequence[eng.Policy], p: _Process, above: list[str], whole:
                 gone |= dict.fromkeys(_OF_EVENT, "whether this is an init container")
         answers = []
         for words in readings:
-            signal = {"Signal": {"Name": posixpath.basename(p.binary)[:15], "Args": words, "Uid": p.uid or 0,
-                                 "LineageInfo": [{"ParentExecFilePath": x} for x in above]},
-                      "BaselineResult": {"NotInBaseline": odd}}  # fmt: skip
+            signal = {**_signal(p, above, words), "BaselineResult": {"NotInBaseline": odd}}
             o = file if file is not None else {"Namespace": p.namespace, "Containers": [{"Name": p.container}]}
             mine = obj.with_process(o, p.container, signal)
             answers.append(eng.decide(q, mine or o, complete=complete, kind=eng.PROCESS, missing=gone))
-        a: eng.Answer | None = answers[0]
-        if len({x.word for x in answers}) > 1:
-            a = eng.Answer(eng.UNKNOWN, [], answers[0].section,
-                           ["Process Arguments: the sensor's quotes can be read in two ways"])  # fmt: skip
+        a: eng.Answer | None = _agreed(answers)
         if a is None or a.word == eng.NO:
             continue
         a, _ = _outside(q, at, a, now)
         if a is not None:
             out.append((_row(q, a, f"{whom} in {p.namespace}"),
-                        {"container": p.container, "ran": f"{p.binary} {p.args}".strip()[:300]}))  # fmt: skip
+                        {"container": p.container, "ran": _ran(p)}))  # fmt: skip
     return out
+
+
+#: A program of a container's first minute is its start, and StackRox's risk leaves it out
+_STARTING = dt.timedelta(minutes=1)
+
+
+def _first_minute(p: _Process) -> bool:
+    began, at = (image_gate._when(x) for x in (p.began, p.at))
+    return began is not None and (at is None or at - began < _STARTING)
+
+
+def on_events(ps: Policies, objects: Sequence[Any], seen: Processes, learned: Processes | None, *,
+              complete: bool = False, cluster: str = "", now: dt.datetime) -> Obj:  # fmt: skip
+    """For a workload's risk: what the policies on processes say, and the programs that are not in its baseline."""
+    world = obj.world(objects)
+    known = _Known(world, {(w.namespace, w.kind, w.name): w for w in world.workloads}, _owners(objects), cluster)
+    for x in seen.known.values():
+        if x.pod and all(x.owner):
+            known.pods.setdefault((x.namespace, x.pod), x.owner)
+    tally = _Tally()
+    asked = [p for p in ps.held if "RUNTIME" in p.stages and _source(p) == eng.PROCESS]
+    _on_processes(asked, seen, learned, known, complete, now, tally)
+    base = _baseline(learned, known)
+    odd: dict[str, dict[tuple[str, ...], str]] = {}
+    for p in seen.known.values():
+        who = _who(p, known)
+        usual = base.get((p.namespace, who, p.container))
+        if usual is None or not p.binary or p.binary in usual or _runs_init(p) or _first_minute(p):
+            continue
+        said = _ran(p)[:200]
+        odd.setdefault(f"{who[0]}/{who[1]} in {p.namespace}", {})[p.pod, p.container, said] = f"{said} in {p.container}"
+    shown = {f"{who[0]}/{who[1]} in {p.namespace}" for p in seen.known.values() if all(who := _who(p, known))}
+    used = {f"{k[1][0]}/{k[1][1]} in {k[0]}" for k in base}
+    gaps = [f"{n} {what}" for n, what in (
+        (seen.unread, "line(s) of the events cannot be read as Tetragon's"),
+        (seen.lost, "time(s) Tetragon says that it left out or throttled events"),
+        (seen.homeless, "process(es) of a container whose pod the sensor did not name"),
+        (seen.more, f"process(es) past the first {MAX_PROCESSES}"),
+        (learned.unread if learned else 0, "line(s) of the earlier export cannot be read"),
+    ) if n]  # fmt: skip
+    return {"results": list(tally.rows.values()), "odd": {k: list(v.values()) for k, v in odd.items()},
+            "shown": shown, "learned": used, "gaps": gaps}  # fmt: skip
+
+
+# -- files and flows ---------------------------------------------------------------------------------------------------
+
+_NO_WORKLOAD = "the files do not hold this workload with this container"
+
+
+def _on_files(ps: Sequence[eng.Policy], nodes: Sequence[eng.Policy], seen: Processes, known: _Known, complete: bool,
+              now: dt.datetime, tally: _Tally) -> tuple[int, int]:  # fmt: skip
+    """The policies on files: ``ps`` for what a container did and ``nodes`` for what a program of the node did.
+
+    Gives how many touches were asked about, and of how many it is not known where the file is on the node."""
+    asked = blind = 0
+    for (number, touch), (count, first, last) in seen.touches.items():
+        p = seen.known.get(number)
+        host = p is not None and not (p.number or p.pod or p.namespace)
+        if p is None or (not host and not (p.pod and p.namespace)):
+            seen.homeless += 1
+            continue
+        mine = nodes if host else ps
+        if not mine:
+            continue
+        asked += 1
+        above, whole = ancestors(p, seen.known)
+        lacks = _lacks(p, whole)
+        o: Obj = {}
+        at, mounts, about, alone = eng.Place("", ""), None, "the node", False
+        if not host:
+            at, held = known.find(p.namespace, p.pod, _who(p, known))
+            box = next((c for c in held["Containers"] if c["Name"] == p.container), None) if held else None
+            alone = box is None
+            blind += alone
+            mounts = box["Volumes"] if box else []
+            o = held if held and box else {"Namespace": p.namespace, "Containers": [{"Name": p.container}]}
+            about = f"{at.kind}/{at.name} in {p.namespace}" if at.name else f"Pod/{p.pod} in {p.namespace}"
+        told = {"container": p.container, "ran": _ran(p), "did": touch.operation,
+                "file": " to ".join(touch.paths)[:600]}  # fmt: skip
+        for q in mine:
+            # StackRox holds a policy about a node to no scope and no exclusion
+            if not host and eng.applies(q, at, now)[0] is False:
+                continue
+            gone = {**lacks, **(dict.fromkeys(_manifest_asks(q), _NO_WORKLOAD) if alone else {})}
+            a: eng.Answer | None = _agreed([
+                eng.decide(q, {**o, "FileAccess": rhacs_files.access(touch, _signal(p, above, words), mounts)},
+                           complete=complete, kind=eng.FILE, missing=gone)
+                for words in arguments(p.args)
+            ])  # fmt: skip
+            if a is not None and a.word != eng.NO and not host:
+                a, _ = _outside(q, at, a, now)
+            if a is not None and a.word != eng.NO:
+                tally.add(_row(q, a, about), first, count=count, last=last, **told)
+    return asked, blind
+
+
+def _on_flows(ps: Sequence[eng.Policy], seen: rhacs_flow.Seen, learned: rhacs_flow.Seen | None, known: _Known,
+              complete: bool, now: dt.datetime, tally: _Tally) -> None:  # fmt: skip
+    """The policies on flows, each asked about both ends, as StackRox does."""
+    usual = None if learned is None else rhacs_flow.baselines(learned)
+    for flow, (count, first, last) in seen.flows.items():
+        odd = rhacs_flow.unusual(flow, usual)
+        for end in dict.fromkeys(x for x in (flow.client, flow.server) if x.type == rhacs_flow.DEPLOYMENT):
+            at, held = known.find(end.namespace, end.pod, (end.kind, end.name))
+            for q in ps:
+                if eng.applies(q, at, now)[0] is False:
+                    continue
+                gone = {} if held is not None else dict.fromkeys(_manifest_asks(q), _NO_WORKLOAD)
+                o = {**(held or {"Namespace": end.namespace, "Containers": []}),
+                     "NetworkFlow": {"NotInNetworkBaseline": odd}}  # fmt: skip
+                a: eng.Answer | None = eng.decide(q, o, complete=complete, kind=eng.FLOW, missing=gone)
+                if a is not None and a.word != eng.NO:
+                    a, _ = _outside(q, at, a, now)
+                if a is not None and a.word != eng.NO:
+                    tally.add(_row(q, a, end.said), first, count=count, last=last, flow=flow.said)
 
 
 # -- requests ----------------------------------------------------------------------------------------------------------
@@ -732,25 +1008,23 @@ def _source(p: eng.Policy) -> str:
         return "audit"
     if p.source == eng.NODE:
         return "node"
-    return next((k for k in (eng.PROCESS, eng.KUBE, eng.FLOW, eng.FILE) if k in kinds), "")
+    return next((k for k in (eng.FILE, eng.PROCESS, eng.KUBE, eng.FLOW) if k in kinds), "")
 
 
-_CANNOT = {
-    eng.FLOW: "it asks about network flows against a learned baseline: `posture netpol` compares Hubble's flows",
-    eng.FILE: "it asks which files were touched, which is not read here",
-    "node": "it asks about the node's own files or processes, which are not read here",
-    "": "it asks about no event",
-}
+_CANNOT = {"": "it asks about no event"}
 
 
 def runtime(ps: Policies, objects: Sequence[Any], events: Iterable[str] | None, log: Iterable[str] | None, *,
             learned: Iterable[str] | None = None, complete: bool = False, cluster: str = "",
-            now: dt.datetime | None = None) -> Obj:  # fmt: skip
-    """The runtime policies on what happened: ``events`` of Tetragon, ``log`` of the API server."""
+            facts: Sequence[rhacs_image.Facts] = (), flows: Iterable[str] | None = None,
+            learned_flows: Iterable[str] | None = None, now: dt.datetime | None = None) -> Obj:  # fmt: skip
+    """The runtime policies on what happened: ``events`` of Tetragon, ``log`` of the API server, ``flows`` of Hubble."""
     from kube_noob.containment import runtime as contained
 
     now = now or dt.datetime.now(dt.UTC)
     world = obj.world(objects)
+    if facts:
+        rhacs_image.attach(world, facts)
     known = _Known(world, {(w.namespace, w.kind, w.name): w for w in world.workloads}, _owners(objects), cluster)
     tally = _Tally()
     held = [p for p in ps.held if "RUNTIME" in p.stages]
@@ -781,8 +1055,48 @@ def runtime(ps: Policies, objects: Sequence[Any], events: Iterable[str] | None, 
         ):  # fmt: skip
             if n:
                 opened.append(f"{n} {what}")
-    elif eng.PROCESS in by:
-        not_given.append({"needs": "--events", "policies": [p.name for p in by[eng.PROCESS]]})
+        boxes, nodes = by.get(eng.FILE, []), by.get("node", [])
+        if boxes or nodes:
+            asked += [*boxes, *nodes]
+            homeless = seen.homeless
+            summary["filesTouched"], nowhere = _on_files(boxes, nodes, seen, known, complete, now, tally)
+            if seen.stopped:
+                summary["filesKept"] = seen.stopped
+            if not seen.file_events:
+                opened.append("the events hold none of a hook on files: `rhacs enforce --tetragon` writes the tracing "
+                              "policy that makes Tetragon export them")  # fmt: skip
+            for n, what in (
+                (seen.unread_files, "event(s) of a hook on files name none"),
+                (seen.homeless - homeless, "file(s) touched by a process that the events do not place in a pod"),
+                (nowhere, "time(s) a container touched a file and where that is on the node is not known: the files "
+                          "do not hold the workload (-f)"),
+            ):  # fmt: skip
+                if n:
+                    opened.append(f"{n} {what}")
+    elif gone := [p for k in (eng.PROCESS, eng.FILE, "node") for p in by.get(k, [])]:
+        not_given.append({"needs": "--events", "policies": [p.name for p in gone]})
+    if flows is not None:
+        usual = rhacs_flow.read(learned_flows, known.owner) if learned_flows is not None else None
+        talk = rhacs_flow.read(flows, known.owner)
+        asked += by.get(eng.FLOW, [])
+        _on_flows(by.get(eng.FLOW, []), talk, usual, known, complete, now, tally)
+        summary["flows"] = len(talk.flows)
+        if not talk.flows:
+            opened.append("the flows hold none of a pod")
+        for n, what in (
+            (talk.unread, "line(s) of the flows cannot be read as Hubble's"),
+            (talk.lost, "time(s) Hubble says that it lost flows"),
+            (talk.undecided, "flow(s) of which Hubble does not say whether they went through"),
+            (talk.undirected, "flow(s) of which Hubble does not say which end asked"),
+            (talk.homeless, "flow(s) of a pod whose workload nobody names (-f)"),
+            (talk.more, f"flow(s) past the first {rhacs_flow.MAX_FLOWS}"),
+            (usual.unread if usual else 0, "line(s) of the earlier flows cannot be read"),
+            (usual.lost if usual else 0, "time(s) Hubble lost flows in the earlier export: what looks new can be old"),
+        ):  # fmt: skip
+            if n:
+                opened.append(f"{n} {what}")
+    elif eng.FLOW in by:
+        not_given.append({"needs": "--flows", "policies": [p.name for p in by[eng.FLOW]]})
     blind: list[Obj] = []
     if log is not None:
         mine = [*by.get(eng.KUBE, []), *by.get("audit", [])]
@@ -826,13 +1140,13 @@ def runtime(ps: Policies, objects: Sequence[Any], events: Iterable[str] | None, 
 
 def exit_code(r: Obj) -> int:
     s = r["summary"]
-    if s["violated"] or r.get("guardsNothing"):
+    if s["violated"] or r.get("guardsNothing") or r.get("centralMisses"):
         return 1
     if s["undetermined"] or r["notRead"] or r.get("refused") or r.get("notDetermined") or r.get("cannotAsk"):
         return 5
     if r.get("notGiven"):
         return 5
-    if not s["policies"] or s.get("workloads") == 0:
+    if not s["policies"] or s.get("workloads") == 0 or s.get("images") == 0:
         return 5
     return 0
 
@@ -847,6 +1161,10 @@ def text(r: Obj, most: int = 60) -> str:
         out.append(f"{word}: {x['policy']} ({x['severity'] or 'no severity'}): {x['about']}{more}")
         if "ran" in x:
             out.append(f"    ran {x['ran']} in {x['container'] or '?'}")
+        if "file" in x:
+            out.append(f"    {x['did']} {x['file']}")
+        if "flow" in x:
+            out.append(f"    {x['flow']}")
         if "request" in x:
             acting = f" acting as {x['actingAs']}" if x.get("actingAs") else ""
             out.append(f"    {x['user'] or '?'}{acting}: {x['request']}, answered {x['answered'] or '?'}")
@@ -857,6 +1175,9 @@ def text(r: Obj, most: int = 60) -> str:
             out.append(f"    Central {', '.join(x['centralWould'])}")
     if len(r["results"]) > most:
         out.append(f"and {len(r['results']) - most} more: --format json has them all")
+    for x in r.get("centralMisses", []):
+        out.append(f"Central misses: {x['policy']} ({x['severity'] or 'no severity'}): {x['about']}: {x['why']}")
+        out += [f"    {line}" for line in x["matched"][:3]]
     out += [f"guards nothing: {x['policy']}: {x['why']}" for x in r.get("guardsNothing", [])]
     out += [f"StackRox would not run: {x['policy']}: {x['why']}" for x in r.get("refused", [])]
     out += [f"not read: {x['object']}: {x['why']}" for x in r["notRead"]]
@@ -875,7 +1196,16 @@ def text(r: Obj, most: int = 60) -> str:
         )
     if len(never) > 12:
         out.append(f"and {len(never) - 12} more that Central's policies never see")
-    words = {"workloads": "workloads", "processes": "processes in pods", "requests": "requests"}
+    if s.get("filesKept"):
+        out.append(f"note: {s['filesKept']} time(s) Tetragon refused what was to be done to a file: that is no finding")
+    about = r.get("images", {})
+    out += [f"no report: {x}" for x in about.get("withoutReport", [])]
+    out += [f"note: {x}: the report is about this tag, which can name another image by now" for x in about.get(
+        "byTagAlone", [])]  # fmt: skip
+    out += [f"note: {x} is about an image that no workload here has" for x in about.get("reportsOfOtherImages", [])]
+    out += [f"note: {x}" for x in about.get("notes", [])]
+    words = {"workloads": "workloads", "images": "images", "processes": "processes in pods",
+             "filesTouched": "files touched", "flows": "flows", "requests": "requests"}  # fmt: skip
     counted = ", ".join(f"{s[k]} {what}" for k, what in words.items() if k in s)
     out.append(f"{s['policies']} policies on {counted}: "
                f"{s['violated']} violated, {s['undetermined']} not determined")  # fmt: skip

@@ -17,14 +17,25 @@ import datetime as dt
 import re
 import struct
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from typing import Any
 
-from kube_noob import re2
+from kube_noob import doublestar, re2
 
 Obj = dict[str, Any]
 Path = tuple[str | int, ...]
+
+
+@dataclass(frozen=True)
+class Unseen:
+    """A part of the object that the input does not hold, and why. It satisfies nothing, and a policy that only such
+    a part keeps from being violated is not determined (G726). ``said`` is what the input does say of it, where that
+    is not all: an advisory's own number, for a vulnerability whose CVE is not given."""
+
+    why: str
+    said: str = ""
+
 
 YES, NO, UNKNOWN = "yes", "no", "undetermined"
 
@@ -39,32 +50,59 @@ ENUMS: dict[str, tuple[str, ...]] = {
         "UNKNOWN", "PODS_EXEC", "PODS_PORTFORWARD", "SECRETS", "CONFIGMAPS", "CLUSTER_ROLES", "CLUSTER_ROLE_BINDINGS",
         "NETWORK_POLICIES", "SECURITY_CONTEXT_CONSTRAINTS", "EGRESS_FIREWALLS", "PODS_ATTACH",
     ),
+    "severity": tuple(f"{x}_VULNERABILITY_SEVERITY" for x in ("UNKNOWN", "LOW", "MODERATE", "IMPORTANT", "CRITICAL")),
+    "state": ("OBSERVED", "DEFERRED", "FALSE_POSITIVE"),
 }  # fmt: skip
 
-#: Where each thing a criterion asks about is in a workload, and what it is there.
+_PARTS = "Containers.Image.Scan.Components"
+_VULNS = f"{_PARTS}.Vulns"
+
+#: Where each thing a criterion asks about is in a workload, and what it is there. ``days`` is a time, kept as the
+#: seconds that have gone by since.
 PATHS: dict[str, tuple[str, str]] = {
     "Add Capabilities": ("Containers.SecurityContext.AddCapabilities", "strings"),
     "Allow Privilege Escalation": ("Containers.SecurityContext.AllowPrivilegeEscalation", "bool"),
     "AppArmor Profile": ("Containers.Config.AppArmorProfile", "string"),
     "Automount Service Account Token": ("AutomountServiceAccountToken", "bool"),
+    "CISA KEV": (f"{_VULNS}.CisaKev", "bool"),
+    "Component And Version": (f"{_PARTS}.ComponentAndVersion.ComponentAndVersion", "string"),
     "Container Name": ("Containers.Name", "string"),
+    "CVE": (f"{_VULNS}.Cve", "string"),
+    "CVE Fix Available Timestamp": (f"{_VULNS}.FixAvailableTimestamp", "days"),
+    "CVE Published On": (f"{_VULNS}.PublishedOn", "days"),
+    "CVE Snoozed": (f"{_VULNS}.Suppressed", "bool"),
+    "CVSS": (f"{_VULNS}.Cvss", "float"),
     "CPU Cores Limit": ("Containers.Resources.CpuCoresLimit", "float"),
     "CPU Cores Request": ("Containers.Resources.CpuCoresRequest", "float"),
     "Deployment Annotation": ("Annotations", "map"),
     "Deployment Label": ("Labels", "map"),
     "Drop Capabilities": ("Containers.SecurityContext.DropCapabilities", "strings"),
+    "Dockerfile Line": ("Containers.Image.Metadata.V1.Layers.DockerfileLine.Line", "string"),
+    "EPSS Probability": (f"{_VULNS}.Epss.EpssProbability", "float"),
     "Environment Variable": ("Containers.Config.Env.EnvironmentVariable.EnvVar", "string"),
     "Exposed Node Port": ("Ports.ExposureInfos.NodePort", "int"),
     "Exposure Level": ("Ports.ExposureInfos.Level", "exposure"),
+    "First Image Occurrence Timestamp": (f"{_VULNS}.FirstImageOccurrence", "days"),
+    "First System Occurrence Timestamp": (f"{_VULNS}.FirstSystemOccurrence", "days"),
+    "Fixed By": (f"{_VULNS}.FixedBy", "string"),
     "Has Egress Network Policy": ("NetworkPoliciesApplied.HasEgressNetworkPolicy", "bool"),
     "Has Ingress Network Policy": ("NetworkPoliciesApplied.HasIngressNetworkPolicy", "bool"),
     "Host IPC": ("HostIpc", "bool"),
     "Host Network": ("HostNetwork", "bool"),
     "Host PID": ("HostPid", "bool"),
+    "Image Created Time": ("Containers.Image.Metadata.V1.Created", "days"),
+    "Image Label": ("Containers.Image.Metadata.V1.Labels", "map"),
+    "Image OS": ("Containers.Image.Scan.OperatingSystem", "string"),
     "Image Registry": ("Containers.Image.Name.Registry", "string"),
     "Image Remote": ("Containers.Image.Name.Remote", "string"),
+    "Image Scan": ("Containers.Image.Scanned", "nil"),
+    "Image Scan Time": ("Containers.Image.Scan.ScanTime", "days"),
     "Image Sha": ("Containers.Image.Id", "string"),
+    "Image Signature Verified By": (
+        "Containers.Image.SignatureVerificationData.ImageSignatureVerified.VerifierIDs", "strings",
+    ),
     "Image Tag": ("Containers.Image.Name.Tag", "string"),
+    "Image User": ("Containers.Image.Metadata.V1.User", "string"),
     "Kubernetes API Verb": ("KubernetesEvent.ApiVerb", "verb"),
     "Kubernetes Resource": ("KubernetesEvent.Object.Resource", "resource"),
     "Kubernetes Resource Name": ("KubernetesEvent.Object.Name", "string"),
@@ -74,6 +112,7 @@ PATHS: dict[str, tuple[str, str]] = {
     "Memory Limit (MB)": ("Containers.Resources.MemoryMbLimit", "float"),
     "Memory Request (MB)": ("Containers.Resources.MemoryMbRequest", "float"),
     "Mount Propagation": ("Containers.Volumes.MountPropagation", "propagation"),
+    "NVD CVSS": (f"{_VULNS}.NvdCvss", "float"),
     "Namespace": ("Namespace", "string"),
     "Not In Baseline": ("Containers.ProcessIndicator.BaselineResult.NotInBaseline", "bool"),
     "Not In Network Baseline": ("NetworkFlow.NotInNetworkBaseline", "bool"),
@@ -91,12 +130,24 @@ PATHS: dict[str, tuple[str, str]] = {
     "Seccomp Profile Type": ("Containers.SecurityContext.SeccompProfile.Type", "seccomp"),
     "Service Account": ("ServiceAccount", "string"),
     "Service Account Permission Level": ("ServiceAccountPermissionLevel", "permission"),
+    "Severity": (f"{_VULNS}.Severity", "severity"),
     "Volume Destination": ("Containers.Volumes.Destination", "string"),
     "Volume Name": ("Containers.Volumes.Name", "string"),
     "Volume ReadOnly": ("Containers.Volumes.ReadOnly", "bool"),
     "Volume Source": ("Containers.Volumes.Source", "string"),
     "Volume Type": ("Containers.Volumes.Type", "string"),
-}
+    "Vulnerability State": (f"{_VULNS}.State", "state"),
+}  # fmt: skip
+#: The same where a file was touched: the process that did it is in the event and not in a container. A node has no
+#: workload around the event.
+_TOUCHED: dict[str, tuple[str, str]] = {
+    "File Operation": ("FileAccess.Operation.Operation", "string"),
+    "File Path": ("FileAccess.FilePath.Path", "strings"),
+    **{k: (v.replace("Containers.ProcessIndicator", "FileAccess.Process"), kind)
+       for k, (v, kind) in PATHS.items() if k.startswith("Process ")},
+}  # fmt: skip
+FILE_PATHS = {**{k: v for k, v in PATHS.items() if k != "Not In Baseline"}, **_TOUCHED}
+NODE_PATHS = _TOUCHED
 #: The same for a line of the audit log, where the request is the whole object.
 AUDIT_PATHS: dict[str, tuple[str, str]] = {
     "Is Impersonated User": ("ImpersonatedEventResult.IsImpersonatedUser", "bool"),
@@ -113,6 +164,7 @@ _CONTAINER = ("Container Name",)
 _VOLUME = ("Container Name", "Volume Name", "Volume Source", "Volume Destination", "Volume ReadOnly", "Volume Type")
 _PORT = ("Container Name", "Port", "Port Protocol")
 _IMAGE = ("Container Name", "Image Sha")
+_VULN = ("Container Name", "CVE", "CVSS", "Severity", "Component And Version")
 
 _BOOL = "(?i:(true|false))"
 _TEXT = ".*[^[:space:]]+.*"
@@ -159,9 +211,11 @@ class Criterion:
     image: bool = False
 
 
-def _image(valid: str = _TEXT, negate: bool = True, several: bool = True) -> Criterion:
-    """A criterion that a manifest cannot answer: it asks the image's metadata, its scan or its signature."""
-    return Criterion("image", "", valid, negate=negate, several=several, image=True)
+def _image(how: str, label: str, valid: str = _TEXT, negate: bool = True, several: bool = True) -> Criterion:
+    """A criterion that asks the image's metadata, its scan or its signature, which no manifest holds."""
+    vuln = PATHS[label][0].startswith(_VULNS)
+    return Criterion(f"vuln {how}" if vuln else how, label, valid, _VULN if vuln else _IMAGE, negate=negate,
+                     several=several, image=True)  # fmt: skip
 
 
 def _flag(label: str, context: tuple[str, ...] = (), negate: bool = False) -> Criterion:
@@ -183,23 +237,27 @@ CRITERIA: dict[str, Criterion] = {
     "Allow Privilege Escalation": _flag("Allow Privilege Escalation", _CONTAINER),
     "AppArmor Profile": Criterion("regex", "AppArmor Profile", context=_CONTAINER),
     "Automount Service Account Token": _flag("Automount Service Account Token", _CONTAINER),
-    "CISA KEV": _image(_BOOL, False, False),
-    "CVE": _image(),
-    "CVSS": _image(_NUMBER, False),
+    "CISA KEV": _image("plain", "CISA KEV", _BOOL, False, False),
+    "CVE": _image("regex", "CVE"),
+    "CVSS": _image("plain", "CVSS", _NUMBER, False),
     "Container CPU Limit": Criterion("plain", "CPU Cores Limit", _NUMBER, _CONTAINER, negate=False),
     "Container CPU Request": Criterion("plain", "CPU Cores Request", _NUMBER, _CONTAINER, negate=False),
     "Container Memory Limit": Criterion("plain", "Memory Limit (MB)", _NUMBER, _CONTAINER, negate=False),
     "Container Memory Request": Criterion("plain", "Memory Request (MB)", _NUMBER, _CONTAINER, negate=False),
     "Container Name": Criterion("regex", "Container Name", context=_CONTAINER),
-    "Days Since CVE Fix Was Available": _image(_WHOLE, False, False),
-    "Days Since CVE Was First Discovered In Image": _image(_WHOLE, False, False),
-    "Days Since CVE Was First Discovered In System": _image(_WHOLE, False, False),
-    "Days Since CVE Was Published": _image(_WHOLE, False, False),
+    "Days Since CVE Fix Was Available": _image("days", "CVE Fix Available Timestamp", _WHOLE, False, False),
+    "Days Since CVE Was First Discovered In Image": _image(
+        "days", "First Image Occurrence Timestamp", _WHOLE, False, False
+    ),
+    "Days Since CVE Was First Discovered In System": _image(
+        "days", "First System Occurrence Timestamp", _WHOLE, False, False
+    ),
+    "Days Since CVE Was Published": _image("days", "CVE Published On", _WHOLE, False, False),
     "Disallowed Annotation": Criterion("map", "Deployment Annotation", negate=False),
-    "Disallowed Image Label": _image(_PAIR, False),
-    "Dockerfile Line": _image(f"(?i:({_LINE}|^)=).*", False),
+    "Disallowed Image Label": _image("map", "Image Label", _PAIR, False),
+    "Dockerfile Line": _image("two", "Dockerfile Line", f"(?i:({_LINE}|^)=).*", False),
     "Drop Capabilities": Criterion("drop", "Drop Capabilities", f"(?i:(ALL|{_CAPS}))", _CONTAINER, negate=False),
-    "EPSS": _image(_EPSS, False),
+    "EPSS": _image("percent", "EPSS Probability", _EPSS, False),
     "Environment Variable": Criterion(
         "three", "Environment Variable",
         "(?i:(UNSET|RAW|SECRET_KEY|CONFIG_MAP_KEY|FIELD|RESOURCE_FIELD|UNKNOWN|^)=[^=]*=.*)", _CONTAINER, negate=False,
@@ -208,29 +266,31 @@ CRITERIA: dict[str, Criterion] = {
     "Exposed Port": Criterion("plain", "Port", _NUMBER, _PORT),
     "Exposed Port Protocol": Criterion("upper", "Port Protocol", context=_PORT),
     "File Operation": Criterion(
-        "file", "", "(?i:OPEN|CREATE|RENAME|UNLINK|OWNERSHIP_CHANGE|PERMISSION_CHANGE|XATTR_CHANGE)", kinds=(FILE,),
+        "plain", "File Operation",
+        "(?i:OPEN|CREATE|RENAME|UNLINK|OWNERSHIP_CHANGE|PERMISSION_CHANGE|XATTR_CHANGE)", kinds=(FILE,),
         sources=_BOTH,
     ),
-    "File Path": Criterion("file", "", "/.*", kinds=(FILE,), sources=_BOTH, negate=False),
-    "Fixable": _image(_BOOL, False, False),
-    "Fixed By": _image(),
+    "File Path": Criterion("glob", "File Path", "/.*", kinds=(FILE,), sources=_BOTH, negate=False),
+    "Fixable": _image("fixable", "Fixed By", _BOOL, False, False),
+    "Fixed By": _image("fixed", "Fixed By"),
     "Has Egress Network Policy": _flag("Has Egress Network Policy", negate=True),
     "Has Ingress Network Policy": _flag("Has Ingress Network Policy", negate=True),
     "Host IPC": _flag("Host IPC"),
     "Host Network": _flag("Host Network"),
     "Host PID": _flag("Host PID"),
-    "Image Age": _image(_WHOLE, False, False),
-    "Image Component": _image(_PAIR, False),
-    "Image OS": _image(),
+    "Image Age": _image("days", "Image Created Time", _WHOLE, False, False),
+    "Image Component": _image("two", "Component And Version", _PAIR, False),
+    "Image OS": _image("regex", "Image OS"),
     "Image Registry": Criterion("regex", "Image Registry", context=_IMAGE),
     "Image Remote": Criterion("regex", "Image Remote", context=_IMAGE),
-    "Image Scan Age": _image(_WHOLE, False, False),
+    "Image Scan Age": _image("days", "Image Scan Time", _WHOLE, False, False),
     "Image Signature Verified By": _image(
+        "lacks", "Image Signature Verified By",
         r"io\.stackrox\.signatureintegration\.[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}",
         False,
     ),
     "Image Tag": Criterion("regex", "Image Tag", context=_IMAGE),
-    "Image User": _image(),
+    "Image User": _image("regex", "Image User"),
     "Is Impersonated User": _runtime("plain", "Is Impersonated User", _BOOL, (AUDITED,), (AUDIT,), False, False),
     "Kubernetes API Verb": _runtime(
         "plain", "Kubernetes API Verb", "(?i:CREATE|DELETE|GET|PATCH|UPDATE)", (AUDITED,), (AUDIT,), False
@@ -247,7 +307,7 @@ CRITERIA: dict[str, Criterion] = {
     "Mount Propagation": Criterion(
         "plain", "Mount Propagation", "(?i:NONE|HOSTTOCONTAINER|BIDIRECTIONAL)", _VOLUME
     ),
-    "NVD CVSS": _image(_NUMBER, False),
+    "NVD CVSS": _image("plain", "NVD CVSS", _NUMBER, False),
     "Namespace": Criterion("regex", "Namespace"),
     "Port Exposure Method": Criterion(
         "plain", "Exposure Level", "(?i:UNSET|EXTERNAL|NODE|HOST|INTERNAL|ROUTE)", _PORT
@@ -261,20 +321,22 @@ CRITERIA: dict[str, Criterion] = {
     "Readiness Probe Defined": _flag("Readiness Probe Defined", _CONTAINER, negate=True),
     "Replicas": Criterion("plain", "Replicas", _NUMBER, _CONTAINER),
     "Required Annotation": Criterion("required", "Deployment Annotation", _PAIR, negate=False),
-    "Required Image Label": _image(_PAIR, False),
+    "Required Image Label": _image("required", "Image Label", _PAIR, False),
     "Required Label": Criterion("required", "Deployment Label", _PAIR, negate=False),
     "Runtime Class": Criterion("regex", "Runtime Class"),
     "Seccomp Profile Type": Criterion(
         "plain", "Seccomp Profile Type", "(?i:UNCONFINED|RUNTIME_DEFAULT|LOCALHOST)", _CONTAINER, several=False
     ),
     "Service Account": Criterion("regex", "Service Account"),
-    "Severity": _image("(<|>|<=|>=)?[[:space:]]*(?i:UNKNOWN|LOW|MODERATE|IMPORTANT|CRITICAL)", False),
+    "Severity": _image(
+        "severity", "Severity", "(<|>|<=|>=)?[[:space:]]*(?i:UNKNOWN|LOW|MODERATE|IMPORTANT|CRITICAL)", False
+    ),
     "Source IP Address": _runtime("plain", "Source IP Address", _IP, (AUDITED,), (AUDIT,)),
     "Unexpected Network Flow Detected": _runtime(
         "plain", "Not In Network Baseline", _BOOL, (FLOW,), (WORKLOAD,), False, False
     ),
     "Unexpected Process Executed": _runtime("plain", "Not In Baseline", _BOOL, (PROCESS,), (WORKLOAD,), False, False),
-    "Unscanned Image": _image(_BOOL, False, False),
+    "Unscanned Image": _image("nil", "Image Scan", _BOOL, False, False),
     "User Agent": _runtime("plain", "User Agent", _TEXT, (AUDITED,), (AUDIT,)),
     "Volume Destination": Criterion("regex", "Volume Destination", context=_VOLUME),
     "Volume Name": Criterion("regex", "Volume Name", context=_VOLUME),
@@ -363,11 +425,45 @@ def _text_test(value: str) -> Any:
     elif quoted:
         value = value[1:]
     if value.startswith("g/"):
-        raise PolicyRefused("a glob as a value, which is not followed here")
+        return _glob(value[2:], negated)
     return lambda text: (value == "*" or _lower(text).startswith(_lower(value))) != negated
 
 
+def _glob(pattern: str, negated: bool = False) -> Any:
+    try:
+        doublestar.compiled(pattern)
+    except doublestar.BadPattern as exc:
+        raise PolicyRefused(f"a path that is no pattern: {exc}") from exc
+    except doublestar.TooMany:
+        pass  # Said when a path is asked about
+
+    def test(text: str) -> bool:
+        try:
+            return doublestar.match(pattern, text) != negated
+        except doublestar.TooMany as exc:
+            raise Unsettled(f"a pattern that is not followed here ({exc})") from exc
+
+    return test
+
+
 _INT64 = 2**63
+_DAY = 86400
+#: Go counts the time that has gone by in 64 bits of nanoseconds.
+_MOST_DAYS = 106751
+
+
+def _days(value: str) -> Any:
+    """``ForDays``: older than so many days, by the second."""
+    if not re.fullmatch(r"[0-9]+", value, re.ASCII) or int(value) >= 2**31:
+        raise PolicyRefused(f"{value!r} is no number of days")
+    days = int(value)
+
+    def test(age: float) -> bool:
+        if days > _MOST_DAYS:
+            raise Unsettled("more days than Go can count")
+        return age > days * _DAY
+
+    return test
 
 
 def _number(value: str, kind: str) -> Any:
@@ -464,7 +560,15 @@ def _tests(values: Iterable[str], kind: str) -> tuple[Any, ...]:
         return tuple(_number(v, kind) for v in values)
     if kind == "map":
         return tuple(_pairs(v) for v in values)
+    if kind == "days":
+        return tuple(_days(v) for v in values)
+    if kind == "nil":
+        return tuple((lambda there: not there) for _ in values)
     return tuple(_enum(v, ENUMS[kind]) for v in values)
+
+
+def f32(n: float) -> float:
+    return float(struct.unpack("f", struct.pack("f", n))[0])
 
 
 def _asked(c: Criterion, name: str, values: Sequence[str], every: bool, negate: bool, paths: Mapping[str, Any]
@@ -475,7 +579,10 @@ def _asked(c: Criterion, name: str, values: Sequence[str], every: bool, negate: 
         return Query(label, _tests(given, paths[label][1]), every, negate, name, tuple(values))
 
     how = c.how
-    if how == "plain":
+    if how.startswith("vuln "):
+        asked = _asked(replace(c, how=how[5:]), name, values, every, negate, paths)
+        return [*asked, q("CVE Snoozed", ["false"], False, False), q("Vulnerability State", ["OBSERVED"], False, False)]
+    if how in ("plain", "days"):
         return [q(c.label, values)]
     if how == "regex":
         return [q(c.label, [v if v.startswith("r/") else "r/" + v for v in values])]
@@ -495,11 +602,30 @@ def _asked(c: Criterion, name: str, values: Sequence[str], every: bool, negate: 
     if how == "required":
         lacks = [_NOT + "=".join((k, v)) for k, _, v in (x.partition("=") for x in values)]
         return [q(c.label, [_AND.join(lacks)] if not every and len(lacks) > 1 else lacks)]
-    if how == "three":
+    if how == "fixed":
+        return [q(c.label, ["r/" + (".+" if v == ".*" else v.removeprefix("r/")) for v in values])]
+    if how == "fixable":
+        return [q(c.label, ["r/.+" if _true(values[0]) else "r/^$"])]
+    if how == "severity":
+        return [q(c.label, [v + "_VULNERABILITY_SEVERITY" for v in values])]
+    if how == "percent":
         out = []
         for v in values:
-            parts = v.split("=", 2)
-            if len(parts) != 3:
+            op, number = _ops(v.strip())
+            out.append(f"{op}{f32(int(number) / 100)!r}")
+        return [q(c.label, out)]
+    if how == "lacks":  # Nobody of those named has signed it
+        return [q(c.label, values, False, True)]
+    if how == "nil":
+        return [q(c.label, ["-"], False, not _true(values[0]))]
+    if how == "glob":
+        return [q(c.label, [v if v.startswith("g/") else "g/" + v for v in values])]
+    if how in ("two", "three"):
+        out = []
+        size = 2 if how == "two" else 3
+        for v in values:
+            parts = v.split("=", size - 1)
+            if len(parts) != size:
                 raise PolicyRefused("invalid group: no queries formed")
             out.append("r/" + "\t".join(f"({p or '.*'})" for p in parts))
         return [q(c.label, out, negate=False)]
@@ -519,9 +645,9 @@ class Section:
     name: str
     queries: tuple[Query, ...]
     context: tuple[str, ...]
-    #: Criteria that the image has to answer, and a manifest does not hold.
+    #: Those of the criteria that the image has to answer, and a manifest does not hold.
     image: tuple[str, ...]
-    #: Criteria about files that were opened or changed, which no input here holds.
+    #: Those about files that were opened or changed.
     files: tuple[str, ...]
     kinds: frozenset[str]
     #: Criteria no value of which can ever be true.
@@ -561,15 +687,18 @@ class Policy:
     #: The same sections with the paths of a request in the audit log.
     scopes: tuple[Scope, ...]
     exclusions: tuple[Exclusion, ...]
+    #: Images that no build is held to: what the full name begins with, and until when
+    images: tuple[tuple[str, dt.datetime | None], ...]
     skip_init: bool = False
     skip_regular: bool = False
-    layers: bool = False
+    #: SKIP_BASE or SKIP_APP: the layers of an image that are left out
+    layers: str = ""
     notes: tuple[str, ...] = ()
     raw: Obj = field(default_factory=dict, compare=False, repr=False)
 
     @property
     def paths(self) -> Mapping[str, tuple[str, str]]:
-        return AUDIT_PATHS if self.source == AUDIT else PATHS
+        return _paths(self.source, any(s.files for s in self.sections))
 
 
 def _list(value: Any, what: str) -> list[Any]:
@@ -644,6 +773,15 @@ def when(text: Any, what: str) -> dt.datetime:
         raise PolicyRefused(f"{what} is not a time") from exc
 
 
+def _image_exclusion(value: Any) -> tuple[str, dt.datetime | None] | None:
+    """``matchesImageExclusion``: what the name of an image begins with, for it to be left out of a build's check."""
+    o = _dict(value, "an exclusion")
+    if o.get("image") is None:
+        return None
+    begins = _str(_dict(o["image"], "an exclusion's image").get("name"), "an exclusion's image")
+    return begins, None if o.get("expiration") is None else when(o["expiration"], "an exclusion's expiration")
+
+
 def _exclusion(value: Any) -> Exclusion | None:
     """One exclusion, or None where it is about images only: StackRox does not hold workloads to those."""
     o = _dict(value, "an exclusion")
@@ -690,9 +828,9 @@ def _section(raw: Any, source: str) -> tuple[Section, set[str]]:
     image: list[str] = []
     files: list[str] = []
     kinds: set[str] = set()
-    paths = AUDIT_PATHS if source == AUDIT else PATHS
-    for g in (_dict(x, "a policy group") for x in groups):
-        name = _str(_get(g, "fieldName"), "a fieldName")
+    given = [(_str(_get(g, "fieldName"), "a fieldName"), g) for g in (_dict(x, "a policy group") for x in groups)]
+    paths = _paths(source, any(name in ("File Path", "File Operation") for name, _ in given))
+    for name, g in given:
         c = CRITERIA.get(name)
         if c is None:
             raise PolicyRefused(f"policy criteria name {name[:80]!r} is invalid")
@@ -726,14 +864,11 @@ def _section(raw: Any, source: str) -> tuple[Section, set[str]]:
             if not good:
                 raise PolicyRefused(f"policy criteria {name!r} has an invalid value {v[:60]!r}")
         kinds.update(c.kinds)
-        if c.how == "image":
-            if source == AUDIT:
-                raise PolicyRefused(f"{name!r} cannot be asked of a request")
+        if c.image:
             image.append(name)
-        elif c.how == "file":
+        if FILE in c.kinds:
             files.append(name)
-        else:
-            queries += _asked(c, name, values, every, negate, paths)
+        queries += _asked(c, name, values, every, negate, paths)
         context += c.context if source != AUDIT else ()
     if source == AUDIT and not {"Kubernetes Resource", "Kubernetes API Verb"} <= seen:
         raise PolicyRefused("a policy on the audit log needs Kubernetes Resource and Kubernetes API Verb")
@@ -752,6 +887,12 @@ def _section(raw: Any, source: str) -> tuple[Section, set[str]]:
     return made, seen
 
 
+def _paths(source: str, files: bool) -> Mapping[str, tuple[str, str]]:
+    if source == AUDIT:
+        return AUDIT_PATHS
+    return NODE_PATHS if source == NODE else FILE_PATHS if files else PATHS
+
+
 def _never(q: Query, paths: Mapping[str, tuple[str, str]]) -> bool:
     """Whether no value there is can satisfy this, which StackRox takes without a word."""
     names = ENUMS.get(paths[q.label][1])
@@ -763,6 +904,8 @@ def _never(q: Query, paths: Mapping[str, tuple[str, str]]) -> bool:
         return False
 
 
+_LAYERS = {None: "", "SKIP_NONE": "", 0: "", "SKIP_BASE": "SKIP_BASE", 1: "SKIP_BASE", "SKIP_APP": "SKIP_APP",
+           2: "SKIP_APP"}  # fmt: skip
 STAGES = {"DEPLOY": "DEPLOY", "BUILD": "BUILD", "RUNTIME": "RUNTIME", 0: "DEPLOY", 1: "BUILD", 2: "RUNTIME"}
 SOURCES = {None: "", "NOT_APPLICABLE": "", 0: "", WORKLOAD: WORKLOAD, 1: WORKLOAD, AUDIT: AUDIT, 2: AUDIT,
            NODE: NODE, 3: NODE}  # fmt: skip
@@ -802,6 +945,8 @@ def read_policy(raw: Any) -> Policy:
     types = _list(_get(skip, "skipContainerTypes"), "skipContainerTypes")
     if any(t not in ("INIT", "REGULAR", 0, 1) or isinstance(t, bool) for t in types):
         raise PolicyRefused("a type of container that StackRox does not know")
+    if isinstance(_get(skip, "skipImageLayers"), bool) or _get(skip, "skipImageLayers") not in _LAYERS:
+        raise PolicyRefused("a choice of layers that StackRox does not know")
     notes += [f"an exclusion has a name that Go cannot read as a pattern, and excludes nothing: {x.name[:80]}"
               for x in exclusions if x.broken]  # fmt: skip
     return Policy(
@@ -815,9 +960,10 @@ def read_policy(raw: Any) -> Policy:
         sections=tuple(sections),
         scopes=scopes,
         exclusions=exclusions,
+        images=tuple(x for x in map(_image_exclusion, _list(o.get("exclusions"), "exclusions")) if x is not None),
         skip_init=any(t in ("INIT", 1) for t in types),
         skip_regular=any(t in ("REGULAR", 0) for t in types),
-        layers=_get(skip, "skipImageLayers") not in (None, "SKIP_NONE", 0),
+        layers=_LAYERS[_get(skip, "skipImageLayers")],
         notes=tuple(notes),
         raw=o,
     )
@@ -846,12 +992,10 @@ def _one_kind(sections: Sequence[Section], source: str, name: str) -> None:
 # -- deciding ----------------------------------------------------------------------------------------------------------
 
 
-def f32(n: float) -> float:
-    return float(struct.unpack("f", struct.pack("f", n))[0])
-
-
 def _reach(value: Any, steps: tuple[str, ...], at: Path, out: list[tuple[Path, Any]]) -> None:
-    if not steps:
+    if isinstance(value, Unseen):
+        out.append(((*at, *steps), value))  # All that is asked below it meets in one place
+    elif not steps:
         out.append((at, value))
     elif isinstance(value, list):
         for i, v in enumerate(value):
@@ -865,16 +1009,24 @@ def _steps(path: str) -> tuple[str, ...]:
     return tuple(path.split("."))
 
 
-def _holds(q: Query, value: Any, kind: str) -> list[Any]:
-    """The values here that satisfy the query, or nothing (``combineMatchersIntoEvaluator`` and its negation)."""
+def _holds(q: Query, value: Any, kind: str, perhaps: bool = False) -> list[Any]:
+    """The values here that satisfy the query, or nothing (``combineMatchersIntoEvaluator`` and its negation).
+
+    With ``perhaps`` a part that the input does not hold satisfies what is asked of it."""
+    if isinstance(value, Unseen):
+        found = _holds(q, value.said, kind) if value.said else []
+        return found or ([value] if perhaps else [])
     if kind == "strings":
+        if gone := [v for v in value if isinstance(v, Unseen)]:
+            rest = _holds(q, [v for v in value if not isinstance(v, Unseen)], kind) if len(gone) < len(value) else []
+            return rest or (gone if perhaps else [])
         items: list[Any] = list(value) or ["<empty>"]
         empty = not value
     else:
         items, empty = [value], False
         if kind in ENUMS and value == 0 and ENUMS[kind][0].lower().startswith("unset"):
             return []
-    found: list[Any] = []
+    found = []
     missed = False
     for test in q.tests:
         hits = [False if empty else bool(test(x)) for x in items]
@@ -939,15 +1091,15 @@ class _Tree:
                 kid._gather(into)
 
 
-def _match(queries: Iterable[Query], context: Iterable[str], o: Obj, paths: Mapping[str, tuple[str, str]]
-           ) -> list[dict[str, list[Any]]] | None:  # fmt: skip
+def _match(queries: Iterable[Query], context: Iterable[str], o: Obj, paths: Mapping[str, tuple[str, str]],
+           perhaps: bool = False) -> list[dict[str, list[Any]]] | None:  # fmt: skip
     """Where every query matches in the same part of the object, or None."""
     found: dict[str, list[tuple[Path, list[Any]]]] = {}
     for q in queries:
         where, kind = paths[q.label]
         spots: list[tuple[Path, Any]] = []
         _reach(o, _steps(where), (), spots)
-        hits = [(at, got) for at, value in spots if (got := _holds(q, value, kind))]
+        hits = [(at, got) for at, value in spots if (got := _holds(q, value, kind, perhaps))]
         if not hits:
             return None
         found.setdefault(q.label, []).extend(hits)
@@ -1009,9 +1161,20 @@ def _open(q: Query, o: Obj, rows: list[dict[str, list[Any]]] | None) -> tuple[bo
     return True, q.label not in _EXPOSED
 
 
+def _unseen(s: Section, rows: Iterable[Mapping[str, Sequence[Any]]]) -> list[str]:
+    """What the input does not hold of the parts that could match, by the criterion that asks for it."""
+    names = {q.label: q.name for q in reversed(s.queries)}
+    return list(dict.fromkeys(f"{names[label]}: {v.why}" for row in rows for label, values in row.items()
+                              if label in names for v in values if isinstance(v, Unseen)))  # fmt: skip
+
+
+def _seen(rows: Iterable[dict[str, list[Any]]]) -> list[dict[str, list[Any]]]:
+    held = ({label: [v for v in values if not isinstance(v, Unseen)] for label, values in row.items()} for row in rows)
+    return [row for row in held if any(row.values())]
+
+
 def _ask(s: Section, o: Obj, paths: Mapping[str, tuple[str, str]], complete: bool, more: Sequence[str]) -> Answer:
-    missing = [f"{n}: what is in the image" for n in s.image] + [f"{n}: which files were touched" for n in s.files]
-    missing += more
+    missing = list(more)
     sure, held = [], []
     lacks: list[str] = []
     for q in s.queries:
@@ -1028,12 +1191,44 @@ def _ask(s: Section, o: Obj, paths: Mapping[str, tuple[str, str]], complete: boo
         rows = _match(sure, s.context, o, paths)
         if rows is not None:
             return Answer(UNKNOWN, rows, s.name, missing) if missing else Answer(YES, rows, s.name)
+        if (rows := _match(sure, s.context, o, paths, True)) is not None:
+            return Answer(UNKNOWN, _seen(rows), s.name, list(dict.fromkeys(missing + _unseen(s, rows))))
     if not lacks:
         return Answer(NO)
     context = [c for c in context if c not in _EXPOSED]
-    if _match(held, context, o, paths) is None and (held or context):
+    rows = _match(held, context, o, paths, True)
+    if rows is None and (held or context):
         return Answer(NO)
-    return Answer(UNKNOWN, [], s.name, list(dict.fromkeys(missing + lacks)))
+    return Answer(UNKNOWN, [], s.name, list(dict.fromkeys(missing + lacks + _unseen(s, rows or []))))
+
+
+def _cut(o: Obj, skip: str) -> tuple[Obj, str]:
+    """The object without the layers of each image that the policy leaves out (``filterSingleImageByLayer``), and why
+    that is not known. Without a base image nothing is left out."""
+    why = ""
+    containers = []
+    for box in o.get("Containers") or []:
+        c = box
+        image = c.get("Image") or {}
+        base = image.get("BaseImageInfo")
+        if isinstance(base, Unseen):
+            why = base.why
+        elif base:
+
+            def keep(at: int | None, end: int | None) -> bool:
+                return at is None or end is None or (at > end if skip == "SKIP_BASE" else at <= end)
+
+            ends = [b["history"] for b in base if b["history"] is not None]
+            meta, scan = image["Metadata"], image["Scan"]
+            if isinstance(meta, dict) and meta:
+                lines = [x for i, x in enumerate(meta["V1"]["Layers"]) if keep(i, max(ends) if ends else None)]
+                meta = {"V1": {**meta["V1"], "Layers": lines}}
+            if isinstance(scan, dict):
+                scan = {**scan, "Components": [x for x in scan["Components"] if isinstance(x, Unseen)
+                                               or keep(x["LayerIndex"], base[0]["layer"])]}  # fmt: skip
+            c = {**c, "Image": {**image, "Metadata": meta, "Scan": scan}}
+        containers.append(c)
+    return ({**o, "Containers": containers} if containers else o), why
 
 
 def decide(p: Policy, o: Obj, *, complete: bool = False, kind: str = "", missing: Mapping[str, str] | None = None
@@ -1047,6 +1242,9 @@ def decide(p: Policy, o: Obj, *, complete: bool = False, kind: str = "", missing
                 if not (p.skip_init if c.get("Type") == "INIT" else p.skip_regular)]  # fmt: skip
         o = {**o, "Containers": left}
     unknown: list[Answer] = []
+    open_end = ""
+    if p.layers:
+        o, open_end = _cut(o, p.layers)
     for s in p.sections:
         if kind and kind not in s.kinds:
             continue
@@ -1058,6 +1256,8 @@ def decide(p: Policy, o: Obj, *, complete: bool = False, kind: str = "", missing
             a = _ask(asked, o, p.paths, complete, [f"{n}: {why}" for n, why in gone.items()])
         except Unsettled as exc:
             a = Answer(UNKNOWN, [], s.name, [str(exc)])
+        if a.word == YES and s.image and open_end:
+            a = Answer(UNKNOWN, a.rows, a.section, [f"{s.image[0]}: {open_end}"])
         if a.word == YES:
             return a
         if a.word == UNKNOWN:

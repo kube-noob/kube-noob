@@ -21,18 +21,22 @@ type Case struct {
 	Policies []json.RawMessage
 	Objects  []json.RawMessage
 	Events   []Ev
-	Show     bool
+	// What Central holds of the images (storage.Image). A container has the one that its name picks.
+	Images []json.RawMessage
+	Show   bool
 }
 type Ev struct {
 	Kind, Deployment string
 	Process          json.RawMessage // storage.ProcessIndicator
 	Kube             json.RawMessage // storage.KubernetesEvent
+	File             json.RawMessage // storage.FileAccess
 	Odd              bool
 }
 type Out struct {
 	Error   string            `json:"error,omitempty"`
 	Applies map[string]bool   `json:"applies,omitempty"`
 	Deploy  map[string]string `json:"deploy,omitempty"`
+	Build   []string          `json:"build,omitempty"`
 	Events  []string          `json:"events,omitempty"`
 }
 
@@ -44,6 +48,20 @@ func yes(v booleanpolicy.Violations, err error) string {
 		return "yes"
 	}
 	return "no"
+}
+
+// pick is the image of a container: the same rule as in scripts/rhacs_parity.py.
+func pick(images []*storage.Image, k *storage.Container) *storage.Image {
+	if len(images) == 0 {
+		return types.ToImage(k.GetImage())
+	}
+	n := 0
+	for _, b := range []byte(k.GetName()) {
+		n += int(b)
+	}
+	i := images[n%len(images)].CloneVT()
+	i.Id, i.Name = k.GetImage().GetId(), k.GetImage().GetName()
+	return i
 }
 
 func main() {
@@ -71,12 +89,20 @@ func main() {
 			enc.Encode(map[string]string{"bad": bad})
 			continue
 		}
+		var images []*storage.Image
+		for _, raw := range c.Images {
+			i := &storage.Image{}
+			if err := jsonutil.JSONBytesToProto(raw, i); err != nil {
+				panic(err)
+			}
+			images = append(images, i)
+		}
 		by := map[string]booleanpolicy.EnhancedDeployment{}
 		var names []string
 		for _, d := range w.deps {
 			var imgs []*storage.Image
 			for _, k := range d.GetContainers() {
-				imgs = append(imgs, types.ToImage(k.GetImage()))
+				imgs = append(imgs, pick(images, k))
 			}
 			by[d.Id] = booleanpolicy.EnhancedDeployment{Deployment: d, Images: imgs, NetworkPoliciesApplied: w.policies(d)}
 			names = append(names, d.Id)
@@ -105,6 +131,15 @@ func main() {
 					o.Deploy[n] = yes(cp.MatchAgainstDeployment(nil, by[n]))
 				}
 			}
+			if policies.AppliesAtBuildTime(p) {
+				for _, i := range images {
+					s := yes(cp.MatchAgainstImage(nil, i))
+					if s == "yes" && !cp.AppliesTo(ctx, i) {
+						s = "excluded"
+					}
+					o.Build = append(o.Build, s)
+				}
+			}
 			for _, e := range c.Events {
 				r := "none"
 				switch e.Kind {
@@ -128,6 +163,14 @@ func main() {
 					f := &augmentedobjs.NetworkFlowDetails{SrcEntityType: storage.NetworkEntityInfo_DEPLOYMENT, DstEntityType: storage.NetworkEntityInfo_DEPLOYMENT, NotInNetworkBaseline: e.Odd}
 					if policies.AppliesAtRunTime(p) && p.GetEventSource() == storage.EventSource_DEPLOYMENT_EVENT {
 						r = yes(cp.MatchAgainstDeploymentAndNetworkFlow(nil, by[e.Deployment], f))
+					}
+				case "file":
+					f := &storage.FileAccess{}
+					if err := jsonutil.JSONBytesToProto(e.File, f); err != nil {
+						panic(err)
+					}
+					if policies.AppliesAtRunTime(p) && p.GetEventSource() == storage.EventSource_DEPLOYMENT_EVENT {
+						r = yes(cp.MatchAgainstDeploymentAndFileAccess(nil, by[e.Deployment], f))
 					}
 				case "audit":
 					k := &storage.KubernetesEvent{}

@@ -219,7 +219,7 @@ def test_lost_unread_and_empty_events_are_no_pass() -> None:
 def test_a_policy_nothing_here_can_answer_is_named() -> None:
     got = ask([policy("flow", {"Unexpected Network Flow Detected": "true"}), policy("p", {"Process Name": "nmap"})],
               execs(JAVA))  # fmt: skip
-    assert got["cannotAsk"][0]["policy"] == "flow" and rhacs_run.exit_code(got) == 5
+    assert got["notGiven"] == [{"needs": "--flows", "policies": ["flow"]}] and rhacs_run.exit_code(got) == 5
 
 
 def test_the_same_again_is_one_finding_with_a_count() -> None:
@@ -357,8 +357,8 @@ def test_the_command_writes_the_file_and_says_what_it_left(tmp_path: Path, capsy
     kinds = [d["kind"] for d in yaml.safe_load_all(out.read_text())]
     assert kinds == ["ValidatingAdmissionPolicy", "ValidatingAdmissionPolicyBinding"]
     assert "nothing is applied" in capsys.readouterr().out
-    assert cli.main(["rhacs", "enforce", "--policy", "Latest tag", "--format", "json"]) == 5
-    assert json.loads(capsys.readouterr().out)["notCarried"][0]["policy"] == "Latest tag"
+    assert cli.main(["rhacs", "enforce", "--policy", "Secure Shell (ssh) Port Exposed", "--format", "json"]) == 5
+    assert json.loads(capsys.readouterr().out)["notCarried"][0]["policy"] == "Secure Shell (ssh) Port Exposed"
 
 
 def test_runtime_needs_an_input(capsys: pytest.CaptureFixture[str], tmp_path: Path) -> None:

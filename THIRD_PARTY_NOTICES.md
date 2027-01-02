@@ -18,6 +18,8 @@ kube-noob bundles derived data and links to public sources. Licenses were verifi
 | RHACS default policy names (references only) | stackrox/stackrox `pkg/defaults/policies/files` | Apache-2.0 | `audit/rules.py` |
 | RHACS default policies: the 89 files as one export, content unchanged, which `rhacs check`, `rhacs runtime` and `rhacs enforce` take where no policies are given | stackrox/stackrox `pkg/defaults/policies/files` @d28ffe96c422734de6fa4710dc4f8aa4e8269df3 | Apache-2.0 | `src/kube_noob/data/rhacs/default_policies.json` |
 | The RHACS policy engine, ported from Go to Python: the criteria with their patterns and values, how they are matched and linked, scopes and exclusions, and what the sensor makes of workloads, Services, Routes, NetworkPolicies, roles and audit events (changed: a third answer for what the input does not hold) | stackrox/stackrox `pkg/booleanpolicy`, `pkg/detection`, `pkg/protoconv/resources`, `sensor/kubernetes/listener/resources`, `compliance/collection/auditlog` @d28ffe96c422734de6fa4710dc4f8aa4e8269df3 | Apache-2.0 | `src/kube_noob/rhacs_engine.py`, `src/kube_noob/rhacs_objects.py` |
+| What RHACS makes of an image, a flow and a touched file before a policy is asked, and how it works out the risk of a workload, ported from Go to Python (changed: a third answer for what the input does not hold) | stackrox/stackrox `pkg/booleanpolicy/augmentedobjs`, `pkg/registries/docker`, `pkg/networkgraph/networkbaseline`, `sensor/common/detector/networkbaseline`, `central/risk` @d28ffe96c422734de6fa4710dc4f8aa4e8269df3 | Apache-2.0 | `src/kube_noob/rhacs_image.py`, `src/kube_noob/rhacs_flow.py`, `src/kube_noob/rhacs_files.py`, `src/kube_noob/rhacs_risk.py` |
+| How Go's `doublestar` matches a path, written anew in Python from its source and its answers | bmatcuk/doublestar v4, Copyright (c) 2014 Bob Matcuk | MIT | `src/kube_noob/doublestar.py` |
 | OpenShift 4.20, 4.21 and 4.22 release notes: known and fixed issues (text, issue ids, versions) | openshift/openshift-docs, branches enterprise-4.20 to enterprise-4.22 (commits in each file) | Apache-2.0 | `src/kube_noob/data/known_issues/*.json` |
 | OpenShift update risks (conditional updates) for targets 4.18 and later: `to`, `from`, `url`, `name`, `message`, `fixedIn`, `matchingRules` of 356 `blocked-edges/*.yaml` files, with each file's path | openshift/cincinnati-graph-data @7572174a551561c30e07e9b5ca6f156ef5cd513c (2026-10-29), "OpenShift update graph data (c) Red Hat, Inc. and contributors" | Apache-2.0 | `src/kube_noob/data/upgrade_risks/*.json` |
 | Ceph health check catalogue: health code names, the summary wording `ceph status` prints, and the Rook and ODF alert names, rule lines and runbook links (meanings, causes, fixes and steps are kube-noob's own words) | ceph/ceph @eb3b634b (`doc/rados/operations/health-checks.rst`, `doc/cephfs/health-messages.rst` and the source files cited per entry); rook/rook @61a8fea1 `deploy/charts/rook-ceph-cluster/prometheus/localrules.yaml`; red-hat-storage/ocs-operator @731e93be `internal/controller/storagecluster/prometheus/localcephrules.yaml` | Ceph docs CC BY-SA 3.0 (cited by section and line, not copied); Ceph code LGPL-2.1 or LGPL-3 (names and message wording cited, no code copied); Rook and ocs-operator Apache-2.0 | `src/kube_noob/data/ceph_health.yaml` |
@@ -74,6 +76,7 @@ dashed and labelled. The lessons' text, the walk and its verdicts are kube-noob'
 | OpenShift's etcd static pod manifest, unmodified below a provenance header | openshift/cluster-etcd-operator `bindata/etcd/pod.yaml` @f3a37e434b476fe7da5d3cdc2c893d1f594a5480 (release-4.18) | Apache-2.0 | `tests/fixtures/control-plane/openshift-etcd-pod.yaml` |
 | RHACS default policies (89 policies as an export, `exclusions` removed) | stackrox/stackrox `pkg/defaults/policies/files` @dce8fb594ee287a5386fece8be1df3ee1adedc72 | Apache-2.0 | `tests/fixtures/rhacs/default-policies-export.json` |
 | A command around the RHACS policy engine; its `roles.go` and the exposure of Services in `world.go` follow the sensor's code | stackrox/stackrox `sensor/kubernetes/listener/resources` @d28ffe96c422734de6fa4710dc4f8aa4e8269df3 | Apache-2.0 | `scripts/rhacs_oracle/stackrox/` |
+| Answers of Go's `doublestar` to made-up patterns and paths | bmatcuk/doublestar v4 | MIT (answers recorded, no code) | `tests/data/rhacs/doublestar_answers.json` |
 | RPM version comparison vectors (91 cases) | rpm-software-management/rpm `tests/rpmvercmp.at` @4f7be32ef288a231893dd4c45d4ef36584e3d4b6 | facts used as test data (rpm is GPL-2.0-or-later / LGPL-2.0-or-later; no code copied) | `tests/test_vuln.py` |
 | Wycheproof test vectors for ECDSA, Ed25519 and RSA signatures (1,098 of them, with the key, message, signature, expected result and flags of each) | C2SP/wycheproof `testvectors_v1` @cb2308fa39a7451e03405ef4796d62dc9924d82d | Apache-2.0 | `tests/data/cosign/wycheproof.json` |
 | A sigstore bundle signed through the public Fulcio and Rekor, and the public trusted root, unmodified | sigstore/sigstore-go `examples/bundle-provenance.json`, `examples/trusted-root-public-good.json` @22d3691c7b8e0c5530fae3c05577690bfef5cd00 (v1.3.0) | Apache-2.0 | `tests/data/cosign/public-good/` |
@@ -127,3 +130,20 @@ affiliates. kube-noob is an independent project, not affiliated with or endorsed
 
 The website is built from this repository's releases by a separate site repository; its own third-party
 notices are published at https://kube-noob.com/notices/.
+
+## The MIT License of bmatcuk/doublestar
+
+Copyright (c) 2014 Bob Matcuk
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the Software without restriction, including without limitation the
+rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit
+persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the
+Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE
+WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.

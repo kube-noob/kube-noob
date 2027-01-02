@@ -1,0 +1,119 @@
+name: rhacs-parity
+
+# What `rhacs` says, held to the code it stands for: StackRox's own policy engine, the CEL of the API server, a real API
+# server and a real Tetragon (G691, G692, G726, G728, G731). Its own workflow, because each job builds or starts
+# something that the unit tests do not have. `tests/test_rhacs_parity.py` holds the same to recorded answers.
+on:
+  # When a pull request is opened, reopened or marked ready, and not on each commit that is pushed: a failed run is a
+  # mail to everybody who watches. After a push, mark the pull request as draft and then as ready to run it again.
+  pull_request:
+    types: [opened, reopened, ready_for_review]
+    paths:
+      - "src/kube_noob/rhacs_cover.py"
+      - "src/kube_noob/rhacs_enforce.py"
+      - "src/kube_noob/rhacs_engine.py"
+      - "src/kube_noob/rhacs_files.py"
+      - "src/kube_noob/rhacs_image.py"
+      - "src/kube_noob/rhacs_kill.py"
+      - "src/kube_noob/rhacs_objects.py"
+      - "src/kube_noob/rhacs_run.py"
+      - "src/kube_noob/doublestar.py"
+      - "src/kube_noob/re2.py"
+      - "scripts/rhacs_parity.py"
+      - "scripts/rhacs_kind_test.py"
+      - "scripts/rhacs_oracle/**"
+      - ".github/workflows/rhacs-parity.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rhacs-parity-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # stackrox/stackrox, 31 December 2026: the commit that the port and the recorded answers were read from
+  STACKROX_COMMIT: d28ffe96c422734de6fa4710dc4f8aa4e8269df3
+  APISERVER_VERSION: v0.37.4
+
+jobs:
+  engines:
+    name: against StackRox's engine and the API server's CEL
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: pip install -e .
+      - name: Build StackRox's engine
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/stackrox
+          git -C /tmp/stackrox init -q
+          git -C /tmp/stackrox fetch -q --depth 1 https://github.com/stackrox/stackrox "${STACKROX_COMMIT}"
+          git -C /tmp/stackrox checkout -q FETCH_HEAD
+          mkdir /tmp/stackrox/cmd_oracle
+          cp scripts/rhacs_oracle/stackrox/*.go /tmp/stackrox/cmd_oracle/
+          go version
+          (cd /tmp/stackrox && GOTOOLCHAIN=auto go build -o /tmp/stackrox-oracle ./cmd_oracle) > /tmp/build.out 2>&1 \
+            || { echo "::error title=StackRox build::$(tail -c 1500 /tmp/build.out | tr '\n' ' ')"; exit 1; }
+      - name: Workloads, processes and requests
+        run: python scripts/rhacs_parity.py --stackrox /tmp/stackrox-oracle --seed "${GITHUB_RUN_NUMBER}" --cases 3000
+      - name: Images, builds and files
+        run: |
+          python scripts/rhacs_parity.py --stackrox /tmp/stackrox-oracle --images --seed "${GITHUB_RUN_NUMBER}" \
+            --cases 4000
+          python scripts/rhacs_parity.py --stackrox /tmp/stackrox-oracle --images --seed 1 --cases 60 \
+            --record stackrox_images.json.gz
+      - name: Build the API server's CEL code
+        run: |
+          set -euo pipefail
+          mkdir /tmp/kn-cel
+          cp scripts/rhacs_oracle/kubernetes/main.go /tmp/kn-cel/
+          cd /tmp/kn-cel
+          (export GOTOOLCHAIN=auto; go mod init kn-cel && go get "k8s.io/apiserver@${APISERVER_VERSION}" && go mod tidy \
+            && go build -o /tmp/kubernetes-oracle .) > /tmp/build.out 2>&1 \
+            || { echo "::error title=CEL build::$(tail -c 1500 /tmp/build.out | tr '\n' ' ')"; exit 1; }
+      - name: The admission policies
+        run: |
+          python scripts/rhacs_parity.py --kubernetes /tmp/kubernetes-oracle --seed "${GITHUB_RUN_NUMBER}" --cases 4000
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: stackrox-images
+          path: stackrox_images.json.gz
+          if-no-files-found: ignore
+
+  cluster:
+    name: on a cluster with Tetragon (Kubernetes ${{ matrix.k8s }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {k8s: "1.33", kind: v0.32.0, kubectl: v1.33.12,
+             node: "kindest/node:v1.33.12@sha256:3f5c8443c620245e4d355cfe09e96a91ead32ceaa569d3f1ca9edf0cb2fe2ff4"}
+          - {k8s: "1.37", kind: v0.33.0, kubectl: v1.37.1,
+             node: "kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5"}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
+        with:
+          install_only: true
+          version: ${{ matrix.kind }}
+          kubectl_version: ${{ matrix.kubectl }}
+      - run: pip install -e .
+      - run: python scripts/rhacs_kind_test.py --image "$NODE_IMAGE" --seed "${GITHUB_RUN_NUMBER}"
+        env:
+          NODE_IMAGE: ${{ matrix.node }}

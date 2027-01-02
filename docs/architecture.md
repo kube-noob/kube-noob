@@ -244,6 +244,12 @@ predicate, so a gap can neither hide in a format nor read as a pass (G272, seven
   what StackRox's sensor makes of it, `kube_noob.rhacs_engine` decides a policy on that with a third answer for what the
   input does not hold, `kube_noob.rhacs_run` asks it about manifests, processes and requests, and
   `kube_noob.rhacs_enforce` writes the policies that Kubernetes can carry as ValidatingAdmissionPolicies.
+- `rhacs image`, `rhacs risk` and `rhacs coverage` (CLI) read files only too. `kube_noob.rhacs_image` makes of a
+  scanner's report what StackRox holds of an image, `kube_noob.rhacs_flow` and `kube_noob.rhacs_files` do it for Hubble's
+  flows and Tetragon's file events (paths are matched by `kube_noob.doublestar`), `kube_noob.rhacs_risk` is Central's
+  ranking, `kube_noob.rhacs_kill` writes Tetragon's tracing policies and `kube_noob.rhacs_cover` works out from all of
+  them what answers and stops each policy. Trust boundary: whoever wrote the reports and the exports; a command line in
+  them was chosen by a program in a pod.
 - `rhacs bypasses`, `rhacs report` and `vuln layers` (CLI) read files only. `kube_noob.rhacs_bypass` follows the
   break-glass annotation, `kube_noob.vuln.layers` puts what a scanner found at the build step that brought it, and
   `kube_noob.rhacs_report` writes both and the policies as one HTML page and as CSV files.

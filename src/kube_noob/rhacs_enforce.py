@@ -13,13 +13,13 @@ import datetime as dt
 import hashlib
 import json
 import re
-from collections.abc import Iterable, Sequence
-from dataclasses import dataclass, field
+from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from kube_noob import rhacs_engine as eng
+from kube_noob import rhacs_image, sanitize
 from kube_noob import rhacs_objects as objects
-from kube_noob import sanitize
 
 Obj = dict[str, Any]
 
@@ -29,8 +29,8 @@ class CannotCarry(ValueError):
 
 
 def lit(text: str) -> str:
-    """A CEL string. JSON's escapes are among CEL's."""
-    return json.dumps(text)
+    """A CEL string. JSON's escapes are among CEL's, but for the pairs that it writes for a rare letter."""
+    return json.dumps(text, ensure_ascii=False)
 
 
 @dataclass
@@ -225,6 +225,127 @@ _CONTAINER = {
     "Privileged Container": _flag("privileged"),
     "Read-Only Root Filesystem": _flag("readOnlyRootFilesystem"),
 }
+#: Settings of a container that are there or not.
+_SET = {"Liveness Probe Defined": "livenessProbe", "Readiness Probe Defined": "readinessProbe"}
+_AMOUNTS = {
+    "Container CPU Limit": ("limits", "cpu"), "Container CPU Request": ("requests", "cpu"),
+    "Container Memory Limit": ("limits", "memory"), "Container Memory Request": ("requests", "memory"),
+}  # fmt: skip
+
+
+def _probe(field_: str) -> str:
+    """``rhacs_objects._probe``: a probe of which every part is empty is none."""
+    held = f"c.{field_}"
+    kinds = " || ".join(f"has({held}.{k})" for k in ("exec", "httpGet", "tcpSocket", "grpc",
+                                                     "terminationGracePeriodSeconds"))  # fmt: skip
+    numbers = " || ".join(f"(has({held}.{k}) && {held}.{k} != 0)" for k in objects._PROBE_NUMBERS)
+    return f"has({held}) && ({kinds} || {numbers})"
+
+
+def _amount(q: eng.Query) -> str:
+    """An amount of a container held to a number of cores or of megabytes, as StackRox compares the two."""
+    side, what = _AMOUNTS[q.name]
+    held = f"(has(c.resources) && has(c.resources.{side}) && '{what}' in c.resources.{side} ? " \
+           f"quantity(string(c.resources.{side}['{what}'])) : quantity('0'))"  # fmt: skip
+    unit, word = (10**9, "n") if what == "cpu" else (1048576, "")  # StackRox rounds a part of a byte up to a whole one
+    parts = []
+    for value, test in zip(q.values, q.tests, strict=True):
+        op, rest = eng._ops(value)
+        number = float(rest)
+        above, below = (test, test) if op else _about_equal(number)
+        least = None if op in ("<", "<=") else _edge(above, number, unit, True)
+        most = None if op in (">", ">=") else _edge(below, number, unit, False)
+        parts.append(" && ".join(f"{held}.compareTo(quantity('{n}{word}')) {sign} 0"
+                                 for n, sign in ((None if least is None else least - 1, ">"), (most, "<="))
+                                 if n is not None))  # fmt: skip
+    return _joined(parts, q.every, q.negate)
+
+
+def _about_equal(number: float) -> tuple[Callable[[float], bool], Callable[[float], bool]]:
+    """StackRox takes two numbers for one where they are nearer than a ten thousandth."""
+    return lambda x: x > number - 1e-4, lambda x: x < number + 1e-4
+
+
+def _edge(test: Callable[[float], bool], number: float, unit: int, up: bool) -> int:
+    """The last amount, in the finest unit that Kubernetes has, on this side of the number that still passes.
+
+    StackRox keeps an amount in 32 bits and the number of the policy in 64. 100m is 0.1 in the first and a little more
+    than 0.1 in the second, so that ``<= 0.1`` does not hold for it."""
+    middle = round(number * unit)
+    wide = abs(middle) // 1_000_000 + unit  # More than what 32 bits round away
+    fails, holds = (middle - wide, middle + wide) if up else (middle + wide, middle - wide)
+    while abs(holds - fails) > 1:
+        at = (holds + fails) // 2
+        holds, fails = (at, fails) if test(eng.f32(at / unit)) else (holds, at)
+    return holds
+
+
+def _drops(s: eng.Section) -> list[str]:
+    """Capabilities that have to be dropped. StackRox writes two queries for it where ALL is none of them, and holds
+    the rest of the section to a container where one of the two matched, whichever container the other one is of."""
+    held = "(has(c.securityContext) && has(c.securityContext.capabilities) && has(c.securityContext." \
+           "capabilities.drop) ? c.securityContext.capabilities.drop : [])"  # fmt: skip
+    asked = [q for q in s.queries if q.name == "Drop Capabilities"]
+    parts = []
+    for q in asked:
+        values = ["ALL"] if len(asked) == 2 and q is asked[0] else list(q.values)
+        # The first of the two is a word that the dropped one begins with, and the other the whole word
+        test = "x.lowerAscii().startsWith('all')" if values == ["ALL"] and len(asked) == 2 and q is asked[0] else ""
+        caps = [f"{held}.exists(x, {test or f'x.lowerAscii() == {lit(v.lower())}'})" for v in values]
+        parts.append(_joined(caps, q.every, True))
+    return parts
+
+
+def _environment(q: eng.Query) -> str:
+    """A variable by where it comes from, its name and its value: the values of a policy are patterns of all three."""
+    source = ("(!has(e.valueFrom) ? 'RAW' : has(e.valueFrom.secretKeyRef) ? 'SECRET_KEY' : has(e.valueFrom."
+              "configMapKeyRef) ? 'CONFIG_MAP_KEY' : has(e.valueFrom.fieldRef) ? 'FIELD' : has(e.valueFrom."
+              "resourceFieldRef) ? 'RESOURCE_FIELD' : 'UNKNOWN')")  # fmt: skip
+    parts = []
+    for v in q.values:
+        where, name, value = v.split("=", 2)
+        if value not in ("", ".*"):
+            raise CannotCarry(f"{q.name}: a pattern of a value, and what a reference holds StackRox spells in words of "
+                              "its own")  # fmt: skip
+        # Its "." stops at the end of a line, so a value of more lines is none that it matches
+        one_line = "(has(e.valueFrom) || !has(e.value) || !e.value.contains('\\n'))"
+        asked = (_full(eng.whole_text(where or ".*"), source), _full(eng.whole_text(name or ".*"), "e.name"), one_line)
+        parts.append(" && ".join(asked))
+    held = "(has(c.env) ? c.env : [])"
+    return _joined([f"{held}.exists(e, {p})" for p in parts], q.every, False) if len(parts) == 1 or not q.every else (
+        f"{held}.exists(e, {' && '.join(f'({p})' for p in parts)})")  # fmt: skip
+
+
+#: The parts of an image's name, as Docker reads it: what stands before a digest, its last part, and its first.
+_BARE = "c.image.split('@')[0]"
+_LAST = f"{_BARE}.split('/')[{_BARE}.split('/').size() - 1]"
+_FIRST = f"{_BARE}.split('/')[0]"
+_HOSTED = (f"({_BARE}.contains('/') && ({_FIRST}.contains('.') || {_FIRST}.contains(':') || {_FIRST} == 'localhost' || "
+           f"{_FIRST}.lowerAscii() != {_FIRST}))")  # fmt: skip
+_HUB = f"(!{_HOSTED} || {_FIRST} in ['docker.io', 'index.docker.io'])"
+_PATH = (f"({_HOSTED} ? {_BARE}.substring({_BARE}.indexOf('/') + 1) : {_BARE})")  # fmt: skip
+_UNTAGGED = f"({_LAST}.contains(':') ? {_PATH}.substring(0, {_PATH}.lastIndexOf(':')) : {_PATH})"
+_IMAGES = {
+    "Image Tag": f"({_LAST}.contains(':') ? {_LAST}.substring({_LAST}.indexOf(':') + 1) : c.image.contains('@') ? "
+                 "'' : 'latest')",
+    "Image Registry": f"({_HUB} ? 'docker.io' : {_FIRST})",
+    "Image Remote": f"({_HUB} && !{_UNTAGGED}.contains('/') ? 'library/' + {_UNTAGGED} : {_UNTAGGED})",
+}  # fmt: skip
+#: What the kubelet can pull at all. Of any other name StackRox reads no part.
+_READABLE = objects._REFERENCE.pattern.removesuffix(r"\Z")
+_SECCOMP = {"unconfined": "'Unconfined'", "localhost": "'Localhost'"}
+
+
+def _seccomp(q: eng.Query) -> str:
+    """The profile of the container, or the pod's where it has none. Where neither has one there is nothing to hold."""
+    own = "has(c.securityContext) && has(c.securityContext.seccompProfile)"
+    pod = "has(variables.pod.securityContext) && has(variables.pod.securityContext.seccompProfile)"
+    kind = f"({own} ? c.securityContext.seccompProfile.type : variables.pod.securityContext.seccompProfile.type)"
+    parts = [f"{kind} == {_SECCOMP[v.lower()]}" if v.lower() in _SECCOMP else
+             f"!({kind} in ['Unconfined', 'Localhost'])" for v in q.values]  # fmt: skip
+    return f"(({own}) || ({pod})) && ({_joined(parts, q.every, q.negate)})"
+
+
 _KINDS = [
     {"apiGroups": ["apps"], "apiVersions": ["v1"], "operations": ["CREATE", "UPDATE"],
      "resources": ["deployments", "daemonsets", "statefulsets", "replicasets"]},
@@ -310,23 +431,64 @@ def _map(q: eng.Query, labels: str) -> str:
     return _joined(there, q.every, False)
 
 
+def _scanned(s: eng.Section, facts: Sequence[rhacs_image.Facts], notes: list[str]) -> str:
+    """The criteria that only an image answers, as the list of the scanned images that meet them.
+
+    The API server knows an image by its digest, or by its name and tag where the workload gives no digest."""
+    if "Unscanned Image" in s.image:
+        raise CannotCarry("Unscanned Image: a list names images that were scanned. `policy images --only-scanned` lets "
+                          "those in and no other")  # fmt: skip
+    image = [q for q in s.queries if q.name in s.image]
+    asked = replace(s, queries=tuple(image), context=())
+    digests: set[str] = set()
+    names: set[str] = set()
+    unsure = []
+    nobody = {"Registry": "", "Remote": "", "Tag": ""}
+    for digest, name in rhacs_image.named(facts):  # Each as `rhacs check` has it, with every report that is about it
+        f = rhacs_image.about(facts, digest, name)
+        held = rhacs_image.of(f, {"Id": digest or next(iter(sorted(f.digests)), ""), "Name": name or nobody})
+        a = eng._ask(asked, {"Containers": [{"Name": "", "Image": held}]}, eng.PATHS, True, [])
+        if a.word == eng.UNKNOWN:
+            unsure.append(digest[:19] if digest and name is None else f.label)
+        elif a.word == eng.YES and digest:
+            digests.add(digest)
+        elif a.word == eng.YES and name is not None and name["Tag"]:
+            names.add(f"{name['Registry']}/{name['Remote']}:{name['Tag']}")
+    if not digests and not names:
+        if not facts:
+            raise CannotCarry(f"{s.image[0]}: what is in an image is not known to the API server (-r, the reports of a "
+                              "scanner)")  # fmt: skip
+        if unsure:
+            raise CannotCarry(f"{s.image[0]}: the reports do not settle it for {', '.join(dict.fromkeys(unsure))[:99]}")
+        raise CannotCarry(f"{s.image[0]}: none of the images of the reports meets it")
+    if unsure:
+        notes.append(f"{s.image[0]}: let through because the report does not settle it: "
+                     f"{', '.join(dict.fromkeys(unsure))[:300]}")  # fmt: skip
+    notes.append(f"an image without a report here is let through, and the list is as old as the reports: "
+                 f"{len(digests)} digests and {len(names)} tags")  # fmt: skip
+    whole = f"{_IMAGES['Image Registry']} + '/' + {_IMAGES['Image Remote']} + ':' + {_IMAGES['Image Tag']}"
+    return (f"!has(c.image) ? false : c.image.contains('@') ? c.image.split('@')[1] in {json.dumps(sorted(digests))} : "
+            f"({whole}) in {json.dumps(sorted(names))}")  # fmt: skip
+
+
 def _workload(
-    p: eng.Policy, cluster: str, notes: list[str], now: dt.datetime
+    p: eng.Policy, cluster: str, notes: list[str], now: dt.datetime, facts: Sequence[rhacs_image.Facts] = ()
 ) -> tuple[list[Obj], list[str], str, list[Obj]]:
     sections = []
     matching: list[Obj] = []
     for s in p.sections:
         pod: list[str] = []
-        container: list[str] = []
+        container: list[str] = [_scanned(s, facts, notes)] if s.image else []
         mounts = [q for q in s.queries if q.name in _VOLUME]
-        if len({q.label for q in s.queries}) != len(s.queries):
+        labels = [q.label for q in s.queries if q.name != "Drop Capabilities" and q.name not in s.image]
+        if len(set(labels)) != len(labels):
             raise CannotCarry("two criteria about one field, which StackRox does not hold to one place")
         if mounts:
             made, asks = _mounts(mounts, f"volumes{len(matching)}")
             matching.append(made)
             container.append(asks)
         for q in s.queries:
-            if q.name in _VOLUME:
+            if q.name in _VOLUME or q.name in s.image:
                 continue
             if q.name in _POD or q.name in _CONTAINER:
                 wanted = {eng._true(v) for v in q.values}
@@ -347,6 +509,32 @@ def _workload(
                 container.append(_joined(caps, q.every, False))
             elif q.name == "Container Name":
                 container.append(_asks(q, "c.name"))
+            elif q.name in _SET:
+                wanted = {eng._true(v) for v in q.values}
+                if len(wanted) != 1:
+                    raise CannotCarry(f"{q.name}: true and false at once")
+                held = _probe(_SET[q.name])
+                container.append(held if (True in wanted) is not q.negate else f"!({held})")
+            elif q.name in _AMOUNTS:
+                container.append(_amount(q))
+            elif q.name == "Drop Capabilities":
+                each = _drops(s)
+                container.append(" || ".join(f"({x})" for x in each))
+                if len(each) > 1:
+                    pod += [f"variables.containers.exists(c, {x})" for x in each]
+            elif q.name == "Environment Variable":
+                container.append(_environment(q))
+            elif q.name in _IMAGES:
+                container.append(
+                    _asks(
+                        q, f"(has(c.image) && c.image.matches({lit('^' + _READABLE + '$')}) ? {_IMAGES[q.name]} : '')"
+                    )
+                )
+            elif q.name == "Seccomp Profile Type":
+                container.append(_seccomp(q))
+            elif q.name == "AppArmor Profile":
+                key = "('container.apparmor.security.beta.kubernetes.io/' + c.name)"
+                container.append(_asks(q, f"({key} in variables.annotations ? variables.annotations[{key}] : '')"))
             else:
                 raise CannotCarry(f"{q.name}: not carried over")
         parts = [f"({x})" for x in pod]
@@ -405,29 +593,31 @@ _ENFORCES = {
 
 
 def compile_policy(
-    p: eng.Policy, *, cluster: str = "", action: str = "", pods: bool = False, now: dt.datetime | None = None
-) -> Compiled:
+    p: eng.Policy, *, cluster: str = "", action: str = "", pods: bool = False,
+    facts: Sequence[rhacs_image.Facts] = (), now: dt.datetime | None = None, spare: bool = False,
+    break_glass: bool = False,
+) -> Compiled:  # fmt: skip
     """The policy and its binding, or :class:`CannotCarry`. Without ``action`` it denies where Central would block.
 
-    ``pods`` takes a pod's name for that of its workload where an exclusion names one."""
+    ``pods`` takes a pod's name for that of its workload where an exclusion names one. ``spare`` leaves alone what the
+    cluster needs to run, as Central's admission controller does, and ``break_glass`` honours its annotation."""
     now = now or dt.datetime.now(dt.UTC)
     notes = list(p.notes)
     if dead := [n for s in p.sections for n in s.never]:
         raise CannotCarry(f"{dead[0]}: no value of it can match, so it guards nothing in Central either")
-    image = [n for s in p.sections for n in s.image]
-    if image:
-        raise CannotCarry(f"{image[0]}: what is in an image is not known to the API server")
+    if p.layers and any(s.image for s in p.sections):
+        raise CannotCarry("it leaves out layers of an image, and no list of images does")
     if p.source in (eng.AUDIT, eng.NODE):
         raise CannotCarry("it is about the audit log" if p.source == eng.AUDIT else "it is about a node")
     if "RUNTIME" in p.stages:
         if any(eng.KUBE not in s.kinds for s in p.sections):
-            raise CannotCarry("it is about what runs in a container, which no request asks for")
+            raise CannotCarry("it is about what runs in a container, which no request asks for (--tetragon)")
         what = "connect"
         rules, about, wrong = _connect(p, cluster, notes, now, pods)
         more: list[Obj] = []
     elif "DEPLOY" in p.stages:
         what = "workload"
-        rules, about, wrong, more = _workload(p, cluster, notes, now)
+        rules, about, wrong, more = _workload(p, cluster, notes, now, facts)
     else:
         raise CannotCarry("it is only about the build")
     if what == "connect":
@@ -451,6 +641,7 @@ def compile_policy(
         conditions.append({"name": "not-of-a-workload", "expression":
                            "!(has(object.metadata.ownerReferences) && object.metadata.ownerReferences.size() > 0 && "
                            f"request.userInfo.username.matches({lit(_MAKERS)}))"})  # fmt: skip
+    conditions += _spared(what == "workload", spare, break_glass, notes)
     name = _name(p)
     said = f"!({' && '.join(f'({x})' for x in [*about, wrong])})"
     used = _used(variables, said)
@@ -480,14 +671,60 @@ def compile_policy(
     return Compiled(p.name, name, acts, [body, binding], notes)
 
 
+#: The namespaces that a cluster and its add-ons run in. Central's own pattern takes `kubeshop` for one as well.
+_SYSTEM = "^(kube-.*|openshift|openshift-.*|redhat-.*|istio-system|stackrox)$"
+_ACCOUNT = "^system:serviceaccount:(kube-[^:]*|openshift|openshift-[^:]*|redhat-[^:]*|istio-system):.*$"
+_BLESSED = ["system:kube-scheduler", "system:kube-controller-manager", "system:kube-proxy"]
+
+
+def _spared(workload: bool, spare: bool, break_glass: bool, notes: list[str]) -> list[Obj]:
+    """``shouldBypass`` of StackRox's admission controller, as conditions under which the policy is not asked.
+
+    Without them a policy keeps kube-proxy from being rolled out, and the garbage collector from taking the finalizer
+    off a workload that is there already."""
+    out: list[Obj] = []
+    if spare:
+        user = "(has(request.userInfo.username) ? request.userInfo.username : '')"
+        groups = "(has(request.userInfo.groups) ? request.userInfo.groups : [])"
+        if workload:
+            space = "(has(request.namespace) ? request.namespace : '')"
+            out.append({"name": "not-in-a-namespace-of-the-system", "expression":
+                        f"!{space}.matches({lit(_SYSTEM)}) || {space} == 'openshift-operators'"})  # fmt: skip
+        out.append({"name": "not-by-the-system", "expression":
+                    f"!({user}.matches({lit(_ACCOUNT)}) || {user} in {json.dumps(_BLESSED)} || "
+                    f"'system:nodes' in {groups})"})  # fmt: skip
+        notes.append("the system's own namespaces and accounts are left alone, as Central's admission controller does "
+                     "(--everywhere asks it of them too); users and groups that Central is told to spare are not "
+                     "known here" if workload else
+                     "the system's own accounts are left alone, as Central's admission controller does "
+                     "(--everywhere)")  # fmt: skip
+    if workload:
+        notes.append("scaling is not asked about: the request holds no pod, and Central looks the workload up")
+        if break_glass:
+            key = lit("admission.stackrox.io/break-glass")
+            out.append({"name": "no-break-glass", "expression":
+                        f"!(has(object.metadata.annotations) && {key} in object.metadata.annotations)"})  # fmt: skip
+        else:
+            notes.append("the annotation admission.stackrox.io/break-glass gets nobody past this (--break-glass)")
+    return out
+
+
 def compile_all(
-    policies: Iterable[eng.Policy], *, cluster: str = "", action: str = "", pods: bool = False
+    policies: Iterable[eng.Policy],
+    *,
+    spare: bool = False,
+    break_glass: bool = False,
+    cluster: str = "",
+    action: str = "",
+    pods: bool = False,
+    facts: Sequence[rhacs_image.Facts] = (),
 ) -> tuple[list[Compiled], list[Obj]]:
     done: list[Compiled] = []
     left: list[Obj] = []
     for p in policies:
         try:
-            made = compile_policy(p, cluster=cluster, action=action, pods=pods)
+            made = compile_policy(p, cluster=cluster, action=action, pods=pods, facts=facts, spare=spare,
+                                  break_glass=break_glass)  # fmt: skip
             if any(made.name == c.name for c in done):
                 raise CannotCarry("another policy here has the same name and id, and one would replace the other")
             done.append(made)

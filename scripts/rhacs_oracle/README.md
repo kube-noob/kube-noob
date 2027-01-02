@@ -11,6 +11,7 @@ git clone --depth 1 https://github.com/stackrox/stackrox
 mkdir stackrox/cmd_oracle && cp scripts/rhacs_oracle/stackrox/*.go stackrox/cmd_oracle/
 (cd stackrox && go build -o ../stackrox-oracle ./cmd_oracle)
 python scripts/rhacs_parity.py --stackrox ./stackrox-oracle --seed 1 --cases 2000
+python scripts/rhacs_parity.py --stackrox ./stackrox-oracle --images --seed 1 --cases 2000
 ```
 
 **The API server's CEL code.** `kubernetes/` compiles the variables, conditions and validations of a

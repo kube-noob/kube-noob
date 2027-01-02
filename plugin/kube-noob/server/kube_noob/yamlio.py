@@ -653,6 +653,13 @@ def dump_yaml(obj: Any, **kwargs: Any) -> str:
     return str(yaml.dump(obj, Dumper=TerminalSafeDumper, **kwargs))
 
 
+def unshared(value: Any) -> Any:
+    """The same with each part its own, so that what is written has no aliases (``&id001``) in it."""
+    if isinstance(value, dict):
+        return {k: unshared(v) for k, v in value.items()}
+    return [unshared(v) for v in value] if isinstance(value, list) else value
+
+
 class _Dumper(TerminalSafeDumper):
     pass
 

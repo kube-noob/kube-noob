@@ -1225,16 +1225,23 @@ offline lock only an in-cluster Central (`*.svc`).
 
 ### Can the RHACS policies be asked without Central, and enforced without its admission controller?
 
-`rhacs check` asks the deploy-time policies about manifests, and `rhacs runtime` asks the runtime policies about what
-Tetragon and the API server wrote down. Both decide a policy as StackRox's own engine does. The policies come from an
+`rhacs check` asks the deploy-time policies about manifests, `rhacs image` the build-time policies about an image, and
+`rhacs runtime` the runtime policies about what Tetragon, Hubble and the API server wrote down. They decide a policy as
+StackRox's own engine does. `rhacs coverage` says for each policy which of them answers it and what can block it. The policies come from an
 export, from `SecurityPolicy` resources in Git, or from StackRox itself: the 89 it comes with are asked where `-p` is
 not given.
 
 ```bash
-kube-noob rhacs check -f k8s/ -p policies.json --no-image --format text
+kube-noob rhacs coverage -p policies.json --format text
+trivy image -f json --list-all-pkgs -o app.json registry/app:1.2
+kube-noob rhacs image -r app.json -p policies.json --format text
+kube-noob rhacs check -f k8s/ -r app.json -p policies.json --format text
 kube-noob rhacs runtime --events tetragon.log --audit-log audit.log -f k8s/ --format text
 kube-noob rhacs runtime --events today.log --learned last-week.log --policy 'Unauthorized Process*' --format text
+kube-noob rhacs runtime --flows today.json --learned-flows last-week.json -f k8s/ --format text
+kube-noob rhacs risk -f export.yaml -r app.json --complete --format text
 kube-noob rhacs enforce --policy 'Kubernetes Actions*' --action Deny --exclude-by-pod-name -o guards.yaml
+kube-noob rhacs enforce --tetragon --partly -r app.json -o guards.yaml
 ```
 
 | | RHACS | kube-noob |
@@ -1244,9 +1251,12 @@ kube-noob rhacs enforce --policy 'Kubernetes Actions*' --action Deny --exclude-b
 | A policy that can never be violated | taken without a word | named, and exit 1 |
 | A list of every Secret | its reader drops it before a policy is asked | named under what Central never sees |
 | An exec by somebody who acts as another | the policy is told the other | both are named |
-| An image's packages and holes | scanned by it | not asked here: `vuln report` reads a scanner's report |
-| Network flows, files that were touched | yes | no, and each such policy is named |
-| Stopping a process that runs | kills the pod | no: `enforce` stops the request, `respond` writes the containment |
+| An image's packages and holes | scanned by it | from a report of Trivy, Grype, `vuln scan` or Central (`-r`) |
+| Network flows | its own collector, a baseline that somebody locks | Hubble's export, an earlier one as the baseline |
+| Files that were touched | its own agent | Tetragon's export, with the tracing policy that `enforce --tetragon` writes |
+| Stopping a process that runs | deletes the pod, after it ran | the kernel ends it before it runs (`enforce --tetragon --action Deny`) |
+| The risk of a workload | a number, with the history of its alerts | the same number from files, with what is missing |
+| The 89 policies it comes with | all asked, and blocked where you say so | all can be answered, 68 can be blocked |
 
 What an event does not hold is not decided. A process whose parent is not in the export, a command line that the
 sensor cut, a pod whose workload is in no file: each is reported with what is missing. A baseline is an earlier export
@@ -1258,8 +1268,25 @@ named and not written, since one that guards less under the same name would look
 workload is one of those for an exec, because the request names only the pod: `--exclude-by-pod-name` takes the pod's
 name for it, which is wider. Nothing is applied. Try it with `--action Warn` first.
 
+A policy on images becomes the list of the images in your reports (`-r`) that violate it, by digest and by tag. An image
+without a report is let through: `policy images --only-scanned` is the stricter way. `--tetragon` adds a tracing policy
+for each policy on the name of a program, and one that makes Tetragon tell of files. A policy that asks for more than a
+name (arguments, a user, a parent) is not written, since a kill by the name alone would reach more. `--partly` writes
+what can be said and names what is left out.
+
+The cluster's own namespaces and accounts (`kube-system`, `openshift-*`, nodes, the garbage collector) are left alone,
+as Central's admission controller leaves them. `--everywhere` asks them too. Central also lets a workload past that has
+the break-glass annotation. This does so only with `--break-glass`.
+
+A kill by name stops a habit and no attacker: a copy of the program under another name runs, here and with RHACS.
+
 How it is held to the originals: `scripts/rhacs_parity.py` asks StackRox's engine and the API server's CEL code the
-same made-up questions, and a part of the answers is kept in `tests/data/rhacs/`. No cluster was asked.
+same made-up questions, and a part of the answers is kept in `tests/data/rhacs/`. The workflow `rhacs-parity` makes
+the comparison again when one of these files changes, and tries the guards on a cluster with Tetragon
+(`scripts/rhacs_kind_test.py`).
+
+What RHACS does and this does not: it keeps no alerts between two runs, has no deferral of a CVE with an end, does not
+follow a cluster by itself and has no console. Nodes are not scanned.
 
 ### Who used break-glass to get past RHACS, and what did it go past?
 

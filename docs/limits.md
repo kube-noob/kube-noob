@@ -326,6 +326,10 @@ distributions and not yet to a large set of real images against Trivy and Grype,
 `kube-noob vuln verdict` does not take vulnerability matching away from Trivy or Grype. It reads a report they already
 wrote and says whether a change of image is allowed, refused, or not determined. An empty report is not determined.
 
+`kube-noob rhacs` answers RHACS's policies from files and is as good as they are. A scanner's report that was made with
+a filter does not say so. Tetragon and Hubble do not write down all that they missed. It keeps no alerts between runs,
+does not follow a cluster by itself and does not scan nodes. A program that is killed by its name runs under another.
+
 ## Compliance mappings are evidence, not conclusions
 
 kube-noob maps findings to NIST SP 800-53 controls and names the matching RHACS policies. That is traceable technical
