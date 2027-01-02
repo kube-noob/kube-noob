@@ -77,6 +77,7 @@ def instruction(text: str) -> tuple[str, bool]:
     found = bool(shapes.scan_text(text[:20_000], "", limit=1))
     lines = said.splitlines() or [""]
     said = lines[0] + (" (and more lines)" if len(lines) > 1 else "")  # What a here-document holds is a file's content
+    said = said[:4000]
     for form in _GIVEN:
         said, n = form.subn(r"\1****", said)
         found = found or n > 0
@@ -86,9 +87,114 @@ def instruction(text: str) -> tuple[str, bool]:
     return sanitize.one_line(said)[:400], found
 
 
+#: Flags of one letter that are a password, for the programs where they are
+_SHORT = {
+    "-p": ("mysql", "mysqldump", "mysqladmin", "mariadb", "mariadb-dump", "sshpass", "mongo", "mongosh", "mongodump",
+           "mongorestore", "useradd", "usermod"),
+    "-P": ("unzip", "zip", "sqlcmd", "bcp"), "-w": ("ldapsearch", "ldapadd", "ldapmodify", "ldapwhoami"),
+    "-a": ("redis-cli",), "-u": ("curl",), "-U": ("curl",),
+}  # fmt: skip
+#: Programs whose -p is a password when they log in, and a port or a platform else
+_LOGS_IN = frozenset({"docker", "podman", "helm", "oc", "az", "skopeo", "buildah", "crane", "regctl", "nerdctl"})
+_WORD = re.compile(r"(?:\"[^\"]*\"|'[^']*'|[^\s\"']|[\"'])+")
+_JSON = re.compile(r"(\\?\"([\w.-]{1,64})\\?\"\s{0,3}:\s{0,3}\\?\")([^\"\\]*)")
+_USER_AT = re.compile(r"(://[^/\s:@]{0,200}:)[^/\s@]+(?=@)")
+_SPLIT = re.compile(r"[._-]+|(?<=[a-z])(?=[A-Z])")
+_SECRET = frozenset({"password", "passwd", "passphrase", "pass", "pwd", "pw", "secret", "secrets", "token", "apikey",
+                     "credential", "credentials", "storepass", "keypass", "passin", "passout", "authorization",
+                     "accesskey", "privatekey"})  # fmt: skip
+#: A name that ends like this is about where the secret is, or how it has to be
+_ABOUT = frozenset({"file", "path", "dir", "stdin", "env", "name", "url", "uri", "config", "ttl", "length", "policy",
+                    "ref", "id", "type", "expiry", "duration", "mount"})  # fmt: skip
+
+
+def _sounds_secret(name: str) -> bool:
+    parts = [x.lower() for x in _SPLIT.split(name[-120:]) if x]
+    if not parts or parts[-1] in _ABOUT:
+        return False
+    joined = "".join(parts)
+    return bool(_SECRET & set(parts)) or any(
+        x in joined for x in ("password", "passwd", "secret", "apikey", "accesskey", "privatekey")) or parts[
+        -1].endswith("pass")  # fmt: skip
+
+
+def masked(command: str, depth: int = 0) -> str:
+    """A command and its arguments on one line, without the credentials that were given to it.
+
+    What it does not know it shows, so this is a help and no promise."""
+    text = sanitize.one_line(command)[:2000]
+    text = _JSON.sub(lambda m: m.group(1) + ("****" if _sounds_secret(m.group(2)) else m.group(3)), text)
+    text = _USER_AT.sub(r"\1****", text)
+    piped = "chpasswd" in text
+    out: list[str] = []
+    tool, login, hide = "", False, 0
+    for word in _WORD.findall(text):
+        bare = word.strip("\"'")
+        if hide < 0:  # A user and a password
+            out.append(f"{bare.partition(':')[0]}:****" if ":" in bare else word)
+            hide = 0
+            continue
+        if hide:
+            hide -= 1
+            if not (bare.startswith("-") and len(bare) > 1):
+                out.append("****")
+                hide += bare.lower() in ("bearer", "basic", "token")
+                continue
+            hide = 0
+        if word in ("&&", "||", "|", ";", "&"):
+            tool, login = "", False
+        elif " " in bare and depth < 3 and not _header(bare):
+            out.append(word.replace(bare, masked(bare, depth + 1)) if bare in word else word)
+            continue
+        base = bare.rpartition("/")[2]
+        if not bare.startswith("-") and (base in _LOGS_IN or any(base in x for x in _SHORT.values())):
+            tool = tool or base
+        login = login or bare == "login"
+        said, more = _shown(word, bare, tool, login)
+        if piped and ":" in bare and "/" not in bare:
+            said = f"{bare.partition(':')[0]}:****"
+        out.append(said)
+        hide = more
+    if out and "htpasswd" in text and re.search(r"(?:^|\s)-\w{0,6}b", text):
+        out[-1] = "****"
+    text = " ".join(out)
+    if shapes.scan_text(text.replace("****", ""), "", limit=1):
+        return f"{out[0]} (arguments withheld: they hold a secret)"
+    return text
+
+
+def _header(text: str) -> bool:
+    return _sounds_secret(text.partition(":")[0]) and ":" in text and " " not in text.partition(":")[0]
+
+
+def _shown(word: str, bare: str, tool: str, login: bool) -> tuple[str, int]:
+    """A word as it is shown, and how many after it are hidden."""
+    if _header(bare):  # X-Api-Key: and its value, in one word or in the next
+        return f"{bare.partition(':')[0]}: ****" if bare.partition(":")[2].strip() else word, int(bare.endswith(":"))
+    name, equal, value = bare.partition("=")
+    if equal and _sounds_secret(name.lstrip("-")):
+        return (f"{name}=****" if value else word), 0
+    if bare.startswith("-"):
+        flag = name.lstrip("-")
+        if bare.startswith("--") and flag in ("user", "proxy-user"):
+            return (f"{name}={value.partition(':')[0]}:****" if ":" in value else word), 0 if equal else -1
+        if not equal and len(flag) > 1 and _sounds_secret(flag):
+            return word, 1
+        short = bare[:2]
+        if tool in _SHORT.get(short, ()) or (short == "-p" and tool in _LOGS_IN and login):
+            rest = bare[2:]
+            if tool == "curl":
+                return (f"{short}{rest.partition(':')[0]}:****" if ":" in rest else word), -1 if not rest else 0
+            return (f"{short}****", 0) if rest else (word, 1)
+    if bare.startswith("pass:"):
+        return "pass:****", 0
+    return word, 0
+
+
 #: What follows a name that sounds like a credential, up to the next space.
 _ASSIGNED = re.compile(
-    r"(?i)([\w.-]*(?:passw|passwd|pwd|secret|token|api_?key|credential|private_?key|access_?key|auth)[\w.-]*\s?[=:]\s?)"
+    r"(?i)([\w.-]{0,64}(?:passw|passwd|pwd|secret|token|api_?key|credential|private_?key|access_?key|auth)"
+    r"[\w.-]{0,64}\s?[=:]\s?)"
     r"(\"[^\"]*\"|'[^']*'|\S+)"
 )
 #: Credentials that are told by how they are given: a header, a user of a URL or of curl, a line of a .netrc.

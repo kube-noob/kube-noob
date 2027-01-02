@@ -894,6 +894,8 @@ DRIVEN: dict[str, list[list[str]]] = {
     "rhacs bypasses": [["-f", "M", "--audit-log", "AL"], ["--format", "json", "-f", "M"]],
     "rhacs report": [["-f", "M", "--audit-log", "AL", "-o", "OUTY"], ["--format", "json", "-f", "M"]],
     "rhacs enforce": [["--policy", "Kube*"], ["--format", "json"], ["--policy", "Priv*", "-o", "OUTY"]],
+    "rhacs risk": [["-f", "M"], ["--format", "json", "-f", "M"]],
+    "rhacs coverage": [["--policy", "Kube*"], ["--format", "json"]],
     "policy materialize": [
         ["-p", "KG", "-f", "ON"],
         ["--format", "json", "-p", "KG", "-f", "ON"],
@@ -1181,6 +1183,7 @@ NOT_DRIVEN: dict[str, str] = {
             "posture diff",
             "posture report",
             "rhacs compare",
+            "rhacs image",
             "vuln act",
             "vuln affected",
             "vuln compare",

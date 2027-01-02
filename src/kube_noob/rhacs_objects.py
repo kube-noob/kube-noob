@@ -162,6 +162,14 @@ def image(text: str) -> Obj:
     return {"Id": m.group(3) or "", "Name": {"Registry": n.group(1) or "", "Remote": n.group(2), "Tag": tag}}
 
 
+#: What somebody who has only a manifest does not know of an image.
+UNSCANNED = eng.Unseen("what is in the image")
+
+
+def unseen_image(why: eng.Unseen = UNSCANNED) -> Obj:
+    return {"Metadata": why, "Scan": why, "Scanned": why, "SignatureVerificationData": why}
+
+
 # -- a workload --------------------------------------------------------------------------------------------------------
 
 #: The type StackRox gives a volume, and which fields of it are its source.
@@ -247,6 +255,13 @@ def _seccomp(*contexts: Obj) -> Obj | None:
     return None
 
 
+def _within(m: Obj, at: str) -> Any:
+    """The part of a volume that is mounted, where it is not all of it."""
+    if _text(m.get("subPathExpr"), at):
+        return eng.Unseen("which folder of the volume is mounted: a variable says it (subPathExpr)")
+    return _text(m.get("subPath"), at)
+
+
 def _container(c: Any, init: bool, pod: Obj, volumes: Mapping[str, tuple[str, str]], annotations: Mapping[str, str],
                ports: list[Obj], at: str) -> Obj:  # fmt: skip
     o = _map(c, at)
@@ -266,6 +281,8 @@ def _container(c: Any, init: bool, pod: Obj, volumes: Mapping[str, tuple[str, st
             "Name": volume, "Source": source, "Destination": _text(m.get("mountPath"), at), "Type": kind,
             "ReadOnly": _flag(m.get("readOnly"), at),
             "MountPropagation": _PROPAGATION.get(_text(m.get("mountPropagation"), at), 0),
+            # Not StackRox's: which part of the volume is mounted
+            **({"Within": within} if (within := _within(m, at)) else {}),
         })  # fmt: skip
     for p in _maps(o.get("ports"), f"{at}.ports"):
         host = _whole(p.get("hostPort"), f"{at}.ports.hostPort")
@@ -285,7 +302,7 @@ def _container(c: Any, init: bool, pod: Obj, volumes: Mapping[str, tuple[str, st
     return {
         "Name": name,
         "Type": "INIT" if init else "REGULAR",
-        "Image": image(_text(o.get("image"), f"{at}.image")),
+        "Image": {**image(_text(o.get("image"), f"{at}.image")), **unseen_image()},
         "Config": {
             "AppArmorProfile": annotations.get(f"container.apparmor.security.beta.kubernetes.io/{name}", ""),
             "Env": [_environment(e, f"{at}.env") for e in _seq(o.get("env"), f"{at}.env")],

@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- **Every policy that RHACS comes with can be answered without Central, and 68 of the 89 can be blocked without it
+  (G726 to G732).** Before it was 57 and 16. `kube-noob rhacs coverage` says for each policy, yours too, what it needs
+  for an answer and what can stop it: an admission policy, a list of images, a tracing policy, or nothing and why.
+- **`kube-noob rhacs image` and `rhacs check -r` ask the policies about images (G726).** They read the report of Trivy,
+  Grype or `vuln scan`, an SBOM, or Central's own answer. What a report does not say is not determined. They also name
+  what Central misses because BuildKit writes a line of a Dockerfile in another way than the policy expects.
+- **`kube-noob rhacs runtime` asks about network flows and files (G727, G728).** `--flows` takes Hubble's flows and
+  `--learned-flows` an earlier export as the baseline. A file that was touched is looked up by its path in the
+  container and on the node. Passwords among the arguments of a program are not printed.
+- **`kube-noob rhacs enforce --tetragon` writes tracing policies, and `-r` lists of images (G731).** With
+  `--action Deny` the kernel ends a program before it runs, where Central deletes the pod afterwards. It carries more
+  criteria into admission policies too: probes, CPU and memory, dropped capabilities, variables, seccomp, AppArmor.
+- **`kube-noob rhacs enforce` leaves the cluster's own namespaces and accounts alone, as Central does.** Before, a
+  policy with `--action Deny` refused kube-proxy and the garbage collector. `--everywhere` asks them too, and
+  `--break-glass` honours Central's annotation.
+- **`kube-noob rhacs risk` works out Central's risk for each workload from files (G730).** Each factor has its reason,
+  and where an input is missing the number is told as the least that it can be.
 - **`kube-noob posture fixes` says which fixes of a Kubescape report break something, before you apply one (G725).** It
   makes each fix the change that it is and asks about it what `plan` asks. What several controls ask for is told once, a
   fix that the API server refuses alone is told with the one it needs, and what only the program can answer is a question
