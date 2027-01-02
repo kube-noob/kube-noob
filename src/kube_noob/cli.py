@@ -6391,6 +6391,14 @@ def build_parser(every_command: bool = False) -> argparse.ArgumentParser:
     )
     pdt.add_argument("-r", "--rules", action="append", default=[], help="Sigma rules: file, directory or '-'")
     pdt.add_argument(
+        "--alerts",
+        action="append",
+        default=[],
+        metavar="FILE",
+        help="the alerts of another tool that read the exported recordings, one JSON object a line: says which attacks "
+        "it saw, when, and how much ordinary work it told of; repeat",
+    )
+    pdt.add_argument(
         "--log", action="append", default=[], metavar="FILE", help="run them over this audit log instead; repeat"
     )
     pdt.add_argument(
@@ -12287,6 +12295,14 @@ def _posture_detections(a: argparse.Namespace, fmt: str) -> int:
         _tprint(f"wrote {len(names_)} files into {a.export}: one audit log for each recording, and index.json, which "
                 "holds what was done and the auditID of each request of the attacker")  # fmt: skip
         return 0
+    if a.alerts:
+        from kube_noob import answerkey
+
+        if a.rules or a.log or a.map or a.accept or a.follow:
+            raise ConfigError("--alerts holds the alerts of a tool to the recordings: give nothing else with it")
+        scored = answerkey.score(line for f in a.alerts for line in _lines(f))
+        _tprint(answerkey.text(scored)) if a.format == "text" else _emit(scored, fmt)
+        return answerkey.exit_code(scored)
     if not a.rules and not a.log:
         if a.map or a.accept:
             raise ConfigError("give the rules with -r")
