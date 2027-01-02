@@ -26,11 +26,14 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from kube_noob import accounts, follow, rhacs_run, sanitize
 from kube_noob import detections as sigma
 from kube_noob import rhacs_engine as eng
+from kube_noob.config import is_local_url
 from kube_noob.containment import processes, runtime, sensors
+from kube_noob.errors import ConfigError
 from kube_noob.sanitize import many
 
 Obj = dict[str, Any]
@@ -195,6 +198,8 @@ class Engine:
         self.known = _nobody()
         self.cache: OrderedDict[tuple[Any, ...], list[tuple[Obj, Obj]]] = OrderedDict()
         self.processes = self.requests = self.unread = 0
+        #: Lines of each log that meant something. A log of a format that is not known is as good as a silent one
+        self.understood = {"events": 0, "audit": 0}
         self.lost: list[Obj] = []
         self.quiet_ones = 0
         self.span: dict[str, list[datetime]] = {}
@@ -220,13 +225,16 @@ class Engine:
                 one = {"kind": "lost", "what": told.where, "time": str(body.get("time") or "")}
                 self.lost.append(one)
                 self.say(one)
+            self.understood["events"] += 1
             return
         if isinstance(body.get("test"), dict) and not any(k.startswith("process_") for k in body):
+            self.understood["events"] += 1
             return  # a sign of life, with nothing in it
         event = next((body[k] for k in ("process_exec", "process_exit") if isinstance(body.get(k), dict)), None)
         if event is None:
             self._alert(body, text)
             return
+        self.understood["events"] += 1
         for x in (event.get("parent"), event.get("process")):
             number = x.get("exec_id") if isinstance(x, dict) else None
             if isinstance(x, dict) and isinstance(number, str) and number and number not in self.tree:
@@ -351,6 +359,7 @@ class Engine:
         if not isinstance(told, sensors.Alert):
             self.unread += told is False
             return
+        self.understood["events"] += 1
         at = _day(told.at) or self.now
         shown = told.primitive.what if told.primitive else ""
         what = f"{told.rule}: {shown or told.hook or told.severity}"
@@ -372,6 +381,7 @@ class Engine:
                 self.unread += 1
                 continue
             self.unread += bad
+            self.understood["audit"] += 1
             if item.get("stage") == "RequestReceived":
                 continue
             self.requests += 1
@@ -682,6 +692,7 @@ class _Ear:
     silent: bool = False
     was: bool = False
     over: bool = False
+    lines: int = 0  # since something was understood
 
 
 def run(
@@ -726,15 +737,19 @@ def run(
                     engine.say({"kind": x[0], "log": e.name, "what": x[1]})
                     bad = bad or x[0] != "changed"
                     continue
+                known = engine.understood[e.name]
+                each[e.name](x)
+                e.lines += 1
+                if engine.understood[e.name] == known:
+                    continue
                 if e.silent:
                     engine.say({"kind": "back", "log": e.name, "after": round(clock() - e.heard)})
-                e.silent, e.heard = False, clock()
-                each[e.name](x)
+                e.silent, e.heard, e.lines = False, clock(), 0
         now = clock()
         for e in ears:
             if silence and not e.silent and not e.over and now - e.heard >= silence:
                 e.silent = e.was = True
-                engine.say({"kind": "silent", "log": e.name, "for": round(now - e.heard)})
+                engine.say({"kind": "silent", "log": e.name, "for": round(now - e.heard), "lines": e.lines})
         if state is not None and now - saved >= 60:
             saved = now
             engine.usual.save(state, wall())
@@ -778,20 +793,46 @@ def said(x: Obj) -> str:
         "begin": f"watching {x.get('logs')}: {x.get('rules')} rules on requests, {x.get('policies')} policies on "
         f"programs; {x.get('usual')} containers are known, {x.get('learning')} are being learned",
         "lost": f"LOST {x.get('what')}: what was in these events is not known",
-        "silent": f"SILENT the log of {x.get('log')} has had nothing for {x.get('for')} seconds",
+        "silent": f"SILENT the log of {x.get('log')} has had nothing for {x.get('for')} seconds"
+        + (f" that is understood, in {x['lines']} lines: is it the right file?" if x.get("lines") else ""),
         "back": f"the log of {x.get('log')} goes on after {x.get('after')} seconds",
         "away": f"NOT WATCHED from {x.get('from')} to {x.get('to')}: look at that time with posture investigate",
         "end": f"ended: {many(x.get('incidents') or 0, 'incident')}, and {many(x.get('odd') or 0, 'odd thing')}, in "
         f"{x.get('processes')} programs and "
         f"{x.get('requests')} requests; {x.get('unread')} lines could not be read, {x.get('learning')} containers are "
         "still being learned",
+        "delivery": str(x.get("what")),
     }.get(kind, f"{x.get('log')}: {x.get('what')}")
     return one(text)
 
 
-def manifests(image: str, events: str, audit: str, namespace: str = "kube-noob") -> list[Obj]:
-    """What runs this beside each node's logs. It reads two files, keeps its own, and can reach nothing."""
+def _way_to(url: str) -> list[Obj]:
+    """To the names, and to the Alertmanager. A policy is held to the port of the pod, and a Service may map another."""
+    parts = urlsplit(url)
+    host = (parts.hostname or "").split(".")
+    ports = [{"protocol": p, "port": n} for n in (53, 5353) for p in ("UDP", "TCP")]
+    if "svc" in host[2:]:
+        space = host[host.index("svc", 2) - 1]
+        there: Obj = {"to": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": space}}}]}
+    elif is_local_url(url):
+        raise ConfigError("nothing listens at this address in the pod: name the Service, such as "
+                         "http://alertmanager.monitoring.svc:9093")  # fmt: skip
+    else:
+        there = {"ports": [{"protocol": "TCP", "port": parts.port or (443 if parts.scheme == "https" else 80)}]}
+    return [{"ports": ports}, there]
+
+
+def manifests(
+    image: str, events: str, audit: str, namespace: str = "kube-noob", pager: Sequence[str] = ()
+) -> list[Obj]:
+    """What runs this beside each node's logs. It reads two files, keeps its own, and can reach nothing, or only the
+    Alertmanager that ``pager`` names: its address, and then the labels."""
     labels = {"app.kubernetes.io/name": "kube-noob-lookout"}
+    sends: list[str] = []
+    if pager:
+        sends = ["--alertmanager", pager[0]]
+        for x in ("node=$(NODE_NAME)", *pager[1:]):
+            sends += ["--alert-label", x]
 
     def one(name: str, args: list[str], log: str, spec: Obj) -> Obj:
         folder = str(Path(log).parent)
@@ -799,7 +840,9 @@ def manifests(image: str, events: str, audit: str, namespace: str = "kube-noob")
             "name": "lookout",
             "image": image,
             "args": ["posture", "lookout", *args, log, "--state", "/keep/state.json", "--keep", "/keep/evidence",
-                     "--format", "json"],
+                     "--format", "json", *sends],
+            **({"env": [{"name": "NODE_NAME", "valueFrom": {"fieldRef": {"fieldPath": "spec.nodeName"}}}]}
+               if sends else {}),
             "resources": {"requests": {"cpu": "50m", "memory": "128Mi"}, "limits": {"memory": "512Mi"}},
             "securityContext": {
                 # The logs belong to root and nobody else may read them.
@@ -844,7 +887,11 @@ def manifests(image: str, events: str, audit: str, namespace: str = "kube-noob")
             "apiVersion": "networking.k8s.io/v1",
             "kind": "NetworkPolicy",
             "metadata": {"name": "kube-noob-lookout", "namespace": namespace},
-            "spec": {"podSelector": {"matchLabels": labels}, "policyTypes": ["Ingress", "Egress"]},
+            "spec": {
+                "podSelector": {"matchLabels": labels},
+                "policyTypes": ["Ingress", "Egress"],
+                **({"egress": _way_to(pager[0])} if pager else {}),
+            },
         },
     ]
     every = {"tolerations": [{"operator": "Exists"}]}

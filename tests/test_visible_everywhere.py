@@ -833,7 +833,21 @@ def _hostile_inputs(tmp_path: Path) -> dict[str, str]:
         "results": [{**result, "locations": [place]}],
     }
     told.write_text(json.dumps({"version": "2.1.0", "runs": [run]}))
+    # A report of Trivy and a ConfigMap, each with a credential in a place that has a hostile name (G740).
+    leaks = tmp_path / "trivy.json"
+    leak = {"RuleID": HOSTILE, "Category": HOSTILE, "Severity": "CRITICAL", "Title": HOSTILE, "StartLine": 1,
+            "EndLine": 1, "Match": HOSTILE, "Layer": {"DiffID": "sha256:" + "a" * 64}}  # fmt: skip
+    leaks.write_text(json.dumps({
+        "SchemaVersion": 2, "ArtifactName": HOSTILE, "ArtifactType": "container_image",
+        "Metadata": {"ImageConfig": {"rootfs": {"type": "layers", "diff_ids": ["sha256:" + "a" * 64]}}},
+        "Results": [{"Target": HOSTILE, "Class": "secret", "Secrets": [leak]}]}))  # fmt: skip
+    lying = tmp_path / "open.json"
+    lying.write_text(json.dumps({"apiVersion": "v1", "kind": "ConfigMap",
+                                 "metadata": {"name": HOSTILE, "namespace": HOSTILE},
+                                 "data": {f"{HOSTILE}password": "Zk8#pQ2!vLx9mN4w"}}))  # fmt: skip
     return {
+        "TR": str(leaks),
+        "LY": str(lying),
         "SF": str(told),
         "KG": str(generating),
         "KC": str(sweeping),
@@ -899,12 +913,18 @@ DRIVEN: dict[str, list[list[str]]] = {
         ["--format", "json", "-p", "KP", "-f", "M", "--complete"],
         ["-p", "KP", "-f", "M", "--report", "OUTY"],
     ],
+    "credentials list": [["-f", "M"], ["--format", "json", "-f", "M"], ["-f", "LY", "-r", "TR"]],
+    "credentials rotate": [
+        ["web", "-f", "M", "--before"],
+        ["--format", "json", "web", "-f", "M", "--changed", "2026-01-01T00:00:00Z"],
+    ],
     "findings": [
         ["-s", "OUT", "-r", "SF", "--html", "OUTY"],
         ["--format", "json", "-s", "OUT", "-r", "SF", "--csv", "OUTY"],
     ],
     "rhacs check": [["-f", "M"], ["--format", "json", "-f", "M", "--complete"]],
     "rhacs runtime": [["--audit-log", "AL", "-f", "M"], ["--format", "json", "--audit-log", "AL"]],
+    "rhacs break-glass": [["--ticket", "^x$", "--group", "T"], ["--format", "json", "--ticket", "^x$", "--group", "T"]],
     "rhacs bypasses": [["-f", "M", "--audit-log", "AL"], ["--format", "json", "-f", "M"]],
     "rhacs report": [["-f", "M", "--audit-log", "AL", "-o", "OUTY"], ["--format", "json", "-f", "M"]],
     "rhacs enforce": [["--policy", "Kube*"], ["--format", "json"], ["--policy", "Priv*", "-o", "OUTY"]],

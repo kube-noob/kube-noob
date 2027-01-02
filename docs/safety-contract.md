@@ -370,6 +370,11 @@ Where it is applied (found in the code):
 - `kube_noob/cosign_verify.py` `_json` calls `sanitize.loads_bounded`
 - `kube_noob/cosign_verify.py` `_json.pairs` calls `sanitize.DuplicateKey`
 - `kube_noob/cosign_verify.py` `_json.pairs` calls `sanitize.unique_keys`
+- `kube_noob/credentials.py` `_line` calls `sanitize.one_line`
+- `kube_noob/credentials.py` `_object` calls `sanitize.loads_bounded`
+- `kube_noob/credentials.py` `text` calls `sanitize.defuse_service_messages`
+- `kube_noob/credentials.py` `text` calls `sanitize.many`
+- `kube_noob/credentials.py` `text` calls `sanitize.visible`
 - `kube_noob/debug/diagnose.py` `_selector` calls `sanitize.loads_bounded`
 - `kube_noob/debug/diagnose.py` `bundle_markdown` calls `sanitize.visible_lines`
 - `kube_noob/debug/diagnose.py` `render_text.shown` calls `sanitize.one_line`
@@ -460,6 +465,9 @@ Where it is applied (found in the code):
 - `kube_noob/mustgather/report.py` `case_draft` calls `sanitize.visible_lines`
 - `kube_noob/mustgather/report.py` `markdown` calls `sanitize.visible_lines`
 - `kube_noob/operators.py` `_package_property` calls `sanitize.loads_bounded`
+- `kube_noob/pager.py` `Pager._headers` calls `sanitize.has_invisible`
+- `kube_noob/pager.py` `_plain` calls `sanitize.one_line`
+- `kube_noob/pager.py` `labels` calls `sanitize.one_line`
 - `kube_noob/portal/app.py` `Portal._inputs` calls `sanitize.loads_bounded`
 - `kube_noob/portal/app.py` `_label` calls `sanitize.one_line`
 - `kube_noob/portal/checks.py` `_cell` calls `sanitize.visible`
@@ -493,6 +501,9 @@ Where it is applied (found in the code):
 - `kube_noob/rhacs_run.py` `raw_policies` calls `sanitize.loads_bounded`
 - `kube_noob/rhacs_run.py` `read_processes` calls `sanitize.loads_bounded`
 - `kube_noob/rhacs_run.py` `text` calls `sanitize.one_line`
+- `kube_noob/rotation.py` `_name` calls `sanitize.one_line`
+- `kube_noob/rotation.py` `text` calls `sanitize.defuse_service_messages`
+- `kube_noob/rotation.py` `text` calls `sanitize.visible`
 - `kube_noob/schemas/validate.py` `_message` calls `sanitize.kind_of`
 - `kube_noob/schemas/validate.py` `validate_documents` calls `sanitize.one_line`
 - `kube_noob/seccomp.py` `_held` calls `sanitize.loads_bounded`

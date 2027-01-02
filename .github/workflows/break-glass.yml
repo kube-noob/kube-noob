@@ -1,0 +1,40 @@
+name: break-glass
+
+# Whether the break-glass that `kube-noob rhacs break-glass` writes a policy for ends by itself on a real API server (G742).
+on:
+  # When a pull request is opened, reopened or marked ready, and not on each commit that is pushed: a failed run is a
+  # mail to everybody who watches. After a push, mark the pull request as draft and then as ready to run it again.
+  pull_request:
+    types: [opened, reopened, ready_for_review]
+    paths:
+      - "src/kube_noob/breakglass.py"
+      - "scripts/break_glass_kind_test.py"
+      - ".github/workflows/break-glass.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: break-glass-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  break-glass:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
+        with:
+          cluster_name: kn
+          version: v0.33.0
+          node_image: "kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5"
+          kubectl_version: v1.37.1
+      - run: pip install -e .
+      - run: python scripts/break_glass_kind_test.py --out break-glass.json

@@ -29,6 +29,8 @@ Ref = tuple[str, str, str]
 #: The policy that is about the annotation itself.
 ITS_OWN = "Emergency Deployment Annotation"
 KEY = "admission.stackrox.io/break-glass"
+#: Until when, by the policy of `rhacs break-glass` (G742). StackRox does not know it
+UNTIL = "kube-noob.com/break-glass-until"
 #: StackRox's own pattern. It has no end and a dot for any letter, so `kubeshop` is a namespace of the system to it.
 _SYSTEM = re.compile(r"^kube.|^openshift.*|^redhat.*|^istio-system\Z")
 _USERS = frozenset({"system:kube-scheduler", "system:kube-controller-manager", "system:kube-proxy"})
@@ -320,6 +322,9 @@ def report(ps: run.Policies, objects: Sequence[Any], log: Iterable[str] | None, 
         }  # fmt: skip
         if b.since and (hours := _hours(b.since, b.ended or read.last)) is not None:
             row["hours"], row["atLeast"] = hours, not b.ended  # An open one lasts as long as there is evidence of it
+        if until := _text(_dict(_dict(_dict(b.body).get("metadata")).get("annotations")).get(UNTIL)):
+            left = _hours(now.astimezone(dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ"), until)
+            row["until"], row["over"] = until, left is None or left <= 0
         if ticket:
             row["accountedFor"] = re2.matches(ticket, b.value[:1000])
         if b.before:
@@ -408,6 +413,8 @@ def text(r: Obj) -> str:
         out.append(f"    set by: {by}")
         said = b["text"] or "nothing"
         out.append(f"    it says: {said}" + ("" if b.get("accountedFor", True) else " (no ticket)"))
+        if b.get("until") and b["open"]:
+            out.append(f"    until: {b['until']}" + (", which is over: take the annotation away" if b["over"] else ""))
         if b["changesLetThrough"] > 1:
             out.append(f"    let through: {b['changesLetThrough']} changes by {', '.join(b['changedBy'][:5])}")
         if b["whyEnded"]:
