@@ -141,9 +141,8 @@ def apply(m: _Model, documents: list[Obj]) -> None:
     _next_pods(m)
     for who, budget, then in budgets:
         starts.budget(m, who, budget, then)
-    m.out.notes.append(
-        "only some of what the API server refuses is seen here: `kubectl apply --dry-run=server` asks it"
-    )
+    asks = "helm upgrade" if m.args.verb == "upgrade" else "kubectl apply"
+    m.out.notes.append(f"only some of what the API server refuses is seen here: `{asks} --dry-run=server` asks it")
 
 
 def _collected(live: Obj | None, wanted: Obj) -> Obj | None:

@@ -1,0 +1,85 @@
+name: findings
+
+# `kube-noob findings` on reports that Trivy, Grype, Kubescape and Kyverno write themselves (G733).
+on:
+  # When a pull request is opened, reopened or marked ready, and not on each commit that is pushed: a failed run is a
+  # mail to everybody who watches. After a push, mark the pull request as draft and then as ready to run it again.
+  pull_request:
+    types: [opened, reopened, ready_for_review]
+    paths:
+      - "src/kube_noob/findings*.py"
+      - "src/kube_noob/vuln/reports.py"
+      - "src/kube_noob/vuln/coverage.py"
+      - "examples/nightly/**"
+      - "scripts/findings_real_test.py"
+      - ".github/workflows/findings.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: findings-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  findings:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GRYPE: "0.121.0"
+      GRYPE_SHA256: 64e07133d3486115de647a66581461dccf5c732748a0a3119077395565f15519
+      TRIVY: "0.76.1"
+      TRIVY_SUMS_SHA256: 885debc41b570179e81af560e5f393a66be29b9ff8c52915674f3eb2304c535d
+      KYVERNO: v1.20.0
+      KYVERNO_SHA256: 06b8f3ca7b5626473be8fb4d343ad54ab84e317142766f72420e7d44b80942e2
+      KUBESCAPE: 4.0.23
+      KUBESCAPE_SHA256: 4b390827894f0543d83dc9bd1744907074eb034c7c40d4b803784a44b1c03563
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: pip install -e .
+      - name: Fetch the four tools, pinned
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/tools && cd /tmp/tools
+          g="https://github.com/anchore/grype/releases/download/v${GRYPE}"
+          t="https://github.com/aquasecurity/trivy/releases/download/v${TRIVY}"
+          k="https://github.com/kyverno/kyverno/releases/download/${KYVERNO}"
+          s="https://github.com/kubescape/kubescape/releases/download/v${KUBESCAPE}"
+          curl -fsSL --retry 3 -O "$g/grype_${GRYPE}_linux_amd64.tar.gz"
+          curl -fsSL --retry 3 -O "$t/trivy_${TRIVY}_checksums.txt"
+          curl -fsSL --retry 3 -O "$t/trivy_${TRIVY}_Linux-64bit.tar.gz"
+          curl -fsSL --retry 3 -O "$k/kyverno-cli_${KYVERNO}_linux_x86_64.tar.gz"
+          curl -fsSL --retry 3 -O "$s/kubescape_${KUBESCAPE}_linux_amd64.tar.gz"
+          echo "${GRYPE_SHA256}  grype_${GRYPE}_linux_amd64.tar.gz" | sha256sum -c -
+          echo "${TRIVY_SUMS_SHA256}  trivy_${TRIVY}_checksums.txt" | sha256sum -c -
+          grep " trivy_${TRIVY}_Linux-64bit.tar.gz$" "trivy_${TRIVY}_checksums.txt" | sha256sum -c -
+          echo "${KYVERNO_SHA256}  kyverno-cli_${KYVERNO}_linux_x86_64.tar.gz" | sha256sum -c -
+          echo "${KUBESCAPE_SHA256}  kubescape_${KUBESCAPE}_linux_amd64.tar.gz" | sha256sum -c -
+          for f in grype trivy kyverno kubescape; do tar xzf "$f"[_-]*.tar.gz "$f"; done
+          echo "$PWD" >> "$GITHUB_PATH"
+      - name: Two releases of an image, and a manifest before and after it is mended
+        run: python scripts/findings_real_test.py
+      - name: Three nights of examples/nightly with a real registry
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/nights && cd /tmp/nights
+          export FROM="Debian Go" TELL="cat > sent.txt"
+          night() {
+            rm -f sent.txt; code=0
+            echo "public.ecr.aws/docker/library/redis:$1" > images.txt
+            sh "$GITHUB_WORKSPACE/examples/nightly/nightly.sh" > night.txt || code=$?
+            echo "== $1: exit $code"; sed -n 1,4p night.txt
+            [ ! -s out/missed.txt ] || { echo "::error::$(cat out/missed.txt)"; exit 1; }
+          }
+          night 7.2.3-bookworm
+          [ "$code" = 1 ] && grep -q "^critical CVE-" sent.txt || { echo "::error::the first night told of nothing"; exit 1; }
+          night 7.2.3-bookworm
+          [ "$code" != 1 ] && [ ! -e sent.txt ] || { echo "::error::the same image was told of twice"; exit 1; }
+          night 7.2.6-bookworm
+          grep -qE "[1-9][0-9]* closed" night.txt || { echo "::error::a newer image closed nothing"; exit 1; }

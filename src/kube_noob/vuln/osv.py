@@ -25,7 +25,7 @@ from kube_noob import sanitize
 from kube_noob.vuln.reports import SEVERITY_RANK, _dict, _dicts, _list, _s
 
 Obj = dict[str, Any]
-FORMAT = 2
+FORMAT = 3
 MAX_RECORD = 32_000_000
 MAX_RECORDS = 2_000_000
 MAX_TOTAL = 40_000_000_000
@@ -176,8 +176,49 @@ def _cves(doc: Obj) -> list[str]:
     return list(dict.fromkeys(found))[:200]
 
 
-def build(paths: Iterable[Path], target: Path) -> Obj:
+def _here(entry: Obj, ecosystem: str) -> list[str] | None:
+    """A notice of Ubuntu is about several releases, and says at each which of its CVEs are of that one.
+
+    Nothing where it does not say, or says it in a way that cannot be read to the end: then all of them are.
+    """
+    told = _dict(_dict(entry.get("database_specific")).get("cves_map"))
+    rows = _list(told.get("cves"))
+    ids = [x["id"] for x in rows if isinstance(x, dict) and isinstance(x.get("id"), str) and _CVE.fullmatch(x["id"])]
+    if not rows or len(ids) != len(rows) or told.get("ecosystem") != ecosystem:
+        return None
+    return list(dict.fromkeys(ids))
+
+
+def _packed(value: Obj) -> bytes:
+    """Ubuntu lists every version there ever was, for each release and each hole: as it stands that is gigabytes."""
+    return zlib.compress(json.dumps(value).encode(), 1)
+
+
+def _unpacked(held: bytes) -> Obj:
+    took = zlib.decompressobj()
+    try:
+        body = took.decompress(held, MAX_RECORD * 2)
+    except (zlib.error, TypeError) as exc:
+        raise OsvError("the data are damaged: make them again with `vuln db`") from exc
+    if took.unconsumed_tail:
+        raise OsvError("an entry of the data is larger than one can be")
+    out: Obj = sanitize.loads_bounded(body, sanitize.MAX_JSON_DEPTH_FILE)
+    return out
+
+
+def _wanted(only: Iterable[str]) -> list[str]:
+    """``Ubuntu:22.04`` for a release, ``npm`` for all of it."""
+    out = [x.strip() for x in only]
+    for name in out:
+        if name.partition(":")[0] not in KIND:
+            raise OsvError(f"{name!r} is no ecosystem that this knows ({', '.join(sorted(KIND))})")
+    return out
+
+
+def build(paths: Iterable[Path], target: Path, only: Iterable[str] = ()) -> Obj:
     """Read advisories and write the file that `Data` opens. What cannot be read is counted and named."""
+    wanted = _wanted(only)
+    marks = [w.encode() for w in wanted]
     unread: list[str] = []
     count = skipped = 0
     newest: dict[str, str] = {}
@@ -190,10 +231,15 @@ def build(paths: Iterable[Path], target: Path) -> Obj:
             "PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF;"
             "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT);"
             "CREATE TABLE advisory(id TEXT PRIMARY KEY, modified TEXT, body TEXT);"
-            "CREATE TABLE affected(kind TEXT, name TEXT, ecosystem TEXT, id TEXT, body TEXT);"
+            "CREATE TABLE affected(kind TEXT, name TEXT, ecosystem TEXT, id TEXT, body BLOB);"
+            "CREATE TABLE cve(cve TEXT, id TEXT);"
         )
         for path in paths:
             for raw in _files(path, unread):
+                # Without one of the names in it, it is about nothing that was asked for: it is not even read.
+                if marks and not any(m in raw for m in marks):
+                    count, skipped = count + 1, skipped + 1
+                    continue
                 try:
                     doc = sanitize.loads_bounded(raw, sanitize.MAX_JSON_DEPTH_FILE)
                 except (ValueError, RecursionError):
@@ -210,6 +256,8 @@ def build(paths: Iterable[Path], target: Path) -> Obj:
                     package = _dict(e.get("package"))
                     eco = _s(package.get("ecosystem"), 200)
                     kind = KIND.get(eco.partition(":")[0])
+                    if wanted and not any(eco == w or eco.startswith(f"{w}:") for w in wanted):
+                        continue
                     if kind and (name := _s(package.get("name"), 500)):
                         entries.append((kind, plain(kind, name), eco, e))
                 if not entries:
@@ -220,6 +268,7 @@ def build(paths: Iterable[Path], target: Path) -> Obj:
                     continue
                 if old:
                     db.execute("DELETE FROM affected WHERE id=?", (doc["id"],))
+                    db.execute("DELETE FROM cve WHERE id=?", (doc["id"],))
                 body = {
                     "cves": _cves(doc),
                     "aliases": [a for a in _list(doc.get("aliases")) if isinstance(a, str)][:50],
@@ -227,6 +276,7 @@ def build(paths: Iterable[Path], target: Path) -> Obj:
                     "withdrawn": _when(doc.get("withdrawn")),
                 }
                 db.execute("INSERT OR REPLACE INTO advisory VALUES(?,?,?)", (doc["id"], changed, json.dumps(body)))
+                db.executemany("INSERT INTO cve VALUES(?,?)", ((c, doc["id"]) for c in body["cves"]))
                 for kind, name, eco, e in entries:
                     severity, value = rating(doc, e)
                     keep = {
@@ -239,8 +289,9 @@ def build(paths: Iterable[Path], target: Path) -> Obj:
                         "score": value,
                         "binaries": _binaries(e),
                         "imports": _imports(e),
+                        "cves": _here(e, eco),
                     }
-                    db.execute("INSERT INTO affected VALUES(?,?,?,?,?)", (kind, name, eco, doc["id"], json.dumps(keep)))
+                    db.execute("INSERT INTO affected VALUES(?,?,?,?,?)", (kind, name, eco, doc["id"], _packed(keep)))
                     base = eco.partition(":")[0]
                     if not body["withdrawn"]:
                         held[eco] = held.get(eco, 0) + 1
@@ -248,11 +299,15 @@ def build(paths: Iterable[Path], target: Path) -> Obj:
         if not newest:
             fresh.unlink(missing_ok=True)
             raise OsvError("no advisory for a package that this knows in what was given")
-        said = {"format": FORMAT, "ecosystems": held, "newest": newest, "advisories": count - skipped,
-                "unread": len(unread)}  # fmt: skip
+        if none := [w for w in wanted if not any(e == w or e.startswith(f"{w}:") for e in held)]:
+            fresh.unlink(missing_ok=True)
+            raise OsvError(f"no advisory for {', '.join(none)} in what was given")
+        said = {"format": FORMAT, "ecosystems": held, "newest": newest,
+                "advisories": count - skipped, "unread": len(unread)}  # fmt: skip
         db.execute("INSERT INTO meta VALUES('about', ?)", (json.dumps(said),))
         db.execute("CREATE INDEX by_name ON affected(kind, name)")
         db.execute("CREATE INDEX by_id ON affected(id)")
+        db.execute("CREATE INDEX by_cve ON cve(cve)")
         db.commit()
     fresh.replace(target)
     return {**said, "file": str(target), "unreadFiles": unread[:20], "otherEcosystems": skipped}
@@ -338,11 +393,12 @@ class Data:
                 if eco not in wanted or (ident, eco, entry) in seen:
                     continue
                 seen.add((ident, eco, entry))
-                b, e = sanitize.loads_bounded(about), sanitize.loads_bounded(entry)
+                b, e = sanitize.loads_bounded(about), _unpacked(entry)
                 if b["withdrawn"]:
                     continue
+                cves = [c for c in b["cves"] if c in (e["cves"] or ())] or b["cves"]
                 yield Advisory(
-                    ident, eco, tuple(b["cves"]), tuple(b["aliases"]), b["title"], e["severity"], e["score"],
+                    ident, eco, tuple(cves), tuple(b["aliases"]), b["title"], e["severity"], e["score"],
                     tuple(e["ranges"]), tuple(e["versions"]), tuple(e["binaries"]),
                     tuple((p, tuple(f)) for p, f in e["imports"]),
                 )  # fmt: skip
@@ -356,21 +412,21 @@ class Data:
 
     def rated(self, cves: Iterable[str]) -> dict[str, tuple[str, float | None, str]]:
         """How severe other advisories call these CVEs at worst, and which one says so: a distribution often rates
-        nothing itself. One pass over all of them, since the file has no list by CVE."""
-        wanted, best = set(cves), dict[str, tuple[str, float | None, str]]()
-        if self._db is None or not wanted:
+        nothing itself."""
+        best = dict[str, tuple[str, float | None, str]]()
+        if self._db is None:
             return best
-        for ident, about in self._db.execute("SELECT id, body FROM advisory ORDER BY id"):
-            if wanted.isdisjoint(_CVE.findall(about)):
-                continue
-            b = sanitize.loads_bounded(about)
-            if b["withdrawn"]:
-                continue
-            for (entry,) in self._db.execute("SELECT body FROM affected WHERE id=?", (ident,)):
-                e = sanitize.loads_bounded(entry)
-                for cve in wanted.intersection(b["cves"]):
-                    old = best.get(cve, ("unknown", None, ""))
-                    if SEVERITY_RANK.get(e["severity"], 0) > SEVERITY_RANK[old[0]]:
+        for cve in sorted(set(cves)):
+            rows = self._db.execute(
+                "SELECT DISTINCT a.id, a.body FROM cve c JOIN advisory a ON a.id=c.id WHERE c.cve=? ORDER BY a.id",
+                (cve,),
+            )
+            for ident, about in rows:
+                if sanitize.loads_bounded(about)["withdrawn"]:
+                    continue
+                for (entry,) in self._db.execute("SELECT body FROM affected WHERE id=?", (ident,)):
+                    e = _unpacked(entry)
+                    if SEVERITY_RANK.get(e["severity"], 0) > SEVERITY_RANK[best.get(cve, ("unknown",))[0]]:
                         best[cve] = e["severity"], e["score"], ident
         return best
 
@@ -384,13 +440,15 @@ class Data:
         )
         return [n for (n,) in rows]
 
+    def java(self) -> list[str]:
+        """Every ``group:artifact`` that an advisory is about."""
+        rows = self._db.execute("SELECT DISTINCT name FROM affected WHERE kind='maven'") if self._db else ()
+        return sorted(n for (n,) in rows if n.count(":") == 1)
+
     def close(self) -> None:
         if self._db is not None:
             self._db.close()
             self._db = None
-
-
-_CVE = re.compile(r"CVE-\d{4}-\d{4,19}")
 
 
 def worst(severities: Iterable[str]) -> str:

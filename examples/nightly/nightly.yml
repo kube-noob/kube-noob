@@ -1,0 +1,73 @@
+# Scans your images each night, keeps what was found, and opens an issue when there is something to tell.
+#
+# It is off: it only runs when you start it. To have it run each night, take the # from the two lines below "on:".
+#
+# Put nightly.sh beside images.txt, which has one image to a line, and accepted.yaml if you have one. Whoever watches the
+# repository gets the issue as a mail from GitHub. An issue that is still open gets a comment, and no second one is made.
+# What was found is kept on a branch of its own, nightly-findings, with the page and the table of the last run.
+# In a public repository the issue and the branch are public too. Use a private one if nobody may know what you run.
+name: nightly
+on:
+  workflow_dispatch:
+  # schedule:
+  #   - cron: "23 4 * * *"
+permissions:
+  contents: write # the branch
+  issues: write
+concurrency:
+  group: nightly
+jobs:
+  look:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - run: pip install kube-noob
+      - name: Fetch what was found so far
+        run: |
+          set -euo pipefail
+          mkdir kept && cd kept
+          git init -q -b nightly-findings
+          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${GH_REPO}.git"
+          # No branch is the first run. Any other failure stops here: with an empty memory everything would be new.
+          found="$(git ls-remote --heads origin nightly-findings)"
+          if [ -n "$found" ]; then git pull -q origin nightly-findings; fi
+      - name: Look at the images
+        id: look
+        env:
+          STORE: kept/findings.json
+          OUT: kept/out
+        run: |
+          code=0
+          sh nightly.sh || code=$?
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          head -c 60000 kept/out/told.txt >> "$GITHUB_STEP_SUMMARY"
+      - name: Keep what was found
+        run: |
+          set -euo pipefail
+          cd kept
+          git add -A
+          git -c user.name=nightly -c user.email=nightly@localhost commit -q --allow-empty -m "Findings of $(date -u +%F)"
+          git push -q origin nightly-findings
+      - name: Tell, when there is something to tell
+        env:
+          CODE: ${{ steps.look.outputs.code }}
+        run: |
+          set -euo pipefail
+          if [ "$CODE" = 0 ] || { [ "$CODE" = 5 ] && [ ! -s kept/out/missed.txt ]; }; then exit 0; fi
+          { echo '```'; head -c 60000 kept/out/told.txt; echo; echo '```'; } > body.md
+          open="$(gh issue list --state open --search 'in:title "What changed in our images"' --json number --jq '.[0].number // empty')"
+          if [ -n "$open" ]; then
+            gh issue comment "$open" --body-file body.md
+          else
+            gh issue create --title "What changed in our images" --body-file body.md
+          fi
+          # New holes are told in the issue. A run that could not look is a failed run as well.
+          [ "$CODE" = 1 ] || [ "$CODE" = 5 ] || exit 1
+          [ ! -s kept/out/missed.txt ] || { echo "::error::$(head -n 1 kept/out/missed.txt)"; exit 1; }

@@ -824,7 +824,17 @@ def _hostile_inputs(tmp_path: Path) -> dict[str, str]:
                        "schedule": "* * * * *"}}  # fmt: skip
     sweeping = tmp_path / "cleanup.json"
     sweeping.write_text(json.dumps(sweeps))
+    told = tmp_path / "told.sarif"
+    result = {"ruleId": HOSTILE, "message": {"text": HOSTILE}}
+    place = {"logicalLocations": [{"fullyQualifiedName": HOSTILE}]}
+    run = {
+        "tool": {"driver": {"name": HOSTILE, "rules": [{"id": HOSTILE, "shortDescription": {"text": HOSTILE}}]}},
+        "automationDetails": {"id": HOSTILE},
+        "results": [{**result, "locations": [place]}],
+    }
+    told.write_text(json.dumps({"version": "2.1.0", "runs": [run]}))
     return {
+        "SF": str(told),
         "KG": str(generating),
         "KC": str(sweeping),
         "OUTD": str(tmp_path / "generated"),
@@ -888,6 +898,10 @@ DRIVEN: dict[str, list[list[str]]] = {
         ["-p", "KP", "-f", "M"],
         ["--format", "json", "-p", "KP", "-f", "M", "--complete"],
         ["-p", "KP", "-f", "M", "--report", "OUTY"],
+    ],
+    "findings": [
+        ["-s", "OUT", "-r", "SF", "--html", "OUTY"],
+        ["--format", "json", "-s", "OUT", "-r", "SF", "--csv", "OUTY"],
     ],
     "rhacs check": [["-f", "M"], ["--format", "json", "-f", "M", "--complete"]],
     "rhacs runtime": [["--audit-log", "AL", "-f", "M"], ["--format", "json", "--audit-log", "AL"]],

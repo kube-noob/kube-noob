@@ -320,8 +320,10 @@ Not gaps to be filled later. Different tools:
   For a connection that is older than the capture it does not know who began it, so it only says when the policies allow
   it in neither direction. A part of a path that is no plain word is written as "(not shown)", because it may be a token.
 
-`kube-noob vuln scan` finds known holes in an image by its own reading. It was held to made-up advisories for
-distributions and not yet to a large set of real images against Trivy and Grype, so use those beside it.
+`kube-noob vuln scan` finds known holes in an image by its own reading. How right it is on real images, beside Trivy and
+Grype and by somebody else's word, is in [scan-accuracy.md](scan-accuracy.md). For Red Hat and SUSE nobody has judged it
+yet, and their data hold no hole that they have not fixed. A jar without Maven coordinates is known by its manifest, its
+name and its classes, which whoever built it wrote: Trivy's index of checksums knows more of them.
 
 `kube-noob vuln verdict` does not take vulnerability matching away from Trivy or Grype. It reads a report they already
 wrote and says whether a change of image is allowed, refused, or not determined. An empty report is not determined.
@@ -329,6 +331,11 @@ wrote and says whether a change of image is allowed, refused, or not determined.
 `kube-noob rhacs` answers RHACS's policies from files and is as good as they are. A scanner's report that was made with
 a filter does not say so. Tetragon and Hubble do not write down all that they missed. It keeps no alerts between runs,
 does not follow a cluster by itself and does not scan nodes. A program that is killed by its name runs under another.
+
+`kube-noob findings` knows what the reports it is given say. A scanner that was run with a filter (`--severity`,
+`--ignore-unfixed`) does not say so in its report, and what the filter hides looks fixed. Where one tag of an image was
+known, a scan of another takes its place, and whether the old one still runs is a question for `vuln coverage`. Two
+people who bring the file up to date at once overwrite each other: keep it in one pipeline.
 
 ## Compliance mappings are evidence, not conclusions
 

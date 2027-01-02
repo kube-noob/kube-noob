@@ -2,6 +2,33 @@
 
 ## Unreleased
 
+- **[examples/nightly](examples/nightly) scans your images each night and tells you what changed (G738).** It is one
+  script for cron or any pipeline, and a workflow that opens an issue, which GitHub mails to whoever watches. It needs no
+  Docker and no cluster, keeps one file, and tells of a hole once. What it could not look at is told too.
+- **`kube-noob vuln scan` was held to real images, and is right where somebody can judge it (G734).** On eight images of
+  Debian 12 and six of Alpine it finds every hole that the distribution's own tracker has for the installed packages, and
+  none that it says is fixed. [docs/scan-accuracy.md](docs/scan-accuracy.md) has every number, beside Trivy and Grype.
+- **`kube-noob vuln scan` reads the images of RHEL 8 and before and of SUSE (G736).** Their package databases are in
+  older formats, which were only named before. It also reads the large database of RHEL 9's images, which was not read
+  because every layer has a copy of it.
+- **`kube-noob vuln scan` knows the jars of Spring and Tomcat (G737).** They have no Maven coordinates, and were only told
+  as not determined. They are known by their manifest, their name and their classes now.
+- **Holes that `vuln scan` missed or made up are mended (G734).** A package whose version has an epoch that its source
+  has not, such as `bsdutils` and `mod_ssl`, had none of its source's holes. A notice of Ubuntu that is about several
+  releases told each of them all of its CVEs.
+- **The kernel's holes no longer drown those of an image (G734).** `linux-libc-dev` has only the kernel's header files,
+  and a Redis image has 11,400 findings for it. They are told apart and do not count for `--fail-on`.
+- **`kube-noob vuln db --only Ubuntu:22.04` keeps one release, and the file is a seventh of what it was.** A release that
+  nobody looks after any more, such as Debian 11, is not determined now and was clean before. Make the file again: it
+  has another format.
+- **`kube-noob plan 'helm upgrade …'` says what an upgrade stops, deletes and sets back, and when Helm refuses it
+  (G735).** Give it `--current` (`helm get manifest`) and `--rendered` (`helm template --is-upgrade`).
+- **`kube-noob findings` remembers what every scanner found (G733).** One file, kept between runs, says what is new, what
+  was fixed and on which day, what came back, when a fix was first there and what is late. It reads Trivy, Grype, RHACS
+  images and alerts, SARIF of any tool and PolicyReports, and the answer goes to a page, a CSV or JSON. A finding is
+  fixed only when the tool that told of it looked again and could have listed it: an empty, cut or failed report, another
+  scanner, or a policy that skipped the object closes nothing. `--accept` takes what you decided to live with, for one
+  finding in one place, with an owner and an end, and if you like only until there is a fix.
 - **Every policy that RHACS comes with can be answered without Central, and 68 of the 89 can be blocked without it
   (G726 to G732).** Before it was 57 and 16. `kube-noob rhacs coverage` says for each policy, yours too, what it needs
   for an answer and what can stop it: an admission policy, a list of images, a tracing policy, or nothing and why.

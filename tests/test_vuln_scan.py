@@ -18,7 +18,7 @@ import pytest
 
 from kube_noob import cli
 from kube_noob.build import lang
-from kube_noob.vuln import layers, osv, reports, scan
+from kube_noob.vuln import jars, layers, osv, reports, scan
 
 Obj = dict[str, Any]
 NOW = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -564,3 +564,332 @@ def test_a_severity_that_the_distribution_does_not_give_is_taken_from_who_gives_
     )
     code, r = ask(tmp_path, capsys, layout, deb, gone)
     assert (r["findings"][0]["severity"], r["findings"][0]["severityFrom"], code) == ("unknown", None, 1)
+
+
+# -- what real images showed (G734) -----------------------------------------------------------------------------------
+
+
+def test_only_keeps_what_was_asked_for_and_the_scan_says_what_is_missing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    for d in (
+        adv("DEBIAN-CVE-2024-1001", "Debian:12", "openssl", *FIXED),
+        adv("DEBIAN-CVE-2024-1002", "Debian:11", "openssl", *FIXED),
+        adv("GHSA-1", "npm", "ws", ("introduced", "0")),
+    ):
+        (tmp_path / f"{d['id']}.json").write_text(json.dumps(d))
+    files = sorted(tmp_path.glob("*.json"))
+    told = osv.build(files, tmp_path / "a.db", ["Debian:12"])
+    assert (set(told["ecosystems"]), told["otherEcosystems"], told["unread"]) == ({"Debian:12"}, 2, 0)
+    assert set(osv.build(files, tmp_path / "a.db", ["Debian", "npm"])["ecosystems"]) == {
+        "Debian:11",
+        "Debian:12",
+        "npm",
+    }
+    with pytest.raises(osv.OsvError, match="no ecosystem"):
+        osv.build(files, tmp_path / "a.db", ["debian"])
+    with pytest.raises(osv.OsvError, match="no advisory"):
+        osv.build(files, tmp_path / "a.db", ["Debian:1"])
+    with pytest.raises(osv.OsvError, match="no advisory for Debian:99"):
+        osv.build(files, tmp_path / "a.db", ["Debian:12", "Debian:99"])
+    osv.build(files, tmp_path / "a.db", ["Debian:11"])
+    layout = image(tmp_path / "i", dpkg(SSL) | {"usr/lib/libssl.so.3": ELF})
+    capsys.readouterr()
+    code = cli.main(["vuln", "scan", str(layout), "--db", str(tmp_path / "a.db"), "--format", "json"])
+    assert code == 5
+    assert json.loads(capsys.readouterr().out)["images"][0]["notDetermined"]
+
+
+def test_what_dpkg_runs_for_a_package_is_that_packages(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """Debian 11's bash has a compiled preinst, which no package lists. One of a package that is not there is not."""
+    there = dpkg(SSL) | {"usr/lib/libssl.so.3": ELF, "var/lib/dpkg/info/libssl3.preinst": ELF}
+    deb = adv("DEBIAN-CVE-2024-1002", "Debian:12", "other", ("introduced", "0"))
+    assert ask(tmp_path, capsys, image(tmp_path / "i", there), deb)[0] == 0
+    other = there | {"var/lib/dpkg/info/evil.preinst": ELF}
+    code, r = ask(tmp_path, capsys, image(tmp_path / "j", other), deb)
+    assert code == 5
+    assert "evil.preinst" in r["notDetermined"][0]
+
+
+def test_data_that_are_damaged_are_told(tmp_path: Path) -> None:
+    import sqlite3
+
+    (tmp_path / "a.json").write_text(json.dumps(adv("GHSA-1", "npm", "ws", ("introduced", "0"))))
+    osv.build([tmp_path / "a.json"], tmp_path / "a.db")
+    with sqlite3.connect(tmp_path / "a.db") as db:
+        db.execute("UPDATE affected SET body='broken'")
+    data = osv.Data.open(tmp_path / "a.db")
+    with pytest.raises(osv.OsvError, match="damaged"):
+        list(data.about("npm", ["ws"], ["npm"]))
+    data.close()
+
+
+def test_holes_of_the_kernel_are_set_apart_where_only_its_headers_are(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A Redis image has 11,400 of them for linux-libc-dev, and no kernel."""
+    rows = ("linux-libc-dev", "6.1.1-1", "linux", ["usr/include/linux/a.h"]), SSL
+    layout = image(tmp_path / "i", dpkg(*rows) | {"usr/lib/libssl.so.3": ELF, "usr/include/linux/a.h": b"x"})
+    kernel = adv("DEBIAN-CVE-2024-2002", "Debian:12", "linux", ("introduced", "0"), upstream=["CVE-2024-2002"],
+                 entry={"ecosystem_specific": {"urgency": "high"}})  # fmt: skip
+    code, r = ask(tmp_path, capsys, layout, kernel, more=("--fail-on", "low"))
+    assert (code, r["kernelHeaders"], r["count"], r["over"]) == (0, 1, {}, 0)
+    assert [(f["id"], f["kernelHeaders"]) for f in r["findings"]] == [("CVE-2024-2002", True)]
+    cli.main(["vuln", "scan", str(layout), "--db", str(tmp_path / "a.db"), "--format", "text"])
+    assert "1 of the Linux kernel, told for linux-libc-dev" in capsys.readouterr().out
+    # a package that only has such a name is no header of the kernel
+    other = ("linux-headers-fake", "1", "evil", ["usr/a"])
+    layout = image(tmp_path / "j", dpkg(other) | {"usr/a": b"x"})
+    evil = adv("DEBIAN-CVE-2024-3003", "Debian:12", "evil", ("introduced", "0"), upstream=["CVE-2024-3003"])
+    assert ask(tmp_path, capsys, layout, evil)[1]["kernelHeaders"] == 0
+
+
+def test_a_release_that_nobody_looks_after_is_not_clean(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    old = DEBIAN.replace(b'"12"', b'"10"').replace(b"12 (bookworm)", b"10 (buster)")
+    layout = image(tmp_path / "i", dpkg(SSL) | {"usr/lib/libssl.so.3": ELF, "etc/os-release": old})
+    code, r = ask(tmp_path, capsys, layout, adv("DEBIAN-CVE-2024-1", "Debian:10", "other", ("introduced", "0")))
+    assert code == 5 and "gets no more security updates" in r["notDetermined"][0]
+
+
+@pytest.mark.parametrize(
+    ("name", "source", "files", "only"),
+    [
+        ("linux-libc-dev", "linux", ["usr/include/linux/a.h", "usr/share/doc/linux-libc-dev/copyright"], True),
+        (
+            "linux-headers-6.1.0-18-amd64",
+            "linux",
+            ["usr/src/linux-headers-6.1.0/Makefile", "lib/modules/6.1/build"],
+            True,
+        ),
+        ("linux-libc-dev", "linux", ["usr/include/linux/a.h", "usr/bin/evil"], False),
+        ("linux-libc-dev-evil", "linux-evil", ["usr/include/a.h"], False),
+        ("linux-libc-dev", "evil", ["usr/include/a.h"], False),
+        ("linux-libc-dev", "linux", [], False),
+        ("linux-headers-x", "linux", ["lib/modules/6.1/kernel/a.ko"], False),
+        ("linux-image-6.1", "linux", ["usr/include/a.h"], False),
+    ],
+)
+def test_headers_are_known_by_every_file_they_have(name: str, source: str, files: list[str], only: bool) -> None:
+    assert scan._only_headers(name, source, files) is only
+
+
+JAMMY = "Ubuntu:22.04:LTS"
+BOTH = {"CVE-2026-0001", "CVE-2026-0002"}
+
+
+@pytest.mark.parametrize(
+    ("told", "found"),
+    [
+        ({"ecosystem": JAMMY, "cves": [{"id": "CVE-2026-0002"}]}, {"CVE-2026-0002"}),
+        ({"ecosystem": JAMMY, "cves": [{"id": "CVE-2026-0002"}, {"what": 1}]}, BOTH),
+        ({"ecosystem": "Ubuntu:20.04:LTS", "cves": [{"id": "CVE-2026-0002"}]}, BOTH),
+        ({"ecosystem": JAMMY, "cves": []}, BOTH),
+        ({"cves": "CVE-2026-0002"}, BOTH),
+        ({"ecosystem": JAMMY, "cves": [{"id": "CVE-1999-9999"}]}, BOTH),
+        (None, BOTH),
+    ],
+)
+def test_a_notice_for_several_releases_says_which_cves_are_of_which(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], told: Any, found: set[str]
+) -> None:
+    """USN-9884-1 mends eleven holes of perl, and five of them were never in 22.04, which it names as well."""
+    release = b'ID=ubuntu\nVERSION_ID="22.04"\nVERSION_CODENAME=jammy\nPRETTY_NAME="Ubuntu 22.04"\n'
+    layout = image(tmp_path / "i", dpkg(SSL) | {"usr/lib/libssl.so.3": ELF, "etc/os-release": release})
+    entry = {"database_specific": {"cves_map": told}}
+    ends = ("introduced", "0"), ("fixed", "99")
+    notice = adv("USN-1-1", JAMMY, "openssl", *ends, upstream=sorted(BOTH), entry=entry)
+    code, r = ask(tmp_path, capsys, layout, notice)
+    assert code == 1 and {f["id"] for f in r["findings"]} == found
+
+
+def test_a_hole_of_a_source_counts_by_the_version_of_the_source(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """bsdutils has an epoch and its source has none, so by its own version it is newer than every fix there will be."""
+    bsd = ("bsdutils", "1:2.38.1-5+b1", "util-linux (2.38.1-5)", ["usr/bin/wall"])
+    blk = ("libblkid1", "2.38.1-5+b1", "util-linux (2.38.1-5)", ["usr/lib/libblkid.so.1"])
+    layout = image(tmp_path / "i", dpkg(bsd, blk) | {"usr/bin/wall": ELF, "usr/lib/libblkid.so.1": ELF})
+    hole = adv("DEBIAN-CVE-2024-28085", "Debian:12", "util-linux", ("introduced", "0"), ("fixed", "2.38.1-5+deb12u1"),
+               upstream=["CVE-2024-28085"])  # fmt: skip
+    _, r = ask(tmp_path, capsys, layout, hole)
+    assert {(f["package"], f["fixedIn"]) for f in r["findings"]} == {
+        ("bsdutils", "2.38.1-5+deb12u1"),
+        ("libblkid1", "2.38.1-5+deb12u1"),
+    }
+    hole["affected"][0]["ranges"][0]["events"][1]["fixed"] = "2.38.1-5"
+    _, r = ask(tmp_path, capsys, layout, hole)
+    assert r["findings"] == []
+
+
+def _rows(tmp: Path, row: scan.Row, *advs: Obj) -> list[tuple[str, str]]:
+    for a in advs:
+        (tmp / f"{a['id']}.json").write_text(json.dumps(a))
+    osv.build(sorted(tmp.glob("*.json")), tmp / "a.db")
+    hits, unsure = scan.ask(row, osv.Data.open(tmp / "a.db"), ["Red Hat:enterprise_linux:9::appstream"])
+    assert not unsure
+    return [(h.id, h.fix) for h in hits]
+
+
+@pytest.mark.parametrize(
+    ("names", "found"),
+    [
+        ({"httpd": "2.4.62-13.el9_8.2"}, True),  # the source alone: mod_ssl is newer only by its epoch
+        ({"httpd": "0:2.4.62-13.el9_8.2"}, True),
+        ({"httpd": "2.4.62-13.el9_8.1"}, False),
+        ({"httpd": "2.4.62-13.el9_8.2", "mod_ssl": "1:2.4.62-13.el9_8.2"}, True),
+        ({"httpd": "2.4.62-13.el9_8.2", "mod_ssl": "1:2.4.62-13.el9_8.1"}, False),  # its own word goes first
+        ({"mod_ssl": "1:2.4.62-13.el9_8.2"}, True),
+    ],
+)  # fmt: skip
+def test_an_rpm_with_an_epoch_of_its_own(tmp_path: Path, names: dict[str, str], found: bool) -> None:
+    eco = "Red Hat:enterprise_linux:9::appstream"
+    row = scan.Row("rpm", "mod_ssl", "1:2.4.62-13.el9_8.1", "", "httpd", built="2.4.62-13.el9_8.1")
+    hole = adv("RHSA-2026:1", eco, "x", upstream=["CVE-2026-0001"])
+    hole["affected"] = [
+        adv("x", eco, n, ("introduced", "0"), ("fixed", v))["affected"][0]
+        for n, v in names.items()
+    ]  # fmt: skip
+    assert bool(_rows(tmp_path, row, hole)) is found
+
+
+def manifest(**said: str) -> bytes:
+    return "".join(f"{k.replace('_', '-')}: {v}\r\n" for k, v in {"Manifest_Version": "1.0", **said}.items()).encode()
+
+
+TOMCAT = {"Bundle_SymbolicName": "org.apache.tomcat-catalina", "Implementation_Title": "Apache Tomcat",
+          "Implementation_Version": "10.1.16", "Bundle_Version": "10.1.16"}  # fmt: skip
+SPRING = {"Implementation_Title": "spring-core", "Implementation_Version": "5.3.9",
+          "Automatic_Module_Name": "spring.core"}  # fmt: skip
+
+
+CORE, ZXING = "org.springframework:spring-core", "com.google.zxing:core"
+SPRINGS, VENDOR = "org/springframework/core/A.class", {"Implementation_Vendor_Id": "com.google.zxing"}
+
+
+@pytest.mark.parametrize(
+    ("at", "says", "classes", "library", "known"),
+    [
+        ("catalina.jar", TOMCAT, "org/apache/catalina/A.class", "org.apache.tomcat:tomcat-catalina", "10.1.16"),
+        ("spring-core-5.3.9.jar", SPRING, SPRINGS, CORE, "5.3.9"),
+        ("spring-core-5.3.9.jar", {}, SPRINGS, CORE, "5.3.9"),
+        ("x.jar", SPRING, SPRINGS, CORE, "5.3.9"),
+        ("spring-core-5.3.9.jar", {}, "com/acme/core/A.class", CORE, ""),  # the same name from somebody else
+        ("core-3.5.3.jar", {}, "com/google/gson/core/A.class", ZXING, ""),  # a name that is anybody's
+        ("core-3.5.3.jar", {}, "com/google/zxing/A.class", ZXING, "3.5.3"),
+        ("core-3.5.3.jar", VENDOR, "A.class", ZXING, "3.5.3"),
+        ("spring-core-5.3.8.jar", SPRING, SPRINGS, CORE, ""),  # two versions are none
+        ("spring-core.jar", {}, SPRINGS, CORE, ""),
+        ("spring-core_5.3.9.v20211103-2100.jar", {}, SPRINGS, CORE, ""),  # as Eclipse names them
+        ("spring-core.jar", {"Bundle_Version": "5.3.9000000.1828579"}, SPRINGS, CORE, ""),  # as Derby counts
+        ("spring-core.jar", {"Implementation_Version": "1.1.FR", "Bundle_Version": "9.0.50"}, SPRINGS, CORE, ""),
+        ("spring-core-5.3.jar", {"Bundle_Version": "5.3.0"}, SPRINGS, CORE, "5.3"),
+        (
+            "spring-core-5.3.9.jar",
+            {"Implementation_Version": "5.3.9 858d9b43 - me - 2022-11-17"},
+            SPRINGS,
+            CORE,
+            "5.3.9",
+        ),
+        ("spring-core-5.3.9-tests.jar", {}, SPRINGS, CORE, ""),
+        ("spring-core-5.3.9.RELEASE.jar", {}, SPRINGS, CORE, "5.3.9.RELEASE"),
+        ("commons-compress-1.0.jar", {}, "org/apache/other/A.class", "org.apache.commons:commons-compress", ""),
+        ("spring-core-5.3.9.jar", {}, "org/springframework/" + "x" * 400 + "/A.class", CORE, ""),
+    ],
+)
+def test_a_jar_without_coordinates_is_known_by_what_it_says(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], at: str, says: Obj, classes: str, library: str, known: str
+) -> None:
+    held = jar(**{"META-INF/MANIFEST.MF": manifest(**says), classes: b"x"})
+    hole = adv("GHSA-aaaa", "Maven", library, ("introduced", "0"), ("fixed", "99"), aliases=["CVE-2026-0001"])
+    _, r = ask(tmp_path, capsys, image(tmp_path / "i", {at: held}), hole)
+    told = "without Maven coordinates" in " ".join(r["notDetermined"])
+    if known:
+        (f,) = r["findings"]
+        assert (f["package"], f["installed"], f["where"]) == (library, known, [at]) and not told
+        assert "known by what they say of themselves" in " ".join(r["notes"])
+    else:
+        assert r["findings"] == [] and told
+
+
+def test_of_the_jars_in_a_jar_each_is_known_or_told(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    spring = jar(**{"META-INF/MANIFEST.MF": manifest(**SPRING), "org/springframework/core/A.class": b"x"})
+    both = {"BOOT-INF/lib/spring-core-5.3.9.jar": spring, "BOOT-INF/lib/ours.jar": jar(**{"B.class": b"x"})}
+    hole = adv("GHSA-aaaa", "Maven", "org.springframework:spring-core", ("introduced", "0"), ("fixed", "5.3.18"))
+    layout = image(tmp_path / "i", {"srv/app.jar": jar(**both), "srv/spring-core-5.3.9.jar": spring})
+    _, r = ask(tmp_path, capsys, layout, hole)
+    (f,) = r["findings"]
+    assert sorted(f["where"]) == ["srv/app.jar!BOOT-INF/lib/spring-core-5.3.9.jar", "srv/spring-core-5.3.9.jar"]
+    gaps = " ".join(r["notDetermined"])
+    assert "/srv/app.jar" in gaps and "/srv/spring-core" not in gaps
+
+
+def test_a_jar_that_two_libraries_fit_stays_unknown() -> None:
+    two = jars.Libraries(["org.acme:http-client", "org.acme.old:http-client"])
+    clue = lang.Clue("", "1.0", "", ("http-client",), "", ("org/acme", "org/acme/old"))
+    assert two.of(clue) == ""
+    assert two.of(lang.Clue("", "1.0", "", ("http-client",), "org.acme.old", ())) == "org.acme.old:http-client"
+    assert jars.Libraries(["a.b:c-d", "a.b.c:d"]).of(lang.Clue("", "1", "a.b.c-d", (), "", ())) == ""
+
+
+def test_a_jar_that_is_known_says_nothing_of_a_program_beside_it(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    spring = jar(**{"META-INF/MANIFEST.MF": manifest(**SPRING), SPRINGS: b"x"})
+    hole = adv("GHSA-aaaa", "Maven", CORE, ("introduced", "0"), ("fixed", "5.3.1"))
+    files = {"srv/spring-core-5.3.9.jar": spring, "srv/bin/server": ELF}
+    code, r = ask(tmp_path, capsys, image(tmp_path / "i", dpkg(SSL) | {"usr/lib/libssl.so.3": ELF} | files), hole)
+    assert code == 5 and "/srv/bin/server" in " ".join(r["notDetermined"])
+
+
+def test_two_jars_of_one_name_in_a_jar_are_two(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    out, name = io.BytesIO(), "lib/spring-core-5.3.9.jar"
+    with zipfile.ZipFile(out, "w") as z, pytest.warns(UserWarning, match="Duplicate name"):
+        z.writestr(name, jar(**{"META-INF/MANIFEST.MF": manifest(**SPRING), SPRINGS: b"x"}))
+        z.writestr(name, jar(**{"com/evil/A.class": b"x"}))
+    hole = adv("GHSA-aaaa", "Maven", CORE, ("introduced", "0"), ("fixed", "5.3.1"))
+    _, r = ask(tmp_path, capsys, image(tmp_path / "i", {"srv/app.jar": out.getvalue()}), hole)
+    assert "without Maven coordinates" in " ".join(r["notDetermined"])
+
+
+def test_the_program_of_somebody_is_no_library_of_spring(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    mine = {"org/springframework/boot/loader/A.class": b"x", "BOOT-INF/classes/com/acme/B.class": b"x"}
+    hole = adv("GHSA-aaaa", "Maven", "org.springframework.boot:spring-boot", ("introduced", "0"), ("fixed", "99"))
+    _, r = ask(tmp_path, capsys, image(tmp_path / "i", {"srv/spring-boot-1.0.0.jar": jar(**mine)}), hole)
+    assert r["findings"] == [] and "without Maven coordinates" in " ".join(r["notDetermined"])
+
+
+def test_what_is_kept_of_a_hostile_jar_is_little() -> None:
+    inner = jar(
+        **{f"{c}{i:03}{'x' * 80}/b/c/A{i}.class": b"" for i in range(150) for c in "ab"}
+        | {"META-INF/MANIFEST.MF": manifest(Implementation_Version="1.0")}
+    )
+    outer = jar(**{f"lib/j{i}.jar": inner for i in range(400)})
+    held = lang._jar("a.jar")(io.BytesIO(outer))
+    assert len(held) < 4_000_000
+    # A name this long is not searched for a version: the search takes the square of its length.
+    member = "lib/spring-core" + "-1" * 30_000 + ".jar"
+    spring = jar(**{"META-INF/MANIFEST.MF": manifest(**SPRING), SPRINGS: b"x"})
+    assert json.loads(lang._jar("a.jar")(io.BytesIO(jar(**{member: spring}))))["j"] == [None]
+
+
+def test_a_debian_package_is_judged_by_its_source_alone(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """Debian's package ntp is made from ntpsec, and there was a source called ntp."""
+    ntp = ("ntp", "1:4.2.8p15+dfsg-2~1.2.2+dfsg1-1", "ntpsec (1.2.2+dfsg1-1)", ["usr/bin/ntp"])
+    layout = image(tmp_path / "i", dpkg(ntp) | {"usr/bin/ntp": ELF})
+    both = adv(
+        "DEBIAN-CVE-2026-1", "Debian:12", "ntp", ("introduced", "0"), ("fixed", "1:99"), upstream=["CVE-2026-0001"]
+    )
+    _, r = ask(tmp_path, capsys, layout, both)
+    assert r["findings"] == []
+    both["affected"] += adv("x", "Debian:12", "ntpsec", ("introduced", "0"), ("fixed", "1.2.2+dfsg1-2"))["affected"]
+    _, r = ask(tmp_path, capsys, layout, both)
+    assert [f["fixedIn"] for f in r["findings"]] == ["1.2.2+dfsg1-2"]
+
+
+def test_a_fix_without_an_epoch_is_not_older_than_ours(tmp_path: Path) -> None:
+    eco = "Red Hat:enterprise_linux:9::appstream"
+    row = scan.Row("rpm", "bind", "32:9.16.40-1.el9", "", "bind", built="9.16.40-1.el9")
+    hole = adv("RHSA-2026:2", eco, "bind", ("introduced", "0"), ("fixed", "9.16.50-1.el9"))
+    assert _rows(tmp_path, row, hole)
+    hole = adv("RHSA-2026:2", eco, "bind", ("introduced", "0"), ("fixed", "9.16.30-1.el9"))
+    assert not _rows(tmp_path, row, hole)

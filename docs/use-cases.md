@@ -86,8 +86,8 @@ kube-noob --format json audit -f k8s/ --platform openshift --compact
 
 Each rule's constant fields -- title, severity, remediation, citations, controls and the rest -- are collected
 once into a `ruleInfo` map keyed by rule id instead of being repeated on every finding that rule produced. On
-this repository's `examples/` directory that is 684 findings over 26 rules, and the JSON goes from 862 214 to
-315 223 bytes with nothing dropped: `kube_noob.audit.compact.expand_report` turns it back into the flat report
+this repository's `examples/` directory that is 685 findings over 26 rules, and the JSON goes from 863 130 to
+315 766 bytes with nothing dropped: `kube_noob.audit.compact.expand_report` turns it back into the flat report
 exactly. The MCP and HTTP tool takes the same thing as `compact: true`, off by default so the flat shape stays
 what it was. The exit code is the audit's either way, so a gate reads the same verdict with the flag as without.
 
@@ -1326,6 +1326,56 @@ One HTML page that loads nothing: what is wrong in one sentence, what to do firs
 It works on a phone, in the dark and on paper. `--csv` writes a table for each kind (policies, break-glass,
 vulnerabilities, secrets, what was not checked) with one row for each finding.
 
+### What is new, what was fixed, and what came back, over all scanners?
+
+```bash
+trivy image -f json --list-all-pkgs -o web.json registry.example.com/shop/web:1.4
+kubectl get policyreports -A -o json > policies.json
+kube-noob findings -s findings.json -r web.json -r prod=policies.json -r kubescape.sarif \
+  --accept accepted.yaml --within critical=7 --within high=30 --only-new --csv findings.csv --html findings.html
+```
+
+The first run makes `findings.json`, and each later one brings it up to date. It is text with a line for each finding,
+so you can keep it in Git or in a pipeline's cache. Without `-r` the command only shows what it holds.
+
+- **Fixed** means that the tool which told of the finding looked at the same thing again and it is not there. A report
+  that is empty, cut or of a failed run closes nothing and is named, with exit 5. What another scanner does not list
+  stays open too. Where the whole thing is no longer there, give every report you have and `--complete`: then it is
+  **gone**, which is not called fixed.
+- A vulnerability that Trivy, Grype and RHACS all report is one finding, and it is open until the last of them no longer
+  has it. An image is known by its repository, so the next tag is the same image.
+- A Trivy report with no part for the system's packages, or none for those of a language, closes nothing of that class:
+  there may be none, or `--pkg-types` left them out. When you know that you left nothing out, say `--unfiltered`.
+- PolicyReports and SARIF often do not say which cluster or run they are of. Name them: `-r prod=policies.json`. They
+  often have no time either and are taken to be of now, so give them in the order they were made.
+- RHACS: `-r` takes an image from Central and its list of alerts (`GET /v1/alerts`). Alerts close when Central says
+  RESOLVED.
+
+To have it done each night, copy [examples/nightly](../examples/nightly). `nightly.sh` fetches the advisories and your
+images with `curl` and `skopeo`, scans them, and gives a command of your choice the message when something is new, back
+or late, or could not be looked at (`TELL='mail -s kube-noob me@example.com'`). `nightly.yml` runs it on GitHub and opens
+an issue. Both are off until you turn them on, and nothing is sent when nothing changed.
+
+What you decide to live with is a file of its own, for review in a pull request:
+
+```yaml
+apiVersion: kube-noob.io/v1
+kind: AcceptedFindings
+accepted:
+- id: ACC-12
+  finding: CVE-2026-1234                     # one vulnerability, rule or policy/rule
+  on: registry.example.com/shop/*            # one image, or a folder of them; Deployment/shop/web for an object
+  package: openssl                           # optional, as are tool: (trivy) and scope: (the cluster you named)
+  as: deferred                               # deferred, risk-accepted or false-positive
+  untilFix: true                             # ends on the day there is a fix
+  owner: team-web
+  reason: No fixed version yet, and the service is not exposed
+  ticket: OPS-77
+  expires: 2027-06-30                        # needed, at most 400 days ahead
+```
+
+An entry with a misspelled word, without an owner or too wide covers nothing, and the command exits 1 and says so.
+
 ### Which exposure leads where? Attack paths
 
 `posture scan` follows what is exposed (a Route, an Ingress, a Gateway API HTTPRoute attached to a Gateway, an Istio
@@ -1753,6 +1803,12 @@ skopeo copy docker://registry.example.com/web:1.4 oci-archive:web.tar
 kube-noob vuln scan web.tar --db osv.db -o web.json --format text
 ```
 
+- Ubuntu's archive is a gigabyte, and holds every release. Keep the ones you run: `vuln db ubuntu.zip --only Ubuntu:22.04
+  --only npm`.
+- Red Hat's and SUSE's package databases are read in all three formats that rpm has had, so RHEL 7, 8 and 9 work.
+- An image with `linux-libc-dev` or `kernel-headers` has thousands of the kernel's holes to its name and no kernel. They
+  are listed, told apart and do not count for `--fail-on`.
+- A release that nobody looks after any more (Debian 11) has holes that are in no list. That is exit 5, and not clean.
 - The report that `-o` writes is in Trivy's format, so `vuln layers`, `vuln verdict`, `vuln coverage`, `policy images`
   and other tools read it.
 - `--sarif scan.sarif` writes it for GitHub code scanning and `--cyclonedx sbom.json` as an SBOM with its holes. What was
@@ -2067,7 +2123,7 @@ What they do not do:
 
 - When two changes overlap, an effect that the other one was predicted to have is not held against the first, once the
   other one ran on the same cluster. What neither foresaw is still a miss.
-- A change `plan` does not model, such as `kubectl apply -k` or a helm upgrade, may have done anything. If one ran in the
+- A change `plan` does not model, such as `kubectl apply -k` or a helm upgrade it was not given the manifests of, may have done anything. If one ran in the
   meantime, what happened is still told, with "helm upgrade" beside it, and it is recorded as not settled. Only the tool
   and the verb of such a command are written down, since the line may hold a password.
 - A script (`./deploy.sh`, `make deploy`) is not seen to change a cluster, and a second change that is still running when
@@ -2136,7 +2192,7 @@ What to know before you rely on it:
 - The audit log names a credential, and not who used it. Give the agent an account of its own. Without `--account` the
   one account whose requests fit the commands is taken, and it is an error when none or more than one does.
 - It needs an audit log with every write, at the `Metadata` level or above. What the policy leaves out is not found.
-- `kubectl label`, `helm upgrade` and other commands that `plan` does not model are written down by tool and verb only. A
+- `kubectl label`, `helm upgrade` and other commands that a hook cannot plan are written down by tool and verb only. A
   change that fits one by its tool and time is not determined.
 - It finds what went past the hooks. It does not stop an agent that sets out to deceive it: the record is a plain file on
   the agent's machine, and a client can name itself as it likes. A change made while a command that names the same object
@@ -4523,8 +4579,8 @@ It names the pods that stop, the Services left with no ready endpoint, the Ingre
 go nowhere, the volumes whose data is deleted, the disruption budgets that would hang a drain, the evicted pods that
 no other node takes, the new pods a quota or Pod Security refuses, the new pods that cannot start because no node takes them or something they name is not there, the connections a NetworkPolicy cuts, what a changed admission webhook refuses, and the accounts that lose a right they use. The command is never run, nothing is changed, and Secrets are never read. With krew it is `kubectl noob --cluster-enabled plan '...'`.
 
-It models `apply -f`, `patch`, `set image`, `scale`, `delete`, `rollout restart`, `drain`, `helm uninstall`,
-`create quota` and `label namespace`. The objects come from the context the command itself names. Without cluster access, export them first and pass the files:
+It models `apply -f`, `patch`, `set image`, `scale`, `delete`, `rollout restart`, `drain`, `helm upgrade`,
+`helm uninstall`, `create quota` and `label namespace`. The objects come from the context the command itself names. Without cluster access, export them first and pass the files:
 
 ```bash
 kubectl get deploy,rs,sts,ds,jobs,cronjobs,pods,svc,ing,pvc,pdb,hpa,quota,limits -n shop -o yaml > shop.yaml
@@ -4548,6 +4604,27 @@ thing on a real cluster and compares.
 
 What it does not see: clients that reach pods without a Service, custom resources in a namespace, and anything that
 changes between the reading and the command.
+
+#### What will this `helm upgrade` stop or delete?
+
+```bash
+helm get manifest web -n shop > now.yaml
+helm template web ./chart -n shop --is-upgrade -f values.yaml > new.yaml
+kube-noob --cluster-enabled plan 'helm upgrade web ./chart -n shop -f values.yaml' --current now.yaml --rendered new.yaml
+```
+
+Helm decides from the manifest the release has, the one the chart makes now, and what is there. It gives you the first
+two, because kube-noob runs no chart and never reads the Secret that Helm keeps a release in. Then each object is merged
+as Helm merges it, and the answer names what is rolled out, what the chart no longer has and is deleted (`keep` stays),
+what somebody changed by hand and is set back, and what makes Helm refuse the whole upgrade:
+
+- an object that is there already and belongs to no release or to another one;
+- with Helm 4, a field of the chart that somebody else changed, such as the number of pods after `kubectl scale`. Helm 3
+  sets it back without a word.
+
+A hook that runs a Job before or after the upgrade is code that nobody has seen, so that is not determined, and so is a
+kind of object that `plan` does not know and the upgrade deletes. It was held to real releases with Helm 3.19 and 4.0 on
+Kubernetes 1.37: 18 upgrades with each went as predicted.
 
 #### Will the evicted pods find another node?
 
